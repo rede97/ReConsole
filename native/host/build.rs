@@ -1,0 +1,204 @@
+include!("../build_common.rs");
+
+// Specialize only the affected translation units in OUT_DIR. Keep relative
+// includes anchored at the corresponding source directory in host.vcxproj.
+fn overlays(src: &Path, out: &Path) {
+    let mut items = String::from(
+        "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"><ItemGroup>\n",
+    );
+    let mut project = |file: &str, edits: &[(&str, &str, &str)]| {
+        let mut source = fs::read_to_string(src.join(file)).unwrap();
+        for &(start, end, replacement) in edits {
+            let from = source
+                .find(start)
+                .unwrap_or_else(|| panic!("{file}: missing {start}"));
+            let to = if end.is_empty() {
+                from + start.len()
+            } else {
+                from + source[from..]
+                    .find(end)
+                    .unwrap_or_else(|| panic!("{file}: missing {end}"))
+            };
+            source.replace_range(from..to, replacement);
+        }
+        // All buffers are constructed with a null Renderer*. Discard guarded
+        // invalidations at compile time rather than linking an empty renderer.
+        for guard in [
+            "if (_isActiveBuffer && _renderer)",
+            "if (redrawRequired && _renderer)",
+            "if (_renderer)",
+            "if (ServiceLocator::LocateGlobals().pRender != nullptr)",
+            "if (globals.pRender != nullptr)",
+            "if (const auto renderer = ServiceLocator::LocateGlobals().pRender)",
+            "if (const auto pRender = ServiceLocator::LocateGlobals().pRender)",
+            "if (auto* pRender{ ServiceLocator::LocateGlobals().pRender })",
+            "if (pRender)",
+        ] {
+            if source.contains(guard) {
+                source = source.replace(guard, &format!("if constexpr (false) {guard}"));
+            }
+        }
+        write_if_changed(out.join(file), &source);
+        let (component, _) = file.rsplit_once('/').unwrap();
+        let component = component.replace('/', "\\");
+        let file = file.replace('/', "\\");
+        items.push_str(&format!("<Unit Remove=\"$(Src){file}\"/><Unit Include=\"$(OutDir){file}\" Component=\"{component}\"/>\n"));
+    };
+
+    // The host is never a desktop renderer or a COM handoff target. The real
+    // ConDrv initialization, VT worker threads and pseudo HWND remain intact.
+    project(
+        "host/srvinit.cpp",
+        &[
+            (
+                "// Check if this conhost is allowed to delegate",
+                "return S_OK;",
+                "",
+            ),
+            (
+                "// No matter what, create a renderer.",
+                "auto Status = SetUpConsole",
+                "",
+            ),
+            (
+                "// Allow the renderer to paint",
+                "if (SUCCEEDED_NTSTATUS(Status) && ConsoleConnectionDeservesVisibleWindow",
+                "",
+            ),
+        ],
+    );
+    project(
+        "server/IoDispatchers.cpp",
+        &[
+            ("#include \"IConsoleHandoff.h\"", "", ""),
+            (
+                "static bool _isInteractiveUserSession()",
+                "PCONSOLE_API_MSG IoDispatchers::ConsoleHandleConnectionRequest",
+                "",
+            ),
+            ("attemptHandoff(Globals, gci, Cac, pReceiveMsg);", "", ""),
+        ],
+    );
+
+    // On a failed spawn the last ConDrv reference must not close before the
+    // error is reported: the IO worker treats a disconnect as a successful exit.
+    // On success, unwind the launch scope and let Rust retire the initial thread.
+    project(
+        "server/Entrypoints.cpp",
+        &[
+            (
+                "RETURN_IF_WIN32_BOOL_FALSE(CreateProcessW",
+                "",
+                "if (!CreateProcessW",
+            ),
+            (
+                "ProcessInformation.addressof()));",
+                "#pragma warning(pop)",
+                "ProcessInformation.addressof()))\n        {\n            ExitProcess(HRESULT_FROM_WIN32(GetLastError()));\n        }\n    }\n    return S_OK;\n}\n",
+            ),
+        ],
+    );
+    project(
+        "interactivity/win32/SystemConfigurationProvider.cpp",
+        &[(
+            "// Go get the icon",
+            "if (!IsValidCodePage",
+            "UNREFERENCED_PARAMETER(pwszCurrDir);\n    UNREFERENCED_PARAMETER(pwszAppName);\n    UNREFERENCED_PARAMETER(iconInfo);\n    ",
+        )],
+    );
+    // Only East Asian code page detection is needed. Use the upstream OneCore
+    // mapping instead of importing GDI's TranslateCharsetInfo.
+    project(
+        "host/dbcs.cpp",
+        &[
+            ("if (!TranslateCharsetInfo", "switch (uiCodePage)", ""),
+            (
+                "csi.ciCharset = CHINESEBIG5_CHARSET;",
+                "return (BYTE)csi.ciCharset;",
+                "csi.ciCharset = CHINESEBIG5_CHARSET;\n        break;\n    }\n    ",
+            ),
+        ],
+    );
+    for file in [
+        "host/_output.cpp",
+        "host/_stream.cpp",
+        "host/consoleInformation.cpp",
+        "host/getset.cpp",
+        "host/screenInfo.cpp",
+        "host/selection.cpp",
+        "buffer/out/textBuffer.cpp",
+        "terminal/adapter/adaptDispatch.cpp",
+        "terminal/adapter/PageManager.cpp",
+    ] {
+        project(file, &[]);
+    }
+    items.push_str("</ItemGroup></Project>\n");
+    write_if_changed(out.join("overlays.props"), &items);
+}
+
+fn main() {
+    assert_eq!(env::var("TARGET").unwrap(), "x86_64-pc-windows-msvc");
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let terminal = ensure_terminal(&root);
+    let src = terminal.join("src");
+    let wil = "Microsoft.Windows.ImplementationLibrary";
+    let packages = terminal.join("packages");
+    let config = fs::read_to_string(terminal.join("dep/nuget/packages.config")).unwrap();
+    let restored = packages.join(format!("{wil}.{}", package_version(&config, wil)));
+    let wil_dir = if restored.is_dir() {
+        restored
+    } else {
+        ensure_nuget_package(&terminal, &root.join("artifacts/packages"), wil)
+    };
+    generate_feature_header(&terminal, &out.join("TilFeatureStaging.h"), false, true);
+    overlays(&src, &out);
+    let mut build = msbuild(&root, &terminal, "native/host/host.vcxproj");
+    property(&mut build, "HostBuild", &out);
+    property(&mut build, "WilInclude", wil_dir.join("include"));
+    run(&mut build);
+
+    for file in [out.join("headless_host.lib"), out.join("obj/host.res")] {
+        println!("cargo:rustc-link-arg={}", file.display());
+    }
+    for lib in [
+        "ntdll",
+        "user32",
+        "advapi32",
+        "shell32",
+        "ole32",
+        "oleaut32",
+        "imm32",
+        "shlwapi",
+        "delayimp",
+        "uiautomationcore",
+        "onecoreuap_apiset",
+    ] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+    println!("cargo:rustc-link-arg=/LTCG");
+    println!("cargo:rustc-link-arg=/guard:cf");
+    // Shortcut properties and accessibility are optional in a PTY session.
+    // Keep the APIs available without loading their DLLs for every shell.
+    for dll in ["icu", "UIAutomationCore", "ole32", "oleaut32", "propsys"] {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
+        src.join("host/exe/openconsole.exe.manifest").display()
+    );
+    println!(
+        "cargo:rustc-link-arg=/MAP:{}",
+        out.join("host.map").display()
+    );
+    for path in [
+        root.join("native/host"),
+        root.join("native/build_common.rs"),
+        root.join("native/headless-deps.props"),
+        src,
+        terminal.join("dep/nuget/packages.config"),
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}

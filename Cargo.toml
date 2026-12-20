@@ -1,0 +1,17 @@
+[package]
+name = "headless-conhost"
+version = "0.1.0"
+edition = "2024"
+build = "native/host/build.rs"
+
+[[bin]]
+name = "OpenConsole"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+panic = "abort"

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{F6F87577-9534-4AE8-9476-7B10F965E280}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectName>OpenConsoleHeadlessCore</ProjectName>
+    <TargetName>openconsole_core_parts</TargetName>
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <OpenConsoleUniversalApp>false</OpenConsoleUniversalApp>
+    <TerminalCppWinrt>true</TerminalCppWinrt>
+    <OpenConsoleDir>$(MSBuildThisFileDirectory)..\terminal\</OpenConsoleDir>
+  </PropertyGroup>
+
+  <Import Project="$(OpenConsoleDir)src\common.nugetversions.props" />
+  <Import Project="$(OpenConsoleDir)src\cppwinrt.build.pre.props" />
+
+  <ItemGroup>
+    <ClCompile Include="$(OpenConsoleDir)src\cascadia\TerminalCore\TerminalRenderData.cpp" />
+    <ClCompile Include="$(OpenConsoleDir)src\cascadia\TerminalCore\TerminalSelection.cpp">
+      <DisableSpecificWarnings>4706;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+    </ClCompile>
+    <ClCompile Include="$(OpenConsoleDir)src\cascadia\TerminalCore\TerminalApi.cpp" />
+    <ClCompile Include="$(OpenConsoleDir)src\cascadia\TerminalCore\Terminal.cpp" />
+    <ClCompile Include="$(OpenConsoleDir)src\cascadia\TerminalCore\pch.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="openconsole_core.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="headless_renderer.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <!-- Only value/font state is needed from renderer/base. renderer.cpp and
+         RenderEngineBase.cpp are intentionally excluded. -->
+    <ClCompile Include="$(OpenConsoleDir)src\renderer\base\FontInfo.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(OpenConsoleDir)src\renderer\base\FontInfoBase.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(OpenConsoleDir)src\renderer\base\FontInfoDesired.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(OpenConsoleDir)src\renderer\base\FontResource.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(OpenConsoleDir)src\renderer\base\RenderSettings.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(OpenConsoleDir)src\types\lib\types.vcxproj" />
+    <ProjectReference Include="$(OpenConsoleDir)src\buffer\out\lib\bufferout.vcxproj" />
+    <ProjectReference Include="$(OpenConsoleDir)src\terminal\adapter\lib\adapter.vcxproj" />
+    <ProjectReference Include="$(OpenConsoleDir)src\terminal\parser\lib\parser.vcxproj" />
+    <ProjectReference Include="$(OpenConsoleDir)src\terminal\input\lib\terminalinput.vcxproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Midl Include="$(OpenConsoleDir)src\cascadia\TerminalCore\ICoreSettings.idl" />
+    <ClInclude Include="include\openconsole_core.h" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutDir>$(MSBuildThisFileDirectory)..\artifacts\native\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)..\obj\native\$(Configuration)\</IntDir>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)include;$(OpenConsoleDir)src\cascadia\TerminalCore;$(OpenConsoleDir)src;$(WinRT_IncludePath)\..\cppwinrt\winrt;$(MSBuildThisFileDirectory)Generated Files;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Midl>
+      <HeaderFileName>$(MSBuildThisFileDirectory)Generated Files\%(FileName).h</HeaderFileName>
+      <TypeLibraryName>$(MSBuildThisFileDirectory)Generated Files\%(FileName).tlb</TypeLibraryName>
+    </Midl>
+  </ItemDefinitionGroup>
+
+  <Import Project="$(OpenConsoleDir)src\cppwinrt.build.post.props" />
+  <Import Project="$(OpenConsoleDir)src\common.nugetversions.targets" />
+</Project>

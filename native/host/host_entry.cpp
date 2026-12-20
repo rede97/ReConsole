@@ -1,0 +1,37 @@
+// Adapted from Microsoft Terminal's host/exe/exemain.cpp.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT license.
+#include "host/precomp.h"
+#include "host/ConsoleArguments.hpp"
+#include "interactivity/inc/ServiceLocator.hpp"
+#include "server/Entrypoints.h"
+#include "inc/conint.h"
+
+// Globals owns an empty TSF handle. No TSF implementation can be created or
+// linked in the headless host; keyboard composition belongs to the client.
+Microsoft::Console::TSF::Handle::~Handle() = default;
+
+extern "C" HRESULT start_headless_console(const wchar_t* command, HANDLE input, HANDLE output) noexcept
+try
+{
+    ConsoleArguments args{ command, input, output };
+    RETURN_IF_FAILED(args.ParseCommandline());
+    RETURN_HR_IF(E_INVALIDARG, !args.IsHeadless() || args.ShouldRunAsComServer() || args.GetForceV1());
+
+    TraceLoggingRegister(g_hConhostV2EventTraceProvider);
+    wil::SetResultLoggingCallback(&Tracing::TraceFailure);
+    Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().hInstance = GetModuleHandleW(nullptr);
+
+    if (args.ShouldCreateServerHandle())
+    {
+        return Entrypoints::StartConsoleForCmdLine(args.GetClientCommandline().c_str(), &args);
+    }
+
+    // Only a console device is a legal inherited ConDrv server endpoint.
+    const auto server = args.GetServerHandle();
+    FILE_FS_DEVICE_INFORMATION info{};
+    IO_STATUS_BLOCK io{};
+    RETURN_IF_NTSTATUS_FAILED(NtQueryVolumeInformationFile(server, &io, &info, sizeof(info), FileFsDeviceInformation));
+    RETURN_HR_IF(E_INVALIDARG, info.DeviceType != FILE_DEVICE_CONSOLE);
+    return Entrypoints::StartConsoleForServerHandle(server, &args);
+}
+CATCH_RETURN()

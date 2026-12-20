@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{27025B80-04B2-46F1-9327-26CB02407924}</ProjectGuid>
+    <ProjectName>HeadlessHost</ProjectName>
+    <TargetName>headless_host</TargetName>
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <Src>$(SolutionDir)src\</Src>
+  </PropertyGroup>
+  <Import Project="$(Src)common.build.pre.props" />
+  <PropertyGroup>
+    <OutDir>$(HostBuild)\</OutDir>
+    <IntDir>$(OutDir)obj\</IntDir>
+    <OutputPath>$(OutDir)</OutputPath>
+    <IntermediateOutputPath>$(IntDir)</IntermediateOutputPath>
+  </PropertyGroup>
+  <Import Project="$(Src)common.build.post.props" />
+  <!-- Cargo produces the feature header directly, without GenerateFeatureFlags.proj. -->
+  <Target Name="OCCallFeatureFlagGenerator">
+    <Error Condition="!Exists('$(OutDir)TilFeatureStaging.h')" Text="Build this project through Cargo." />
+  </Target>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <ForcedIncludeFiles>$(OutDir)TilFeatureStaging.h</ForcedIncludeFiles>
+      <AdditionalIncludeDirectories>$(Src);$(WilInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <Optimization>MinSpace</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>%(AdditionalOptions) /MP6</AdditionalOptions>
+    </ClCompile>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(Src);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <!-- Each component has its own precomp.h and may share filenames with other components. -->
+  <ItemGroup>
+    <Unit Include="$(Src)host\*.cpp" Component="host" />
+    <Unit Include="$(Src)server\*.cpp" Component="server" />
+    <Unit Include="$(Src)buffer\out\*.cpp" Component="buffer\out" />
+    <Unit Include="$(Src)terminal\adapter\*.cpp" Component="terminal\adapter" />
+    <Unit Include="$(Src)terminal\input\*.cpp" Component="terminal\input" />
+    <Unit Include="$(Src)terminal\parser\*.cpp" Component="terminal\parser" />
+    <Unit Include="$(Src)types\*.cpp" Exclude="$(Src)types\*Uia*.cpp;$(Src)types\ThemeUtils.cpp" Component="types" />
+    <Unit Include="$(Src)propslib\*.cpp" Exclude="$(Src)propslib\DelegationConfig.cpp" Component="propslib" />
+    <Unit Include="$(Src)internal\*.cpp" Component="internal" />
+    <Unit Include="$(Src)audio\midi\*.cpp" Component="audio\midi" />
+    <Unit Include="$(Src)interactivity\base\*.cpp" Exclude="$(Src)interactivity\base\HostSignalInputThread.cpp;$(Src)interactivity\base\RemoteConsoleControl.cpp" Component="interactivity\base" />
+    <Unit Include="$(Src)interactivity\win32\precomp.cpp;$(Src)interactivity\win32\ConsoleControl.cpp;$(Src)interactivity\win32\SystemConfigurationProvider.cpp;$(Src)interactivity\win32\WindowMetrics.cpp;$(Src)interactivity\win32\WindowDpiApi.cpp" Component="interactivity\win32" />
+    <Unit Include="$(Src)renderer\base\precomp.cpp;$(Src)renderer\base\FontInfo*.cpp;$(Src)renderer\base\RenderSettings.cpp" Component="renderer\base" />
+  </ItemGroup>
+  <Import Project="$(OutDir)overlays.props" />
+  <ItemGroup>
+    <ClCompile Include="@(Unit)" />
+    <ClCompile Update="@(ClCompile)">
+      <AdditionalIncludeDirectories>$(Src)%(Component);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PrecompiledHeader Condition="'%(Filename)'=='precomp'">Create</PrecompiledHeader>
+      <PrecompiledHeaderOutputFile>$(IntDir)%(Component)\precomp.pch</PrecompiledHeaderOutputFile>
+      <ObjectFileName>$(IntDir)%(Component)\</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="host_entry.cpp;headless_input.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ResourceCompile Include="host.rc" />
+  </ItemGroup>
+</Project>

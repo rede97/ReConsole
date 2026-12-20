@@ -1,0 +1,15 @@
+[package]
+name = "openconsole-cli"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[lib]
+name = "openconsole"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openconsole-cli"
+path = "src/main.rs"
+
+[dependencies]
