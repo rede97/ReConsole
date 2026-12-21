@@ -84,7 +84,7 @@ pub fn request(
     let result = response["result"].take();
     if matches!(
         method,
-        "session.info" | "session.attach" | "session.history"
+        "session.info" | "session.attach" | "session.history" | "session.snapshot"
     ) {
         if result["pid"] != pid
             || result["namespace"] != session.scope.name()
@@ -116,7 +116,7 @@ pub fn attach(session: pipe::Session<'_>, params: Value) -> io::Result<(u32, Fil
 
 /// Stream the text or JSON export without occupying the interactive seat.
 pub fn history(
-    mut out: impl Write,
+    out: impl Write,
     session: pipe::Session<'_>,
     format: &str,
     limit: Option<usize>,
@@ -131,9 +131,36 @@ pub fn history(
     if let Some(bytes) = limit {
         params["limit"] = json!(bytes);
     }
-    let info = control(session, "session.history", params)?;
+    export(out, session, "session.history", "hist", params)
+}
+
+/// Read the active screen once, without attaching or requiring history.
+pub fn snapshot(out: impl Write, session: pipe::Session<'_>, format: &str) -> io::Result<()> {
+    if !matches!(format, "text" | "json") {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "expected --format text|json",
+        ));
+    }
+    export(
+        out,
+        session,
+        "session.snapshot",
+        "snap",
+        json!({"format": format}),
+    )
+}
+
+fn export(
+    mut out: impl Write,
+    session: pipe::Session<'_>,
+    method: &str,
+    channel: &str,
+    params: Value,
+) -> io::Result<()> {
+    let info = control(session, method, params)?;
     let pid = info["pid"].as_u64().expect("verified host PID") as u32;
-    let file = pipe::open_overlapped(session, "hist", Some(pid))?;
+    let file = pipe::open_overlapped(session, channel, Some(pid))?;
     let receive = |mut buf: &mut [u8]| -> io::Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         while !buf.is_empty() {

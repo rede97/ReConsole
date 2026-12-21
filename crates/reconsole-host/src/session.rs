@@ -2,7 +2,7 @@ use reconsole_protocol::pipe::{self, Listener, Session};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -144,9 +144,17 @@ fn read_stream(stream: &Listener, mut deadline: Option<Instant>) {
     }
 }
 
-struct Connection {
+#[derive(PartialEq)]
+enum Seat {
+    Reserved,
+    Attached,
+    Cancelled,
+}
+
+struct Connection<'s> {
     stream: Arc<Listener>,
-    pump: JoinHandle<()>,
+    seat: Arc<Mutex<Seat>>,
+    pump: ScopedJoinHandle<'s, ()>,
 }
 
 // Owned by the pump until both directions have stopped, including spawn errors.
@@ -162,20 +170,41 @@ impl Drop for Attachment {
     }
 }
 
-impl Connection {
-    fn start(stream: Listener, size: Option<Grid>) -> io::Result<Self> {
-        // The VT peer has now authenticated. Commit before accepting another
-        // control request so a later resize cannot race the initial one.
-        *OUTPUT.lock().unwrap() = Queue::default();
-        let attachment = Attachment;
-        let (cols, rows) = size.map_or((0, 0), |s| (s.cols, s.rows));
-        if unsafe { rc_attach(cols, rows) } < 0 {
-            return Err(io::Error::other("console attach failed"));
-        }
+impl<'s> Connection<'s> {
+    fn start<'env: 's>(
+        scope: &'s thread::Scope<'s, 'env>,
+        session: Session<'s>,
+        pid: u32,
+        stream: Listener,
+        size: Option<Grid>,
+    ) -> io::Result<Self> {
         let stream = Arc::new(stream);
         let reader = stream.clone();
-        let pump = thread::Builder::new().spawn(move || {
-            let _attachment = attachment;
+        let seat = Arc::new(Mutex::new(Seat::Reserved));
+        let state = seat.clone();
+        let pump = thread::Builder::new().spawn_scoped(scope, move || {
+            if reader
+                .connect_unless(session, Some(pid), 5000, || {
+                    *state.lock().unwrap() == Seat::Cancelled
+                })
+                .is_err()
+            {
+                return;
+            }
+            // Serialize the initial grid commit with explicit resize and detach.
+            let mut phase = state.lock().unwrap();
+            if *phase == Seat::Cancelled {
+                return;
+            }
+            *OUTPUT.lock().unwrap() = Queue::default();
+            let _attachment = Attachment;
+            let (cols, rows) = size.map_or((0, 0), |s| (s.cols, s.rows));
+            if unsafe { rc_attach(cols, rows) } < 0 {
+                reader.disconnect();
+                return;
+            }
+            *phase = Seat::Attached;
+            drop(phase);
             // The kernel can defer the snapshot across a partial frame.
             let deadline = OUTPUT
                 .lock()
@@ -194,10 +223,15 @@ impl Connection {
                 rc_abort_stream();
             });
         })?;
-        Ok(Self { stream, pump })
+        Ok(Self { stream, seat, pump })
+    }
+
+    fn attached(&self) -> bool {
+        *self.seat.lock().unwrap() == Seat::Attached
     }
 
     fn stop(self) {
+        *self.seat.lock().unwrap() = Seat::Cancelled;
         self.stream.disconnect();
         let _ = self.pump.join();
     }
@@ -253,16 +287,20 @@ fn grid(params: &Value) -> Result<Grid, RpcError> {
     })
 }
 
-// A separate authenticated, read-only transfer must neither acquire the VT
-// slot nor keep the control loop waiting on a slow history consumer.
+// Neither read-only transfer acquires the interactive seat.
+enum Source {
+    History(Option<usize>),
+    Snapshot,
+}
+
 struct Export {
     stream: Listener,
-    limit: Option<usize>,
+    source: Source,
     json: bool,
 }
 
 impl Export {
-    fn reserve(session: Session<'_>, params: &Value) -> Result<Self, RpcError> {
+    fn reserve(session: Session<'_>, params: &Value, snapshot: bool) -> Result<Self, RpcError> {
         let json = match params.get("format").map(Value::as_str) {
             None | Some(Some("text")) => false,
             Some(Some("json")) => true,
@@ -278,21 +316,29 @@ impl Export {
                     .ok_or(INVALID)
             })
             .transpose()?;
-        let stream =
-            Listener::new(session, "hist").map_err(|_| (-32004, "history transfer busy"))?;
+        let (channel, source) = if snapshot {
+            if limit.is_some() {
+                return Err(INVALID);
+            }
+            ("snap", Source::Snapshot)
+        } else {
+            ("hist", Source::History(limit))
+        };
+        let stream = Listener::new(session, channel).map_err(|_| (-32004, "export busy"))?;
         Ok(Self {
             stream,
-            limit,
+            source,
             json,
         })
     }
 
     fn send(self, session: Session<'_>, pid: u32) -> io::Result<()> {
         self.stream.connect(session, Some(pid), 5000)?;
-        let view = crate::history::view(self.limit);
-        let mut out =
-            io::BufWriter::with_capacity(pipe::HISTORY_CHUNK, HistoryWriter(&self.stream));
-        view.write(&mut out, self.json)?;
+        let mut out = io::BufWriter::with_capacity(pipe::HISTORY_CHUNK, ExportWriter(&self.stream));
+        match self.source {
+            Source::History(limit) => crate::history::view(limit).write(&mut out, self.json)?,
+            Source::Snapshot => crate::snapshot::write(&mut out, self.json)?,
+        }
         out.flush()?;
         // A clean end is explicit; an interrupted download is never success.
         self.stream.write_all(&0u32.to_le_bytes(), 3000)?;
@@ -301,9 +347,9 @@ impl Export {
     }
 }
 
-struct HistoryWriter<'a>(&'a Listener);
+struct ExportWriter<'a>(&'a Listener);
 
-impl Write for HistoryWriter<'_> {
+impl Write for ExportWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = bytes.len().min(pipe::HISTORY_CHUNK);
         if n != 0 {
@@ -321,7 +367,7 @@ impl Write for HistoryWriter<'_> {
 enum Action {
     None,
     Attach(Listener, Option<Grid>),
-    History(Export),
+    Export(Export),
     Terminate,
 }
 
@@ -349,10 +395,16 @@ fn handle(
     };
     let mut action = Action::None;
     let result = match req["method"].as_str().unwrap() {
-        "session.info" | "session.attach" | "session.history" => {
+        "session.info" | "session.attach" | "session.history" | "session.snapshot" => {
+            // Observe attachment and grid on the same side of the resize commit.
+            let phase = active.as_ref().map(|c| c.seat.lock().unwrap());
             let (cols, rows) = size()?;
-            if req["method"] == "session.history" {
-                action = Action::History(Export::reserve(session, params)?);
+            if req["method"] == "session.history" || req["method"] == "session.snapshot" {
+                action = Action::Export(Export::reserve(
+                    session,
+                    params,
+                    req["method"] == "session.snapshot",
+                )?);
             } else if req["method"] == "session.attach" {
                 if active.is_some() {
                     return Err((-32001, "session already attached"));
@@ -369,12 +421,15 @@ fn handle(
             json!({
                 "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
                 "auth":session.auth_mode(), "pid":std::process::id(),
-                "cols":cols, "rows":rows, "attached":active.is_some(),
+                "cols":cols, "rows":rows, "attached":phase.as_deref() == Some(&Seat::Attached),
                 "history":crate::history::info()
             })
         }
         "session.resize" => {
             let size = grid(params)?;
+            if active.as_ref().is_some_and(|c| !c.attached()) {
+                return Err((-32001, "attach in progress"));
+            }
             if unsafe { rc_resize(size.cols, size.rows) } < 0 {
                 return Err((-32003, "resize failed"));
             }
@@ -434,11 +489,9 @@ fn serve_control<'s, 'env: 's>(
         ctl.disconnect();
         match action {
             Action::Attach(stream, size) if sent => {
-                if stream.connect(session, Some(pid), 5000).is_ok() {
-                    active = Connection::start(stream, size).ok();
-                }
+                active = Connection::start(scope, session, pid, stream, size).ok();
             }
-            Action::History(export) if sent => {
+            Action::Export(export) if sent => {
                 // The named pipe permits only one outstanding transfer.
                 // On failure the reader sees EOF without the final marker.
                 let _ = thread::Builder::new().spawn_scoped(scope, move || {

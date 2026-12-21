@@ -17,6 +17,7 @@ name = "detached"
 path = "../../tests/detached.rs"
 
 [dev-dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
 getrandom.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

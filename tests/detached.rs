@@ -9,10 +9,14 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
+#[path = "detached/differential.rs"]
+mod differential;
 #[path = "detached/history.rs"]
 mod history;
 #[path = "detached/resize.rs"]
 mod resize;
+#[path = "detached/snapshot.rs"]
+mod snapshot;
 
 const LIMIT: Duration = Duration::from_secs(8);
 

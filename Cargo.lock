@@ -1984,6 +1984,7 @@ dependencies = [
 name = "reconsole-host"
 version = "0.1.0"
 dependencies = [
+ "alacritty_terminal",
  "getrandom",
  "reconsole-protocol",
  "serde_json",

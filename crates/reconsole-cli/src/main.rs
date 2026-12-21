@@ -29,6 +29,7 @@ const HELP: &str = "\
 reconsole start NAME [--cols N --rows N] [--history SIZE] -- PROGRAM [ARGS...]
 reconsole list
 reconsole info NAME
+reconsole snapshot NAME [--format text|json]
 reconsole history NAME [--format text|json] [--limit SIZE]
 reconsole attach NAME [--size-policy fit|preserve] [--cols N --rows N]
 reconsole detach NAME
@@ -389,7 +390,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
             Some("--key-file") => &mut key_path,
             Some("--size-policy") if command == "attach" => &mut size_policy,
             Some("--history") if command == "start" => &mut budget,
-            Some("--format") if command == "history" => &mut format,
+            Some("--format") if matches!(command, "history" | "snapshot") => &mut format,
             Some("--limit") if command == "history" => &mut limit,
             _ => {
                 rest.push(arg.clone());
@@ -441,21 +442,18 @@ fn run(args: &[OsString]) -> io::Result<()> {
             .ok_or_else(|| invalid("invalid session name"))?,
         key.as_ref(),
     )?;
+    let format = format
+        .unwrap_or(OsStr::new("text"))
+        .to_str()
+        .ok_or_else(|| invalid("invalid format"))?;
     match (command, args) {
         ("info", []) => writeln!(
             io::stdout(),
             "{}",
             control(session, "session.info", json!({}))?
         ),
-        ("history", []) => client::history(
-            io::stdout().lock(),
-            session,
-            format
-                .unwrap_or(OsStr::new("text"))
-                .to_str()
-                .ok_or_else(|| invalid("invalid format"))?,
-            byte_size(limit)?,
-        ),
+        ("history", []) => client::history(io::stdout().lock(), session, format, byte_size(limit)?),
+        ("snapshot", []) => client::snapshot(io::stdout().lock(), session, format),
         ("attach", args) => {
             let policy = match size_policy.unwrap_or(OsStr::new("fit")).to_str() {
                 Some("fit") => SizePolicy::Fit(Size::options(args)?),

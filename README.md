@@ -45,7 +45,7 @@ cargo build --release
 | `crates/reconsole-protocol` | Rust 库，本地管道、身份校验、凭据与客户端请求 | `cargo build --release -p reconsole-protocol` |
 | `crates/reconsole-cli` | `reconsole.exe`，可选启动器和交互客户端 | `cargo build --release -p reconsole-cli` |
 
-只有宿主需要构建微软 Terminal 的 C++ 代码。Rust 前端可直接依赖 `reconsole-protocol`，通过 `client::control`、`client::attach` 和 `client::history` 管理会话、打开 VT 流、读取历史，不需要启动 CLI。协议库在连接时会核验调用程序同目录的 `OpenConsole.exe`。
+只有宿主需要构建微软 Terminal 的 C++ 代码。Rust 前端可直接依赖 `reconsole-protocol`，通过 `client::control`、`client::attach`、`client::snapshot` 和 `client::history` 管理会话、打开 VT 流、读取历史，不需要启动 CLI。协议库在连接时会核验调用程序同目录的 `OpenConsole.exe`。
 
 ### 预研：单窗口 CPU 客户端
 
@@ -128,6 +128,15 @@ reconsole attach work
 
 初始尺寸在数据管道通过身份核验后、生成首屏前生效。只申请连接却没有打开数据管道，不会改变正在运行的应用。主屏按原生规则重排，备用屏通常由应用重新绘制。历史记录不会扩大原生屏幕；缩小时被裁掉的内容不能靠放大找回。
 
+### 只读查看当前屏幕
+
+```cmd
+reconsole snapshot work
+reconsole snapshot work --format json
+```
+
+读取当前活动页，不占用交互连接，不改尺寸，不需要历史，已有客户端不会被分离。默认输出各行纯文本；JSON 包含 `cols`、`rows`、`page`（`main` 或 `alternate`）、`cursor`（零起点的 `x`、`y` 和 `visible`）及 `text`。这是读取时的原生屏幕，不等待应用完成下一帧，不含颜色、隐藏页或滚出行。沿用原会话授权，**只读操作不等于只读凭据**。
+
 ### 可选的内存历史
 
 默认不记录，等同于 `--history 0`。只在创建独立会话时选择预算，不能给已运行的会话补录过去的内容。
@@ -179,15 +188,23 @@ reconsole kill work --namespace tterm --key-file "%LOCALAPPDATA%\work.rckey"
 
 快照覆盖可见字符、常见 SGR 样式、光标与部分输入模式，不恢复完整滚动历史、图片、超链接、自定义调色板、滚动边界或所有终端私有扩展。已连接时由前端回应应用发出的查询；协议客户端不能只读不回。普通 `--headless` 会话无法事后转换为独立会话。
 
-控制管道 `\\.\pipe\reconsole.v1.OWNER.LOGON.NAMESPACE.NAME.ctl` 每次连接收发一条以 LF 结尾的 JSON-RPC 2.0 请求和响应（请求最多 4096 字节，数字 id），读完响应后关闭。密钥模式先在每条管道上完成双向认证。支持 `session.info`、`session.history`、`session.attach`、`session.resize`、`session.detach` 和 `session.terminate`。例如：
+控制管道 `\\.\pipe\reconsole.v1.OWNER.LOGON.NAMESPACE.NAME.ctl` 每次连接收发一条以 LF 结尾的 JSON-RPC 2.0 请求和响应（请求最多 4096 字节，数字 id），读完响应后关闭。密钥模式先在每条管道上完成双向认证。支持 `session.info`、`session.snapshot`、`session.history`、`session.attach`、`session.resize`、`session.detach` 和 `session.terminate`。例如：
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"session.attach","params":{"cols":120,"rows":30}}
 ```
 
-收到成功响应后由**同一客户端进程**在 5 秒内连接同前缀的 `.vt` 管道，双向传输原始 UTF-8 VT 字节。关闭数据管道即分离。`session.history` 使用单独的 `.hist` 导出管道。所有管道都拒绝远程连接，CLI 还校验同目录的宿主映像和服务端 PID。没有网络监听。旧实验版使用不同管道名称；升级前请用旧 CLI 处理仍在运行的旧会话。
+收到成功响应后由**同一客户端进程**在 5 秒内连接同前缀的 `.vt` 管道，双向传输原始 UTF-8 VT 字节。关闭数据管道即分离。等待数据连接时仍可查询、取消或终止会话；预留期间拒绝第二次接入和并发缩放。`session.history` 与 `session.snapshot` 分别使用 `.hist` 和 `.snap` 导出管道。所有管道都拒绝远程连接，CLI 还校验同目录的宿主映像和服务端 PID。没有网络监听。旧实验版使用不同管道名称；升级前请用旧 CLI 处理仍在运行的旧会话。
 
 **终端输入等价于以会话用户身份执行命令。** `user` 模式信任同登录会话、同权限的本地代码；`key` 模式还要求持有密钥。不要把这些管道代理到不可信环境。
+
+## 多会话压力探针
+
+```cmd
+target\release\host-stress.exe --sessions 2 --history 0,256KiB --idle-ms 200 --lines 200 --tui-ms 200 --cycles 4 --drop-every 2
+```
+
+按预算分别创建真实会话，采集空闲、滚屏、原地刷新和反复接入时的宿主指标。按宿主分别看工作集与私有提交，勿把应用或前端算入。短命令只用于验证采集路径，评估长时间运行时请增加采样时长和轮次。
 
 ## TODO 与取舍
 

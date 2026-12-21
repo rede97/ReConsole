@@ -3,6 +3,7 @@
 use reconsole_protocol::{Secret, credential, generate_key, handoff, pipe};
 mod history;
 mod session;
+mod snapshot;
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::process;

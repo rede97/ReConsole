@@ -162,6 +162,25 @@ namespace
                  cursor.GetDelayEOLWrap() == pos, cursor.IsBlinking(), cursor.IsVisible() };
     }
 
+    // A native attribute change can bisect a wide glyph. Use the leading
+    // cell's style and emit the entire cluster exactly once.
+    void visit_runs(const ROW& row, til::CoordType limit, auto&& visit)
+    {
+        til::CoordType x = 0;
+        til::CoordType boundary = 0;
+        for (const auto& run : row.Attributes().runs())
+        {
+            if (x >= limit) break;
+            boundary += run.length;
+            const auto end = std::min(limit, row.AdjustToGlyphEnd(boundary));
+            if (x < end)
+            {
+                visit(run.value, x, end);
+                x = end;
+            }
+        }
+    }
+
     void append_page(std::string& out, const SCREEN_INFORMATION& screen, const TextBuffer& buffer, til::size size, Changes* patch = nullptr)
     {
         // DECSET 1049 saves the cursor before entering the alternate page.
@@ -204,22 +223,10 @@ namespace
             if (rendition == LineRendition::DoubleWidth) out += "\x1b#6";
             if (rendition == LineRendition::DoubleHeightTop) out += "\x1b#3";
             if (rendition == LineRendition::DoubleHeightBottom) out += "\x1b#4";
-            til::CoordType x = 0;
-            til::CoordType boundary = 0;
-            for (const auto& run : runs)
-            {
-                if (x >= limit) break;
-                boundary += run.length;
-                // A native attribute change can bisect a wide glyph. Use the
-                // leading cell's style and emit the entire cluster exactly once.
-                const auto end = std::min(limit, row.AdjustToGlyphEnd(boundary));
-                if (x < end)
-                {
-                    set_style(out, current, run.value);
-                    append_text(out, row.GetText(x, end));
-                    x = end;
-                }
-            }
+            visit_runs(row, limit, [&](const TextAttribute& attr, auto x, auto end) {
+                set_style(out, current, attr);
+                append_text(out, row.GetText(x, end));
+            });
         };
         for (auto y = top; y < bottom; ++y)
         {
@@ -268,6 +275,62 @@ namespace
             if (vt.GetInputMode(Mode::SgrMouseEncoding)) out += "\x1b[?1006h";
         }
     }
+}
+
+// Borrow the captured UTF-8 until Rust finishes writing it, without retaining
+// a reference to the console or making a second copy for the pipe.
+struct ScreenSnapshot
+{
+    int cols;
+    int rows;
+    int x;
+    int y;
+    bool visible;
+    bool alternate;
+    const char* data;
+    size_t len;
+    std::string* storage;
+};
+
+extern "C" HRESULT rc_capture(ScreenSnapshot* result) noexcept
+try
+{
+    auto storage = std::make_unique<std::string>();
+    auto& text = *storage;
+    auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
+    // This is a pure read: don't run the global UnlockConsole commit hook,
+    // which publishes pending attachments and records history.
+    console.LockConsole();
+    const auto unlock = wil::scope_exit([&] { console.UnlockConsole(); });
+    RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED) || !console.HasActiveOutputBuffer());
+    const auto& screen = console.GetActiveOutputBuffer();
+    const auto& buffer = screen.GetTextBuffer();
+    const auto page = screen.GetVtPageArea();
+    const auto size = page.Dimensions();
+    for (auto y = page.Top(); y < page.BottomExclusive(); ++y)
+    {
+        const auto& row = buffer.GetRowByOffset(y);
+        visit_runs(row, row.GetLastNonSpaceColumn(), [&](const TextAttribute& attr, auto x, auto end) {
+            if (attr.IsInvisible())
+                text.append(end - x, ' ');
+            else
+                append_text(text, row.GetText(x, end));
+        });
+        // Concealment or sanitizing NUL cells can leave additional padding.
+        while (!text.empty() && text.back() == ' ') text.pop_back();
+        text += '\n';
+    }
+    const auto& cursor = buffer.GetCursor();
+    const auto pos = cursor.GetPosition();
+    *result = { size.width, size.height, pos.x, pos.y - page.Top(), cursor.IsVisible(), &screen != &screen.GetMainBuffer(),
+                text.data(), text.size(), storage.release() };
+    return S_OK;
+}
+CATCH_RETURN()
+
+extern "C" void rc_release_capture(std::string* storage) noexcept
+{
+    delete storage;
 }
 
 // Called under LockConsole. No VtIo writer: the reset is for the new peer only.

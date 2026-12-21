@@ -229,9 +229,19 @@ fn abandoned_attach_does_not_resize() {
     assert_eq!(reply["result"], initial);
     drop(ctl);
     let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
-    assert_ne!(
-        unsafe { WaitNamedPipeW(wide.as_ptr(), LIMIT.as_millis() as u32) },
-        0
-    );
+    assert_ne!(unsafe { WaitNamedPipeW(wide.as_ptr(), 1500) }, 0);
     assert_eq!(session.info(), initial);
+    denied(session.command("attach").stdin(Stdio::null()));
+    denied(session.command("resize").args(["48", "36"]));
+    assert!(session.command("detach").status().unwrap().success());
+    assert_eq!(session.info(), initial);
+    let mut peer = View::attach(&session);
+    peer.child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"set /a 12*34\r")
+        .unwrap();
+    peer.expect("408");
+    peer.detach(&session);
 }

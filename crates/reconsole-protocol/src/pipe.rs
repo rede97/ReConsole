@@ -163,7 +163,7 @@ impl Session<'_> {
     }
 
     fn pipe_name(&self, channel: &str) -> io::Result<CString> {
-        if !matches!(channel, "ctl" | "vt" | "hist") {
+        if !matches!(channel, "ctl" | "vt" | "hist" | "snap") {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(CString::new(format!(
@@ -326,6 +326,7 @@ pub fn open_overlapped(
 fn overlapped(
     file: &File,
     timeout_ms: u32,
+    cancelled: impl FnOnce() -> bool,
     start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
 ) -> io::Result<usize> {
     let handle = file.as_raw_handle();
@@ -343,6 +344,11 @@ fn overlapped(
         let err = io::Error::last_os_error();
         if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
             return Err(err);
+        }
+        // A cancellation before submission cannot be seen by CancelIoEx.
+        // Check once after submission, and always reap the OVERLAPPED below.
+        if cancelled() {
+            unsafe { CancelIoEx(handle, ov) };
         }
     }
     let mut bytes = 0;
@@ -367,9 +373,12 @@ fn overlapped(
 
 pub fn read(file: &File, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
     let len = buf.len().min(u32::MAX as usize) as u32;
-    overlapped(file, timeout_ms, |handle, ov| unsafe {
-        ReadFile(handle, buf.as_mut_ptr(), len, null_mut(), ov)
-    })
+    overlapped(
+        file,
+        timeout_ms,
+        || false,
+        |handle, ov| unsafe { ReadFile(handle, buf.as_mut_ptr(), len, null_mut(), ov) },
+    )
 }
 
 pub fn write_all(file: &File, mut buf: &[u8], timeout_ms: u32) -> io::Result<()> {
@@ -377,9 +386,12 @@ pub fn write_all(file: &File, mut buf: &[u8], timeout_ms: u32) -> io::Result<()>
     let mut remaining = timeout_ms;
     while !buf.is_empty() {
         let len = buf.len().min(u32::MAX as usize) as u32;
-        let n = overlapped(file, remaining, |handle, ov| unsafe {
-            WriteFile(handle, buf.as_ptr(), len, null_mut(), ov)
-        })?;
+        let n = overlapped(
+            file,
+            remaining,
+            || false,
+            |handle, ov| unsafe { WriteFile(handle, buf.as_ptr(), len, null_mut(), ov) },
+        )?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -451,7 +463,18 @@ impl Listener {
         expected_pid: Option<u32>,
         timeout_ms: u32,
     ) -> io::Result<u32> {
-        let connection = overlapped(&self.file, timeout_ms, |handle, ov| unsafe {
+        self.connect_unless(session, expected_pid, timeout_ms, || false)
+    }
+
+    /// Pair cancellation with disconnect() to wake a pending connection.
+    pub fn connect_unless(
+        &self,
+        session: Session<'_>,
+        expected_pid: Option<u32>,
+        timeout_ms: u32,
+        cancelled: impl FnOnce() -> bool,
+    ) -> io::Result<u32> {
+        let connection = overlapped(&self.file, timeout_ms, cancelled, |handle, ov| unsafe {
             ConnectNamedPipe(handle, ov)
         });
         let peer = (|| {
