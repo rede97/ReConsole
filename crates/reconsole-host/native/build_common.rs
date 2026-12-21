@@ -176,12 +176,7 @@ fn branding_stage(block: &str, element: &str, branding: &str) -> Option<bool> {
         .then_some(element == "alwaysEnabledBrandingTokens")
 }
 
-fn generate_feature_header(
-    terminal: &Path,
-    output: &Path,
-    cache_changed: bool,
-    headless_host: bool,
-) {
+fn generate_feature_header(terminal: &Path, output: PathBuf) {
     // Equivalent to upstream's Dev branding with a detached HEAD. Keeping this
     // here avoids the PowerShell-based GenerateFeatureFlags.proj target.
     let input = fs::read_to_string(terminal.join("src/features.xml")).unwrap();
@@ -203,7 +198,7 @@ fn generate_feature_header(
         if let Some(value) = branding_stage(block, "alwaysEnabledBrandingTokens", "Dev") {
             enabled = value;
         }
-        if headless_host && name == "Feature_ReceiveIncomingHandoff" {
+        if name == "Feature_ReceiveIncomingHandoff" {
             enabled = false;
         }
         features.push((name.to_owned(), declared.to_owned(), enabled));
@@ -227,21 +222,17 @@ fn generate_feature_header(
     }
     header.push_str("#endif\n");
 
-    if !write_if_changed(output.to_owned(), &header) && cache_changed {
-        // MSBuild compares this output's timestamp against the branding cache.
-        fs::write(output, header).unwrap();
-    }
+    write_if_changed(output, &header);
 }
 
-fn write_if_changed(output: PathBuf, contents: &str) -> bool {
+fn write_if_changed(output: PathBuf, contents: &str) {
     if fs::read_to_string(&output).ok().as_deref() == Some(contents) {
-        return false;
+        return;
     }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(output, contents).unwrap();
-    true
 }
 
 fn vs_tool(pattern: &str) -> PathBuf {
@@ -265,13 +256,13 @@ fn vs_tool(pattern: &str) -> PathBuf {
     )
 }
 
-fn msbuild(root: &Path, terminal: &Path, project: &str) -> Command {
+fn msbuild(root: &Path, terminal: &Path, native: &Path) -> Command {
     let (fmt_include, gsl_include) = ensure_headers(root, terminal);
     let msbuild = vs_tool("MSBuild\\**\\Bin\\amd64\\MSBuild.exe");
 
     let mut command = Command::new(msbuild);
     command
-        .arg(root.join(project))
+        .arg(native.join("host.vcxproj"))
         .args(["/m", "/nologo", "/v:minimal", "/p:Configuration=Release"])
         .args(["/p:Platform=x64", "/p:VcpkgEnabled=false"]);
     property(&mut command, "SolutionDir", terminal.join(""));
@@ -279,7 +270,7 @@ fn msbuild(root: &Path, terminal: &Path, project: &str) -> Command {
     property(
         &mut command,
         "CustomAfterMicrosoftCommonProps",
-        root.join("native/headless-deps.props"),
+        native.join("headless-deps.props"),
     );
     property(&mut command, "HeadlessFmtInclude", fmt_include);
     property(&mut command, "HeadlessGslInclude", gsl_include);

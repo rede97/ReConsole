@@ -34,7 +34,10 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE};
 use zeroize::Zeroize;
 
-use crate::{Secret, SidBuffer, check, token};
+use crate::{
+    Secret,
+    pipe::{SidBuffer, check, token},
+};
 
 const MAX_BLOB: usize = 16 * 1024;
 
@@ -192,32 +195,25 @@ fn write(file: &mut File, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-// Keep the file exclusively open until the host proves it received the key.
-// Roll back by handle, never by a pathname that could have been replaced.
-pub struct PendingFile {
-    file: File,
-    pending: bool,
-}
+// ConDrv can call ExitProcess during launch, bypassing Rust destructors.
+// Let Windows roll back the exclusive file by handle until startup succeeds.
+pub struct PendingFile(File);
 
 impl PendingFile {
-    pub fn persist(mut self) {
-        self.pending = false;
-    }
-}
-
-impl Drop for PendingFile {
-    fn drop(&mut self) {
-        if self.pending {
-            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-            unsafe {
-                SetFileInformationByHandle(
-                    self.file.as_raw_handle(),
-                    FileDispositionInfo,
-                    (&raw const disposition).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
-                );
-            }
+    fn delete_on_close(&self, delete: bool) -> io::Result<()> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: delete };
+        unsafe {
+            check(SetFileInformationByHandle(
+                self.0.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            ))
         }
+    }
+
+    pub fn persist(self) -> io::Result<()> {
+        self.delete_on_close(false)
     }
 }
 
@@ -238,11 +234,9 @@ pub fn save(path: &Path, key: &Secret, context: &[u8]) -> io::Result<PendingFile
     if !(1..=MAX_BLOB).contains(&data.len()) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut pending = PendingFile {
-        file: create(path)?,
-        pending: true,
-    };
-    write(&mut pending.file, data)?;
+    let mut pending = PendingFile(create(path)?);
+    pending.delete_on_close(true)?;
+    write(&mut pending.0, data)?;
     Ok(pending)
 }
 

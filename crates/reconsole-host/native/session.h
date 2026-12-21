@@ -1,5 +1,7 @@
 #pragma once
 
+class TextBuffer;
+
 namespace Microsoft::Console::VirtualTerminal
 {
     class StateMachine;
@@ -10,6 +12,11 @@ namespace reconsole
     // Set exactly once before the first ConDrv worker is created. All other
     // session state (including the snapshot/live boundary) uses LockConsole.
     inline bool persistent = false;
+    inline bool historyEnabled = false;
+    void dirty(const TextBuffer& buffer, int row) noexcept;
+    void scrolling(const TextBuffer& buffer) noexcept;
+    void scrollRows(const TextBuffer& buffer, int firstRow, int size, int delta) noexcept;
+    void record() noexcept;
     inline int firstConsoleArg = 1;
     bool streaming() noexcept;
     inline bool forwarding() noexcept { return !persistent || streaming(); }

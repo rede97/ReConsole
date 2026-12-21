@@ -1,5 +1,8 @@
 //! Optional prelude, before either JSON-RPC or any VT bytes. No fallback.
-use crate::{Secret, read, write_all};
+use crate::{
+    Secret,
+    pipe::{read, write_all},
+};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::fs::File;

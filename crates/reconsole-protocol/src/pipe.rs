@@ -1,14 +1,4 @@
-mod auth;
-pub mod credential;
-pub mod launch;
-
-pub type Secret = zeroize::Zeroizing<[u8; 32]>;
-
-pub fn generate_key() -> std::io::Result<Secret> {
-    let mut key = Secret::default();
-    auth::random(&mut key[..])?;
-    Ok(key)
-}
+use crate::{Secret, auth};
 
 use std::ffi::{CString, OsString};
 use std::fs::File;
@@ -59,6 +49,34 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub const DEFAULT_NAMESPACE: &str = "default";
+pub const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+pub const HISTORY_CHUNK: usize = 32 * 1024;
+
+pub fn history_bytes(value: &str) -> io::Result<usize> {
+    let (digits, unit) = value.split_at(value.bytes().take_while(u8::is_ascii_digit).count());
+    let multiplier = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kib" => 1024,
+        "mib" => 1024 * 1024,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected bytes, KiB or MiB",
+            ));
+        }
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|&n| n <= MAX_HISTORY_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "history size must be 0..=64MiB",
+            )
+        })
+}
 
 /// The owner is a Windows identity, not a user-provided label or a PID.
 /// The logon SID partitions simultaneous logons of the same account.
@@ -118,7 +136,7 @@ impl Namespace {
         name: &'a str,
         key: Option<&'a Secret>,
     ) -> io::Result<Session<'a>> {
-        if !valid_name(name) || self.prefix.len() + name.len() + 13 > 256 {
+        if !valid_name(name) || self.prefix.len() + name.len() + 14 > 256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid session name",
@@ -136,7 +154,7 @@ impl Namespace {
 pub struct Session<'a> {
     pub scope: &'a Namespace,
     pub name: &'a str,
-    key: Option<&'a Secret>,
+    pub(crate) key: Option<&'a Secret>,
 }
 
 impl Session<'_> {
@@ -145,7 +163,7 @@ impl Session<'_> {
     }
 
     fn pipe_name(&self, channel: &str) -> io::Result<CString> {
-        if !matches!(channel, "ctl" | "vt") {
+        if !matches!(channel, "ctl" | "vt" | "hist") {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(CString::new(format!(
@@ -156,7 +174,7 @@ impl Session<'_> {
     }
 }
 
-fn check(success: i32) -> io::Result<()> {
+pub(crate) fn check(success: i32) -> io::Result<()> {
     if success == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -164,7 +182,7 @@ fn check(success: i32) -> io::Result<()> {
     }
 }
 
-fn token(process: HANDLE) -> io::Result<OwnedHandle> {
+pub(crate) fn token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut handle = null_mut();
     unsafe {
         check(OpenProcessToken(process, TOKEN_QUERY, &mut handle))?;
@@ -176,13 +194,17 @@ fn token(process: HANDLE) -> io::Result<OwnedHandle> {
 // smaller headers. The returned SID points into this aligned backing store.
 #[repr(C)]
 #[derive(Default)]
-struct SidBuffer {
+pub(crate) struct SidBuffer {
     groups: TOKEN_GROUPS,
     storage: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
 }
 
 impl SidBuffer {
-    fn query(&mut self, token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<PSID> {
+    pub(crate) fn query(
+        &mut self,
+        token: &OwnedHandle,
+        class: TOKEN_INFORMATION_CLASS,
+    ) -> io::Result<PSID> {
         let buffer = std::ptr::from_mut(self);
         let mut size = 0;
         unsafe {

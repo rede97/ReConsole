@@ -94,6 +94,10 @@ bool reconsole::streaming() noexcept
 
 void reconsole::commit() noexcept
 {
+    if (historyEnabled)
+    {
+        record();
+    }
     publish(false);
 }
 

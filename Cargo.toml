@@ -1,45 +1,20 @@
-[package]
-name = "headless-conhost"
+[workspace]
+resolver = "3"
+members = [
+    "crates/reconsole-host",
+    "crates/reconsole-protocol",
+    "crates/reconsole-cli",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-build = "native/host/build.rs"
 
-[lib]
-name = "reconsole_pipe"
-path = "src/pipe.rs"
-
-[[bin]]
-name = "OpenConsole"
-path = "src/main.rs"
-test = false
-bench = false
-
-[[bin]]
-name = "reconsole"
-path = "src/cli.rs"
-test = false
-bench = false
-
-[dependencies]
+[workspace.dependencies]
+reconsole-protocol = { path = "crates/reconsole-protocol" }
 getrandom = "0.4"
-hmac = "0.13"
-sha2 = "0.11"
-zeroize = "1"
 serde_json = "1"
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Security_Cryptography",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Console",
-    "Win32_System_IO",
-    "Win32_System_Memory",
-    "Win32_System_Pipes",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-] }
+windows-sys = "0.61.2"
 
 [profile.release]
 opt-level = "s"

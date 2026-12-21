@@ -1,4 +1,5 @@
 use super::*;
+use reconsole_protocol::pipe;
 use std::os::windows::fs::OpenOptionsExt;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
@@ -212,7 +213,7 @@ fn abandoned_attach_does_not_resize() {
     // Exercise the public ctl wire directly, deliberately omitting the vt connection.
     let session = session();
     let initial = success(session.command("start").args(["--", "cmd.exe", "/d", "/q"]));
-    let scope = reconsole_pipe::Namespace::current(reconsole_pipe::DEFAULT_NAMESPACE).unwrap();
+    let scope = pipe::Namespace::current(pipe::DEFAULT_NAMESPACE).unwrap();
     let path = format!(r"\\.\pipe\{}{}.ctl", scope.prefix(), session.name);
     let ctl = std::fs::OpenOptions::new()
         .access_mode(FILE_GENERIC_READ | FILE_WRITE_DATA)
@@ -220,10 +221,10 @@ fn abandoned_attach_does_not_resize() {
         .custom_flags(FILE_FLAG_OVERLAPPED)
         .open(&path)
         .unwrap();
-    assert_eq!(reconsole_pipe::server_pid(&ctl).unwrap(), initial["pid"]);
-    reconsole_pipe::write_all(&ctl, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.attach\",\"params\":{\"cols\":48,\"rows\":36}}\n", 1500).unwrap();
+    assert_eq!(pipe::server_pid(&ctl).unwrap(), initial["pid"]);
+    pipe::write_all(&ctl, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.attach\",\"params\":{\"cols\":48,\"rows\":36}}\n", 1500).unwrap();
     let mut buf = [0; 4096];
-    let n = reconsole_pipe::read(&ctl, &mut buf, 1500).unwrap();
+    let n = pipe::read(&ctl, &mut buf, 1500).unwrap();
     let reply: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
     assert_eq!(reply["result"], initial);
     drop(ctl);

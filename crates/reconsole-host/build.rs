@@ -1,4 +1,4 @@
-include!("../build_common.rs");
+include!("native/build_common.rs");
 
 // Specialize only the affected translation units in OUT_DIR. Keep relative
 // includes anchored at the corresponding source directory in host.vcxproj.
@@ -132,7 +132,7 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "for (auto i = 1; i < argc; ++i)",
                 "",
-                "for (auto i = reconsole::firstConsoleArg; i < argc; ++i)",
+                "if (reconsole::persistent) { _headless = true; _width = 120; _height = 30; }\n    for (auto i = reconsole::firstConsoleArg; i < argc; ++i)",
             ),
             (
                 "return IsValidHandle(_vtInHandle) ||",
@@ -219,14 +219,31 @@ fn overlays(src: &Path, out: &Path) {
     // reflow would insert a space that was never written by the application.
     project(
         "buffer/out/textBuffer.cpp",
-        &[(
-            "oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);",
-            "",
-            r#"if (!reconsole::persistent || !oldRow.WasWrapForced() || !oldRow.WasDoubleBytePadded())
+        &[
+            (
+                "_lastMutationId++;",
+                "",
+                "if (reconsole::historyEnabled) { reconsole::dirty(*this, index); }\n    _lastMutationId++;",
+            ),
+            (
+                "GetMutableRowByOffset(0).Reset(fillAttributes);",
+                "",
+                "if (reconsole::historyEnabled) { reconsole::scrolling(*this); }\n    GetMutableRowByOffset(0).Reset(fillAttributes);",
+            ),
+            (
+                "size = std::max(0, size);",
+                "",
+                "size = std::max(0, size);\n    if (reconsole::historyEnabled) { reconsole::scrollRows(*this, firstRow, size, delta); }",
+            ),
+            (
+                "oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);",
+                "",
+                r#"if (!reconsole::persistent || !oldRow.WasWrapForced() || !oldRow.WasDoubleBytePadded())
             {
                 oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);
             }"#,
-        )],
+            ),
+        ],
     );
     for file in [
         "host/_output.cpp",
@@ -244,9 +261,11 @@ fn overlays(src: &Path, out: &Path) {
 
 fn main() {
     assert_eq!(env::var("TARGET").unwrap(), "x86_64-pc-windows-msvc");
-    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = package.parent().unwrap().parent().unwrap();
+    let native = package.join("native");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let terminal = ensure_terminal(&root);
+    let terminal = ensure_terminal(root);
     let src = terminal.join("src");
     let wil = "Microsoft.Windows.ImplementationLibrary";
     let packages = terminal.join("packages");
@@ -257,9 +276,9 @@ fn main() {
     } else {
         ensure_nuget_package(&terminal, &root.join("artifacts/packages"), wil)
     };
-    generate_feature_header(&terminal, &out.join("TilFeatureStaging.h"), false, true);
+    generate_feature_header(&terminal, out.join("TilFeatureStaging.h"));
     overlays(&src, &out);
-    let mut build = msbuild(&root, &terminal, "native/host/host.vcxproj");
+    let mut build = msbuild(root, &terminal, &native);
     property(&mut build, "HostBuild", &out);
     property(&mut build, "WilInclude", wil_dir.join("include"));
     run(&mut build);
@@ -298,13 +317,7 @@ fn main() {
         "cargo:rustc-link-arg-bin=OpenConsole=/MAP:{}",
         out.join("host.map").display()
     );
-    for path in [
-        root.join("native/host"),
-        root.join("native/build_common.rs"),
-        root.join("native/headless-deps.props"),
-        src,
-        terminal.join("dep/nuget/packages.config"),
-    ] {
+    for path in [native, src, terminal.join("dep/nuget/packages.config")] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 }

@@ -1,4 +1,10 @@
-use reconsole_pipe as pipe;
+mod launch;
+
+use reconsole_protocol::{
+    Secret,
+    client::{self, TIMEOUT, control, request},
+    credential, generate_key, pipe,
+};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -20,9 +26,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const HELP: &str = "\
-reconsole start NAME [--cols N --rows N] -- PROGRAM [ARGS...]
+reconsole start NAME [--cols N --rows N] [--history SIZE] -- PROGRAM [ARGS...]
 reconsole list
 reconsole info NAME
+reconsole history NAME [--format text|json] [--limit SIZE]
 reconsole attach NAME [--size-policy fit|preserve] [--cols N --rows N]
 reconsole detach NAME
 reconsole resize NAME COLS ROWS
@@ -31,6 +38,10 @@ reconsole help
 
 Session options (before -- PROGRAM):
   --namespace NAME  Select a namespace (default: default)
+  --history SIZE    In-memory history soft budget (default 0, off).
+                    Bytes, KiB or MiB, up to 64MiB. E.g. 1MiB.
+  --limit SIZE      Select recent whole segments; the latest can exceed SIZE.
+  --format FORMAT   Plain scrolled lines (text, default) or JSON timeline.
   --auth user       Windows identity checks only (default)
   --auth key        Require --key-file PATH
   --key-file PATH   Implies --auth key. Start creates a new per-session
@@ -42,7 +53,6 @@ optionally overriding its initial size. Preserve never resizes the session
 and cannot be combined with --cols or --rows.
 Press Ctrl+] to detach without stopping the session. Kill terminates it.";
 
-const TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(25);
 const RESIZE_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -86,101 +96,6 @@ impl Size {
     }
 }
 
-fn remaining(deadline: Instant) -> io::Result<u32> {
-    let ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis();
-    if ms == 0 {
-        return Err(io::Error::new(ErrorKind::TimedOut, "session timed out"));
-    }
-    Ok(ms as u32)
-}
-
-// The PID comes from the kernel, never just from a JSON response. In particular,
-// don't resize a replacement session if the original host disappeared.
-fn request(
-    session: pipe::Session<'_>,
-    method: &str,
-    params: Value,
-    expected_pid: Option<u32>,
-    deadline: Instant,
-) -> io::Result<Value> {
-    remaining(deadline)?;
-    let file = pipe::open_overlapped(session, "ctl", expected_pid)?;
-    let pid = pipe::server_pid(&file)?;
-    let mut message =
-        serde_json::to_vec(&json!({"jsonrpc":"2.0", "method":method, "params":params, "id":1}))?;
-    message.push(b'\n');
-    let closed = |e: io::Error| {
-        if matches!(
-            e.raw_os_error().map(|v| v as u32),
-            Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
-        ) {
-            io::Error::new(
-                ErrorKind::PermissionDenied,
-                "control connection closed; check session access and --key-file",
-            )
-        } else {
-            e
-        }
-    };
-    pipe::write_all(&file, &message, remaining(deadline)?).map_err(closed)?;
-
-    let mut buf = [0; 4096];
-    let mut used = 0;
-    let malformed = || io::Error::new(ErrorKind::InvalidData, "invalid session response");
-    while used < buf.len() {
-        let count = pipe::read(&file, &mut buf[used..], remaining(deadline)?).map_err(closed)?;
-        if count == 0 {
-            return Err(io::Error::from(ErrorKind::UnexpectedEof));
-        }
-        let start = used;
-        used += count;
-        if buf[start..used].contains(&b'\n') {
-            break;
-        }
-    }
-    drop(file);
-    if buf[used - 1] != b'\n' {
-        return Err(malformed());
-    }
-    let mut response: Value = serde_json::from_slice(&buf[..used])?;
-    if response["jsonrpc"] != "2.0" || response["id"] != 1 {
-        return Err(malformed());
-    }
-    if let Some(error) = response.get("error") {
-        let kind = if error["code"] == -32002 {
-            ErrorKind::WouldBlock
-        } else {
-            ErrorKind::Other
-        };
-        return Err(io::Error::new(
-            kind,
-            error["message"].as_str().ok_or_else(malformed)?.to_owned(),
-        ));
-    }
-    let result = response["result"].take();
-    if matches!(method, "session.info" | "session.attach") {
-        if result["pid"] != pid
-            || result["namespace"] != session.scope.name()
-            || result["owner"] != session.scope.owner()
-            || result["auth"] != session.auth_mode()
-            || !result["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(session.name))
-        {
-            return Err(malformed());
-        }
-    } else if result != true {
-        return Err(malformed());
-    }
-    Ok(result)
-}
-
-fn control(session: pipe::Session<'_>, method: &str, params: Value) -> io::Result<Value> {
-    request(session, method, params, None, Instant::now() + TIMEOUT)
-}
-
 fn wait_ready(process: &OwnedHandle, pid: u32, session: pipe::Session<'_>) -> io::Result<Value> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -205,6 +120,7 @@ fn start(
     name: &str,
     args: &[OsString],
     key_path: Option<&Path>,
+    history: usize,
 ) -> io::Result<()> {
     let split = args
         .iter()
@@ -219,30 +135,29 @@ fn start(
         rows: 30,
     });
     let host = std::env::current_exe()?.with_file_name("OpenConsole.exe");
-    let key = key_path.map(|_| pipe::generate_key()).transpose()?;
+    let key = key_path.map(|_| generate_key()).transpose()?;
     let session = scope.session(name, key.as_ref())?;
     let credential = if let (Some(path), Some(secret)) = (key_path, key.as_ref()) {
-        Some(pipe::credential::save(
-            path,
-            secret,
-            scope.prefix().as_bytes(),
-        )?)
+        Some(credential::save(path, secret, scope.prefix().as_bytes())?)
     } else {
         None
     };
-    let (process, pid) = pipe::launch::spawn(&host, session, size.cols, size.rows, program)?;
-    let result =
-        wait_ready(&process, pid, session).and_then(|info| writeln!(io::stdout(), "{info}"));
+    let (process, pid) = launch::spawn(&host, session, size.cols, size.rows, history, program)?;
+    let result = wait_ready(&process, pid, session).and_then(|info| {
+        writeln!(io::stdout(), "{info}")?;
+        if let Some(file) = credential {
+            file.persist()?;
+        }
+        Ok(())
+    });
     if result.is_err() {
         // This handle refers to our new process, never an existing namesake.
         unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-    } else if let Some(file) = credential {
-        file.persist();
     }
     result
 }
 
-fn list(scope: &pipe::Namespace, key: Option<&pipe::Secret>) -> io::Result<()> {
+fn list(scope: &pipe::Namespace, key: Option<&Secret>) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     for entry in fs::read_dir(r"\\.\pipe\")? {
         let file = entry?.file_name();
@@ -421,9 +336,7 @@ fn attach(session: pipe::Session<'_>, policy: SizePolicy) -> io::Result<()> {
     };
     let window = follow.and_then(ConsoleMode::size);
     let params = initial.or(window).map_or_else(|| json!({}), Size::params);
-    let info = control(session, "session.attach", params)?;
-    let pid = info["pid"].as_u64().expect("verified host PID") as u32;
-    let vt = pipe::open_overlapped(session, "vt", Some(pid))?;
+    let (pid, vt) = client::attach(session, params)?;
     let result = relay(session, pid, Arc::new(vt), follow, window);
     if output.is_some() {
         // A detached TUI can't send its usual cleanup to the local shell.
@@ -445,6 +358,12 @@ fn attach(session: pipe::Session<'_>, policy: SizePolicy) -> io::Result<()> {
     }
 }
 
+fn byte_size(value: Option<&OsStr>) -> io::Result<Option<usize>> {
+    value
+        .map(|s| pipe::history_bytes(s.to_str().ok_or_else(|| invalid("invalid size"))?))
+        .transpose()
+}
+
 fn run(args: &[OsString]) -> io::Result<()> {
     let Some((command, args)) = args.split_first() else {
         return writeln!(io::stdout(), "{HELP}");
@@ -455,6 +374,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
     }
 
     let (mut namespace, mut auth, mut key_path, mut size_policy) = (None, None, None, None);
+    let (mut budget, mut format, mut limit) = (None, None, None);
     let mut rest = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -468,6 +388,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
             Some("--auth") => &mut auth,
             Some("--key-file") => &mut key_path,
             Some("--size-policy") if command == "attach" => &mut size_policy,
+            Some("--history") if command == "start" => &mut budget,
+            Some("--format") if command == "history" => &mut format,
+            Some("--limit") if command == "history" => &mut limit,
             _ => {
                 rest.push(arg.clone());
                 continue;
@@ -501,10 +424,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
                 .ok_or_else(|| invalid("invalid session name"))?,
             args,
             key_path,
+            byte_size(budget)?.unwrap_or_default(),
         );
     }
     let key = key_path
-        .map(|path| pipe::credential::load(path, scope.prefix().as_bytes()))
+        .map(|path| credential::load(path, scope.prefix().as_bytes()))
         .transpose()?;
     if command == "list" && rest.is_empty() {
         return list(&scope, key.as_ref());
@@ -522,6 +446,15 @@ fn run(args: &[OsString]) -> io::Result<()> {
             io::stdout(),
             "{}",
             control(session, "session.info", json!({}))?
+        ),
+        ("history", []) => client::history(
+            io::stdout().lock(),
+            session,
+            format
+                .unwrap_or(OsStr::new("text"))
+                .to_str()
+                .ok_or_else(|| invalid("invalid format"))?,
+            byte_size(limit)?,
         ),
         ("attach", args) => {
             let policy = match size_policy.unwrap_or(OsStr::new("fit")).to_str() {

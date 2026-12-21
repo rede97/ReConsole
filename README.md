@@ -2,15 +2,18 @@
 
 面向 Windows 的无头 OpenConsole 宿主。用 Rust 管理启动和生命周期，静态链接来自 [Microsoft Terminal v1.25.2733.0](https://github.com/microsoft/terminal/tree/v1.25.2733.0) 的 Console Host 与 ConDrv 服务端。一个会话一个宿主，适合运行交互式 Shell、TUI 和命令行 Agent。
 
-**默认模式**可替换应用随附的无头 `OpenConsole.exe`，关闭行为不变。**实验模式**用 `reconsole start` 创建独立本机会话，允许断开后重新接入同一进程。不是微软发行版，也不是 `conpty.dll` 的重写。
+**独立托管**：直接运行 `OpenConsole.exe --persistent work -- cmd.exe /d /q`，允许断开后重新接入同一进程。**默认兼容模式**：可替换应用随附的无头 `OpenConsole.exe`，关闭行为不变。不是微软发行版，也不是 `conpty.dll` 的重写。
 
 **宿主管会话，客户端管布局。** ReConsole 的核心资源是会话（Session），没有窗格（Pane）、窗口树或分屏布局。桌面分屏、侧边栏书签和手机单屏都可以指向同一批独立会话。客户端按需连接和分离，只有需要改变应用看到的字符网格时才请求 `resize`。
 
-[架构设计与协议](docs/architecture.md) 说明了会话、视图与尺寸的职责边界，并区分已实现的本地能力与计划中的 TTerm Service、SSH 和历史恢复。
+[架构设计与协议](docs/architecture.md) 说明了会话、视图与尺寸的职责边界，并区分已实现的本地能力与计划中的 TTerm Service、SSH 接入。
 
 ## 如何工作
 
-应用仍通过微软的 `conpty.dll` 创建伪控制台。DLL 从同目录启动 `OpenConsole.exe`，后者负责 Win32 Console API、输入事件、VT 处理、屏幕缓冲区及尺寸变化。ReConsole 不启动图形渲染线程，不编入 GDI 或 Atlas 绘制引擎。它保留一个不绘制内容的兼容窗口句柄，供依赖 `GetConsoleWindow()` 的程序使用。
+- **独立托管**：`OpenConsole.exe` 自行创建 ConDrv 服务端并直接启动指定程序。命名管道、身份校验、快照和可选历史都在这个进程内。不调用 `CreatePseudoConsole`，不依赖 `conpty.dll`，不需要常驻 CLI、前端或代理。分离后只有宿主和应用自己的进程树。
+- **兼容模式**：终端应用仍可通过微软 `conpty.dll` 创建伪控制台。DLL 从同目录启动 `OpenConsole.exe --headless`。此模式不开放管理管道，不保活。
+
+两种模式共用 Win32 Console API、输入处理、VT 解析和屏幕缓冲区。ReConsole 不启动图形渲染线程，不编入 GDI 或 Atlas 绘制引擎。它保留一个不绘制内容的兼容窗口句柄，供依赖 `GetConsoleWindow()` 的程序使用。
 
 即使没有图形渲染，宿主仍会解析 VT 并更新活动屏幕。可以通过 `ReadConsoleOutputW` 读回字符和传统颜色属性。这不等于保存了前端的全部状态：ConPTY 的缓冲区通常与视口等大，滚出内容不保证留存，部分终端查询仍需前端响应。
 
@@ -27,6 +30,16 @@ cargo build --release
 已有副本可以用 `git submodule update --init --recursive` 补齐 `terminal/`。不要使用缺失上游 tag 的浅克隆。首次构建可能需要通过 Git 和 NuGet 下载 fmt、GSL 和 WIL。构建不用 PowerShell，不修改微软源码。
 
 生成 `target\release\OpenConsole.exe` 和 `target\release\reconsole.exe`，运行时无需分发本项目的 C++ 静态库。Cargo 不会生成或下载 `conpty.dll`。
+
+### 工作区与单独构建
+
+| Cargo 包 | 产物与职责 | 单独构建 |
+| --- | --- | --- |
+| `crates/reconsole-host` | `OpenConsole.exe`，创建控制台、管理会话、快照与历史 | `cargo build --release -p reconsole-host` |
+| `crates/reconsole-protocol` | Rust 库，本地管道、身份校验、凭据与客户端请求 | `cargo build --release -p reconsole-protocol` |
+| `crates/reconsole-cli` | `reconsole.exe`，可选启动器和交互客户端 | `cargo build --release -p reconsole-cli` |
+
+只有宿主需要构建微软 Terminal 的 C++ 代码。Rust 前端可直接依赖 `reconsole-protocol`，通过 `client::control`、`client::attach` 和 `client::history` 管理会话、打开 VT 流、读取历史，不需要启动 CLI。协议库在连接时会核验调用程序同目录的 `OpenConsole.exe`。
 
 ## 在终端应用中试用
 
@@ -53,11 +66,19 @@ target\host-probe.exe target\release\OpenConsole.exe target\release\conpty.dll
 
 ## 实验：本机分离与重连
 
-将两份 EXE 保持在同一目录。独立托管直接启动宿主，不需要 `conpty.dll`。在 `cmd.exe` 中运行：
+只需要 `OpenConsole.exe` 即可创建会话。在交互式 `cmd.exe` 中运行：
 
 ```cmd
 cd target\release
-reconsole start work --cols 120 --rows 30 -- cmd.exe /d /q
+OpenConsole.exe --persistent work -- cmd.exe /d /q
+OpenConsole.exe --persistent coding --namespace tterm --history 1MiB --auth key --key-file "%LOCALAPPDATA%\coding.rckey" --width 120 --height 30 -- omp.exe
+```
+
+`--persistent NAME` 必须在最前面，隐含无头模式和 120×30。把命名空间、历史与鉴权选项放在尺寸参数前，`--` 后指定应用。直启的进程就是常驻宿主，不输出就绪 JSON；若父程序会等待子进程退出，使用非阻塞创建方式。`cmd.exe` 脚本中可用 `start "" OpenConsole.exe ...`。接入前以 `session.info` 确认就绪。
+
+管理命令是可选客户端。使用时把 `reconsole.exe` 放在宿主同目录，便于验证服务端映像。`reconsole start work --cols 120 --rows 30 -- cmd.exe /d /q` 是第一条命令的替代方式，会等待宿主就绪、输出 JSON 并退出，不要重复创建同名会话。
+
+```cmd
 reconsole list
 reconsole attach work
 ```
@@ -79,7 +100,24 @@ reconsole attach work
 
 `preserve` 只约束当前客户端，不锁定会话，也不是只读模式。其他获授权的调用者仍可主动 `resize`。前端视口较小时，如何平移或缩放画面由前端决定，CLI 不会自动缩放字体。
 
-初始尺寸在数据管道通过身份核验后、生成首屏前生效。只申请连接却没有打开数据管道，不会改变正在运行的应用。主屏按原生规则重排，备用屏通常由应用重新绘制。没有额外滚动历史，缩小后已滚出缓冲区的内容不能靠放大找回。
+初始尺寸在数据管道通过身份核验后、生成首屏前生效。只申请连接却没有打开数据管道，不会改变正在运行的应用。主屏按原生规则重排，备用屏通常由应用重新绘制。历史记录不会扩大原生屏幕；缩小时被裁掉的内容不能靠放大找回。
+
+### 可选的内存历史
+
+默认不记录，等同于 `--history 0`。只在创建独立会话时选择预算，不能给已运行的会话补录过去的内容。
+
+```cmd
+reconsole start build --history 1MiB -- cmd.exe /d /q
+reconsole history build
+reconsole history build --format json --limit 256KiB
+reconsole info build
+```
+
+- `history` 默认只打印**主屏已经滚出的文本行**，软换行会拼接。它不包含当前可见屏幕，也不把备用屏的反复重绘当作日志。因此新会话或仅在原地刷新的 TUI 可能没有文本历史。
+- `--format json` 导出按时间排序的快照、显示增量、滚出行和尺寸变化。终端指令经过 JSON 转义，不直接执行。用于分析或在隔离视图中恢复，不要把解码后的内容直接写回自己的 Shell。
+- `--history` 和 `--limit` 接受整数字节数或 `B`、`KiB`、`MiB`，上限 `64MiB`。预算是软目标：只淘汰最旧的完整段，最新段可以单独超额。`--limit` 选择最近的完整段，不修改宿主预算，也不是输出文件字节数的硬上限。
+- `info` 的 `history` 字段报告记录预算、占用、段数、已淘汰段数和丢失区间计数。它不是整个宿主进程的内存用量。记录仅在宿主存活期间有效。
+- 历史读取不需要 `attach`，不占用交互席位，不改变尺寸。普通 `attach` 始终只恢复当前屏幕。使用与其他命令相同的 `--namespace`、`--key-file`。历史可能包含敏感输出，按需开启，并保护好导出的文件。
 
 ### 命名空间与可选密钥
 
@@ -100,13 +138,13 @@ reconsole kill work --namespace tterm --key-file "%LOCALAPPDATA%\work.rckey"
 ```
 
 - `--key-file PATH` 隐含 `--auth key`。显式 `--auth key` 必须提供文件；`--auth user` 不可同时指定文件。选项放在 `-- PROGRAM` 前，之后的参数原样交给应用。
-- `start` 为每个会话生成独立随机密钥，用当前用户的 Windows DPAPI 保护，不覆盖已有文件。其他命令只读取文件。不要传明文密钥、提交凭据或使用不可信目录。退出或 `kill` 不自动删除文件；确认会话已结束后自行删除。
+- `OpenConsole.exe --persistent` 或 `reconsole start` 为每个受保护的会话生成独立随机密钥，用当前用户的 Windows DPAPI 保护，不覆盖已有文件。其他命令只读取文件。不要传明文密钥、提交凭据或使用不可信目录。退出或 `kill` 不自动删除文件；确认会话已结束后自行删除。
 - `list` 仅列出所选命名空间中以当前方式能访问的会话。无密钥时不显示受保护的会话；带文件时仅显示该凭据可访问的会话。Windows 仍可枚举管道名称。
 - 遗失凭据后没有免密接管或重置接口。能以同一用户身份读取文件的本机程序也可能解密它；密钥模式并不隔离恶意同用户进程。
 
 ### 数据流与安全边界
 
-每个宿主只管理一个会话。分离时继续更新原生屏幕，并响应支持的光标位置、尺寸、设备属性和颜色查询。**不定时生成整屏快照，也不积累原始 VT 输出日志。** 快照会重置客户端的终端状态，请使用专用标签页。
+每个宿主只管理一个会话。分离时继续更新原生屏幕，并响应支持的光标位置、尺寸、设备属性和颜色查询。**不定时生成整屏快照，也不积累原始 VT 输出日志。** 开启历史时按增量数据量建立检查点。接入快照会重置客户端的终端状态，请使用专用标签页。
 
 重连请求在控制台完成当前操作、即将释放最外层锁时处理。空闲时不必等待下一次输出。宿主把主屏和活动备用屏的快照排在实时 VT 之前，随后解锁，由独立线程写入管道。慢客户端积压过多或写入超时会被分离，不让 Shell 等待其消费。
 
@@ -115,21 +153,20 @@ reconsole kill work --namespace tterm --key-file "%LOCALAPPDATA%\work.rckey"
 
 快照覆盖可见字符、常见 SGR 样式、光标与部分输入模式，不恢复完整滚动历史、图片、超链接、自定义调色板、滚动边界或所有终端私有扩展。已连接时由前端回应应用发出的查询；协议客户端不能只读不回。普通 `--headless` 会话无法事后转换为独立会话。
 
-控制管道 `\\.\pipe\reconsole.v1.OWNER.LOGON.NAMESPACE.NAME.ctl` 每次连接收发一条以 LF 结尾的 JSON-RPC 2.0 请求和响应（请求最多 4096 字节，数字 id），读完响应后关闭。密钥模式先在每条管道上完成双向认证。支持 `session.info`、`session.attach`、`session.resize`、`session.detach` 和 `session.terminate`。例如：
+控制管道 `\\.\pipe\reconsole.v1.OWNER.LOGON.NAMESPACE.NAME.ctl` 每次连接收发一条以 LF 结尾的 JSON-RPC 2.0 请求和响应（请求最多 4096 字节，数字 id），读完响应后关闭。密钥模式先在每条管道上完成双向认证。支持 `session.info`、`session.history`、`session.attach`、`session.resize`、`session.detach` 和 `session.terminate`。例如：
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"session.attach","params":{"cols":120,"rows":30}}
 ```
 
-收到成功响应后由**同一客户端进程**在 5 秒内连接同前缀的 `.vt` 管道，双向传输原始 UTF-8 VT 字节。关闭数据管道即分离。两条管道都拒绝远程连接，CLI 还校验同目录的宿主映像和服务端 PID。没有网络监听。旧实验版使用不同管道名称；升级前请用旧 CLI 处理仍在运行的旧会话。
+收到成功响应后由**同一客户端进程**在 5 秒内连接同前缀的 `.vt` 管道，双向传输原始 UTF-8 VT 字节。关闭数据管道即分离。`session.history` 使用单独的 `.hist` 导出管道。所有管道都拒绝远程连接，CLI 还校验同目录的宿主映像和服务端 PID。没有网络监听。旧实验版使用不同管道名称；升级前请用旧 CLI 处理仍在运行的旧会话。
 
 **终端输入等价于以会话用户身份执行命令。** `user` 模式信任同登录会话、同权限的本地代码；`key` 模式还要求持有密钥。不要把这些管道代理到不可信环境。
 
-`openconsole-cli/` 是早期的独立 VT 文本快照工具，不在宿主运行路径中。
 
 ## TODO 与取舍
 
-- [ ] **优先评估有界滚动历史。** 以能恢复约 1,000 行为体验目标，不预设固定截断行数。比较按行保留与按字节预算保留：以可独立恢复的快照为起点，保留其后的完整记录，按可恢复的段淘汰，不能从任意字节开始播放。验证宽字符、折行、缩放和备用屏切换，分别测量常驻内存、首屏延迟和传输量。长期运行的 Agent 不应默认回放全部输出；考虑先恢复当前屏幕，历史按需获取。
+- [ ] 对比持续滚屏、原地重绘与空闲三种负载下的历史保留量、常驻内存、首屏延迟和传输量；评估约 1,000 行所需预算。
 - [ ] TTerm 原生直连本地命名管道，省去前台 `reconsole attach` 转接。
 - [ ] 先用 `omp` 做长时间运行与反复分离、重连测试，再评估 Codex 和 Claude Code。
 - [ ] 按实际使用需求评估图片、超链接、自定义调色板及其他终端私有模式的恢复。

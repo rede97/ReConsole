@@ -80,18 +80,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "headless-conhost"
-version = "0.1.0"
-dependencies = [
- "getrandom",
- "hmac",
- "serde_json",
- "sha2",
- "windows-sys",
- "zeroize",
-]
-
-[[package]]
 name = "hmac"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -150,6 +138,37 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "reconsole-cli"
+version = "0.1.0"
+dependencies = [
+ "reconsole-protocol",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
+name = "reconsole-host"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "reconsole-protocol",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
+name = "reconsole-protocol"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "hmac",
+ "serde_json",
+ "sha2",
+ "windows-sys",
+ "zeroize",
+]
 
 [[package]]
 name = "serde"

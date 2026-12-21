@@ -1,6 +1,6 @@
-use reconsole_pipe::{Listener, Session};
+use reconsole_protocol::pipe::{self, Listener, Session};
 use serde_json::{Value, json};
-use std::io;
+use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -253,9 +253,75 @@ fn grid(params: &Value) -> Result<Grid, RpcError> {
     })
 }
 
+// A separate authenticated, read-only transfer must neither acquire the VT
+// slot nor keep the control loop waiting on a slow history consumer.
+struct Export {
+    stream: Listener,
+    limit: Option<usize>,
+    json: bool,
+}
+
+impl Export {
+    fn reserve(session: Session<'_>, params: &Value) -> Result<Self, RpcError> {
+        let json = match params.get("format").map(Value::as_str) {
+            None | Some(Some("text")) => false,
+            Some(Some("json")) => true,
+            _ => return Err(INVALID),
+        };
+        let limit = params
+            .get("limit")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|&n| n > 0 && n <= pipe::MAX_HISTORY_BYTES as u64)
+                    .map(|n| n as usize)
+                    .ok_or(INVALID)
+            })
+            .transpose()?;
+        let stream =
+            Listener::new(session, "hist").map_err(|_| (-32004, "history transfer busy"))?;
+        Ok(Self {
+            stream,
+            limit,
+            json,
+        })
+    }
+
+    fn send(self, session: Session<'_>, pid: u32) -> io::Result<()> {
+        self.stream.connect(session, Some(pid), 5000)?;
+        let view = crate::history::view(self.limit);
+        let mut out =
+            io::BufWriter::with_capacity(pipe::HISTORY_CHUNK, HistoryWriter(&self.stream));
+        view.write(&mut out, self.json)?;
+        out.flush()?;
+        // A clean end is explicit; an interrupted download is never success.
+        self.stream.write_all(&0u32.to_le_bytes(), 3000)?;
+        let _ = self.stream.read(&mut [0], CONTROL_MS);
+        Ok(())
+    }
+}
+
+struct HistoryWriter<'a>(&'a Listener);
+
+impl Write for HistoryWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(pipe::HISTORY_CHUNK);
+        if n != 0 {
+            self.0.write_all(&(n as u32).to_le_bytes(), 3000)?;
+            self.0.write_all(&bytes[..n], 3000)?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        // Writes above are synchronous; there is no additional buffer here.
+        Ok(())
+    }
+}
+
 enum Action {
     None,
     Attach(Listener, Option<Grid>),
+    History(Export),
     Terminate,
 }
 
@@ -283,9 +349,11 @@ fn handle(
     };
     let mut action = Action::None;
     let result = match req["method"].as_str().unwrap() {
-        "session.info" | "session.attach" => {
+        "session.info" | "session.attach" | "session.history" => {
             let (cols, rows) = size()?;
-            if req["method"] == "session.attach" {
+            if req["method"] == "session.history" {
+                action = Action::History(Export::reserve(session, params)?);
+            } else if req["method"] == "session.attach" {
                 if active.is_some() {
                     return Err((-32001, "session already attached"));
                 }
@@ -301,7 +369,8 @@ fn handle(
             json!({
                 "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
                 "auth":session.auth_mode(), "pid":std::process::id(),
-                "cols":cols, "rows":rows, "attached":active.is_some()
+                "cols":cols, "rows":rows, "attached":active.is_some(),
+                "history":crate::history::info()
             })
         }
         "session.resize" => {
@@ -327,6 +396,14 @@ fn handle(
 }
 
 pub fn serve(session: Session<'_>, ctl: Listener) -> ! {
+    thread::scope(|scope| serve_control(scope, session, ctl))
+}
+
+fn serve_control<'s, 'env: 's>(
+    scope: &'s thread::Scope<'s, 'env>,
+    session: Session<'s>,
+    ctl: Listener,
+) -> ! {
     let mut active = None;
     loop {
         let Ok(pid) = ctl.connect(session, None, u32::MAX) else {
@@ -360,6 +437,13 @@ pub fn serve(session: Session<'_>, ctl: Listener) -> ! {
                 if stream.connect(session, Some(pid), 5000).is_ok() {
                     active = Connection::start(stream, size).ok();
                 }
+            }
+            Action::History(export) if sent => {
+                // The named pipe permits only one outstanding transfer.
+                // On failure the reader sees EOF without the final marker.
+                let _ = thread::Builder::new().spawn_scoped(scope, move || {
+                    let _ = export.send(session, pid);
+                });
             }
             Action::Terminate => unsafe { rc_terminate() },
             _ => {}

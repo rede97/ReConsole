@@ -9,11 +9,29 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
+#[path = "detached/history.rs"]
+mod history;
 #[path = "detached/resize.rs"]
 mod resize;
 
-const CLI: &str = env!("CARGO_BIN_EXE_reconsole");
 const LIMIT: Duration = Duration::from_secs(8);
+
+// Cargo only builds CARGO_BIN_EXE_* targets from the package owning this
+// integration test. Build the sibling CLI once, even on a clean checkout.
+fn cli() -> Command {
+    static BUILD: std::sync::Once = std::sync::Once::new();
+    BUILD.call_once(|| {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args(["build", "--quiet", "-p", "reconsole-cli"]);
+        if !cfg!(debug_assertions) {
+            cargo.arg("--release");
+        }
+        assert!(cargo.status().unwrap().success());
+    });
+    Command::new(
+        std::path::Path::new(env!("CARGO_BIN_EXE_OpenConsole")).with_file_name("reconsole.exe"),
+    )
+}
 
 struct Event(OwnedHandle);
 impl Event {
@@ -144,7 +162,7 @@ struct Session {
 }
 impl Session {
     fn command(&self, method: &str) -> Command {
-        let mut cmd = Command::new(CLI);
+        let mut cmd = cli();
         cmd.arg(method);
         if method != "list" {
             cmd.arg(&self.name);
@@ -226,10 +244,7 @@ fn scoped_capabilities() {
         success(&mut protected.command("list"))["pid"],
         initial["pid"]
     );
-    let hidden = Command::new(CLI)
-        .args(["list", "--namespace", &ns])
-        .output()
-        .unwrap();
+    let hidden = cli().args(["list", "--namespace", &ns]).output().unwrap();
     assert!(hidden.status.success() && hidden.stdout.is_empty());
     let file = protected.key.as_ref().unwrap();
     let original = std::fs::read(file).unwrap();
@@ -237,7 +252,7 @@ fn scoped_capabilities() {
     assert_eq!(std::fs::read(file).unwrap(), original);
     let duplicate = key("duplicate");
     denied(
-        Command::new(CLI)
+        cli()
             .args([
                 "start",
                 "WORK",
@@ -256,7 +271,7 @@ fn scoped_capabilities() {
         &["detach"],
         &["kill"],
     ] {
-        let mut cmd = Command::new(CLI);
+        let mut cmd = cli();
         cmd.args([args[0], "work", "--namespace", &ns])
             .args(&args[1..]);
         denied(&mut cmd);
@@ -264,7 +279,7 @@ fn scoped_capabilities() {
     }
     assert_eq!(protected.info(), initial);
     let mixed_case = success(
-        Command::new(CLI)
+        cli()
             .args([
                 "info",
                 "Work",
@@ -287,7 +302,7 @@ fn scoped_capabilities() {
         .write_all(b"set /a 712*61\r")
         .unwrap();
     v.expect("43432");
-    denied(Command::new(CLI).args(["detach", "work", "--namespace", &ns]));
+    denied(cli().args(["detach", "work", "--namespace", &ns]));
     assert_eq!(protected.info()["attached"], true);
     v.detach(&protected);
     let mut restored = View::attach(&protected);
@@ -317,26 +332,26 @@ fn invalid_options_and_failed_start_are_closed() {
         ["--namespace", ".."],
     ] {
         denied(
-            Command::new(CLI)
+            cli()
                 .args(["start", &name])
                 .args(args)
                 .args(["--", "cmd.exe", "/d", "/c", "exit"]),
         );
     }
     denied(
-        Command::new(CLI)
+        cli()
             .args(["start", &name, "--auth", "user", "--key-file"])
             .arg(&path)
             .args(["--", "cmd.exe"]),
     );
     denied(
-        Command::new(CLI)
+        cli()
             .args(["start", &name, "--auth", "key", "--key-file"])
             .arg(&path)
             .args(["--", "missing-reconsole-command-24098.exe"]),
     );
     assert!(!path.exists());
-    denied(Command::new(CLI).args(["info", &name]));
+    denied(cli().args(["info", &name]));
 }
 
 struct View {

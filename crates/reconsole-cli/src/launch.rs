@@ -1,17 +1,12 @@
-use crate::{Secret, check};
+use reconsole_protocol::{handoff, pipe::Session};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{
-    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-};
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -35,20 +30,12 @@ fn append_arg(command: &mut Vec<u16>, arg: &OsStr) {
     command.push(34);
 }
 
-fn key_pipe(key: &Secret) -> io::Result<OwnedHandle> {
-    let mut read = null_mut();
-    let mut write = null_mut();
-    // Null security attributes make both ends non-inheritable. Queue the
-    // entire key and close the writer before starting the reader process.
-    let (read, mut write) = unsafe {
-        check(CreatePipe(&mut read, &mut write, null(), key.len() as u32))?;
-        (
-            OwnedHandle::from_raw_handle(read),
-            File::from_raw_handle(write),
-        )
-    };
-    write.write_all(&key[..])?;
-    Ok(read)
+fn check(success: i32) -> io::Result<()> {
+    if success == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 // The opaque list needs pointer-aligned storage and explicit destruction
@@ -88,13 +75,13 @@ impl Drop for Attributes {
 
 pub fn spawn(
     image: &Path,
-    session: crate::Session<'_>,
+    session: Session<'_>,
     cols: u16,
     rows: u16,
+    history: usize,
     args: &[OsString],
 ) -> io::Result<(OwnedHandle, u32)> {
     let image: Vec<_> = image.as_os_str().encode_wide().chain([0]).collect();
-    let key = session.key;
     let mut command: Vec<_> = format!(
         "OpenConsole.exe --persistent {} --namespace {}",
         session.name,
@@ -106,11 +93,10 @@ pub fn spawn(
     let mut flags = DETACHED_PROCESS;
     // The attribute points to `handle`; both it and the pipe must outlive
     // the list. Never inherit the launcher's stdio or other handles.
-    let reader;
+    let reader = handoff::prepare(session)?;
     let handle;
     let mut attributes;
-    if let Some(key) = key {
-        reader = key_pipe(key)?;
+    if let Some(reader) = &reader {
         handle = reader.as_raw_handle();
         command.extend(format!(" --auth-handle {}", handle as usize).encode_utf16());
         attributes = Attributes::new()?;
@@ -136,6 +122,9 @@ pub fn spawn(
     } else {
         startup.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32;
     }
+    if history != 0 {
+        command.extend(format!(" --history {history}").encode_utf16());
+    }
     command.extend(format!(" --headless --width {cols} --height {rows} --").encode_utf16());
     for arg in args {
         append_arg(&mut command, arg);
@@ -150,7 +139,7 @@ pub fn spawn(
             command.as_mut_ptr(),
             null(),
             null(),
-            key.is_some().into(),
+            reader.is_some().into(),
             flags,
             null(),
             null(),
@@ -163,42 +152,4 @@ pub fn spawn(
             child.dwProcessId,
         ))
     }
-}
-
-/// Consume the launcher's one-shot pipe before starting any console client.
-///
-/// # Safety
-/// The caller must exclusively own the supplied inherited pipe handle and
-/// must not use it after this call. No other reads may be pending.
-pub unsafe fn receive(handle: usize) -> io::Result<Secret> {
-    // Reject null, pseudo handles, and tagged aliases before adopting a
-    // command-line value. A protected handle cannot safely be dropped.
-    if handle == 0 || handle > u32::MAX as usize || handle & 3 != 0 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let handle = handle as HANDLE;
-    let mut flags = 0;
-    unsafe { check(GetHandleInformation(handle, &mut flags))? };
-    if flags != HANDLE_FLAG_INHERIT || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut reader = unsafe { File::from_raw_handle(handle) };
-    let mut available = 0;
-    unsafe {
-        check(SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))?;
-        check(PeekNamedPipe(
-            handle,
-            null_mut(),
-            0,
-            null_mut(),
-            &mut available,
-            null_mut(),
-        ))?;
-    }
-    let mut key = Secret::default();
-    if available as usize != key.len() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    reader.read_exact(&mut key[..])?;
-    Ok(key)
 }
