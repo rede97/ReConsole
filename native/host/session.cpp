@@ -32,50 +32,87 @@ namespace
         std::wstring text;
     };
 
-    std::unique_ptr<Input> input;
-    bool partial = false;
-    bool resync = false;
-    bool lagging = false;
-
-    void snapshot()
+    enum class Phase
     {
-        const auto vt = reconsole_snapshot();
-        THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW), !rc_enqueue(vt.data(), vt.size(), true));
+        Detached,
+        Pending, // Waiting for a complete update, no live writer yet.
+        Preview, // Sent committed cells only; must not forward a VT suffix.
+        Live,
+        Failed,
+    };
+
+    std::unique_ptr<Input> input;
+    Phase phase = Phase::Detached;
+
+    // Called under the outermost console lock, never from inside the parser.
+    // Queue the snapshot and enable forwarding in the same critical section.
+    void publish(bool expired) noexcept
+    {
+        if (phase != Phase::Pending && phase != Phase::Preview)
+        {
+            return;
+        }
+
+        const auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
+        const auto& screen = console.GetActiveOutputBuffer();
+        const auto ground = reconsole::atGround(screen.GetStateMachine());
+        if (phase == Phase::Preview)
+        {
+            if (!ground)
+            {
+                return;
+            }
+        }
+        else if (!expired && (!ground || console.GetRenderSettings().GetRenderMode(
+                     Microsoft::Console::Render::RenderSettings::Mode::SynchronizedOutput)))
+        {
+            return;
+        }
+
+        try
+        {
+            const auto vt = reconsole_snapshot();
+            if (rc_enqueue(vt.data(), vt.size(), true))
+            {
+                phase = ground ? Phase::Live : Phase::Preview;
+                return;
+            }
+        }
+        catch (...)
+        {
+            // A replay failure belongs to the peer, not the writing application.
+            rc_abort_stream();
+        }
+        phase = Phase::Failed;
     }
 }
 
 bool reconsole::streaming() noexcept
 {
-    return input && !resync && !lagging;
+    return phase == Phase::Live;
 }
 
-void reconsole::boundary(const bool ground)
+void reconsole::commit() noexcept
 {
-    partial = !ground;
-    if (ground && resync)
+    publish(false);
+}
+
+// The reader waits outside LockConsole. If the application pauses indefinitely
+// inside a frame, the attachment may show committed cells, never a raw suffix.
+extern "C" void rc_snapshot_timeout() noexcept
+{
+    const ConsoleLock lock;
+    if (phase == Phase::Pending)
     {
-        // GetVtWriterForBuffer was empty at the start of this write. Its
-        // effects are all in the buffer now, including the split sequence.
-        try
-        {
-            snapshot();
-        }
-        catch (...)
-        {
-            // A failed re-sync must disconnect the peer, not fail the
-            // application's WriteConsole call or forward a partial sequence.
-            rc_abort_stream();
-            lagging = true;
-        }
-        resync = false;
+        publish(true);
     }
 }
 
 void reconsole::output(const std::string_view bytes) noexcept
 {
-    if (streaming())
+    if (streaming() && !rc_enqueue(bytes.data(), bytes.size(), false))
     {
-        lagging = !rc_enqueue(bytes.data(), bytes.size(), false);
+        phase = Phase::Failed;
     }
 }
 
@@ -83,6 +120,7 @@ void reconsole::finish() noexcept
 {
     if (input)
     {
+        publish(true);
         rc_drain();
     }
 }
@@ -120,11 +158,9 @@ extern "C" HRESULT rc_attach() noexcept
 try
 {
     const ConsoleLock lock;
-    auto next = std::make_unique<Input>();
-    snapshot();
-    resync = partial;
-    lagging = false;
-    input = std::move(next);
+    input = std::make_unique<Input>();
+    phase = Phase::Pending;
+    // Even an idle shell gets a commit at this lock's release.
     return S_OK;
 }
 CATCH_RETURN()
@@ -146,8 +182,8 @@ CATCH_RETURN()
 extern "C" void rc_detach() noexcept
 {
     const ConsoleLock lock;
+    phase = Phase::Detached;
     input.reset();
-    resync = false;
 }
 
 extern "C" void rc_terminate() noexcept

@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn rc_size(cols: *mut i32, rows: *mut i32) -> i32;
     fn rc_resize(cols: i32, rows: i32) -> i32;
     fn rc_attach() -> i32;
+    fn rc_snapshot_timeout();
     fn rc_input(data: *const u8, len: usize) -> i32;
     fn rc_detach();
     fn rc_terminate();
@@ -19,12 +20,14 @@ unsafe extern "C" {
 #[derive(Default)]
 struct Queue {
     bytes: Vec<u8>,
+    live_bytes: usize,
     sending: bool,
     closed: bool,
 }
 
 static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
     bytes: Vec::new(),
+    live_bytes: 0,
     sending: false,
     closed: true,
 });
@@ -38,10 +41,19 @@ unsafe extern "C" fn rc_enqueue(data: *const u8, len: usize, snapshot: bool) -> 
     }
     // A pathological client must not stall a shell or grow an unbounded log.
     // On overflow disconnect it: the next attach always gets a new snapshot.
-    let limit: usize = if snapshot { 16 << 20 } else { 2 << 20 };
-    if len > limit.saturating_sub(q.bytes.len()) {
+    // The first live write may arrive before the writer has taken a large
+    // snapshot. Its 2 MiB budget must not include that snapshot.
+    let remaining = if snapshot {
+        (16_usize << 20).saturating_sub(q.bytes.len())
+    } else {
+        (2 << 20) - q.live_bytes
+    };
+    if len > remaining {
         q.closed = true;
     } else {
+        if !snapshot {
+            q.live_bytes += len;
+        }
         // SAFETY: the native writer keeps the string alive for this call only.
         q.bytes
             .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
@@ -86,6 +98,7 @@ fn write_stream(stream: &Listener) {
             break;
         }
         std::mem::swap(&mut buf, &mut q.bytes);
+        q.live_bytes = 0;
         q.sending = true;
         drop(q);
         if stream.write_all(&buf, 3000).is_err() {
@@ -98,6 +111,37 @@ fn write_stream(stream: &Listener) {
         }
     }
     stream.disconnect();
+}
+
+fn read_stream(stream: &Listener, mut deadline: Option<Instant>) {
+    // Only the reader ever calls back into the console. During final teardown
+    // the host can hold LockConsole while waiting for the writer to drain.
+    let mut buf = [0u8; 4096];
+    loop {
+        let timeout = if let Some(end) = deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // Rechecked under LockConsole in case a frame just committed.
+                unsafe { rc_snapshot_timeout() };
+                deadline = None;
+                continue;
+            }
+            remaining.as_millis().max(1) as u32
+        } else {
+            u32::MAX
+        };
+        match stream.read(&mut buf, timeout) {
+            Ok(0) => break,
+            Ok(n) => {
+                // SAFETY: rc_input consumes the borrowed bytes synchronously.
+                if unsafe { rc_input(buf.as_ptr(), n) } < 0 {
+                    break;
+                }
+            }
+            Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::TimedOut => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 struct Connection {
@@ -114,6 +158,14 @@ impl Connection {
             // SAFETY: control loop grants one attachment, joins before reuse,
             // and checks that ConDrv has initialized the console first.
             if unsafe { rc_attach() } >= 0 {
+                // Before the writer starts, an empty queue means the kernel
+                // deferred the initial snapshot. No timer in detached mode.
+                let deadline = OUTPUT
+                    .lock()
+                    .unwrap()
+                    .bytes
+                    .is_empty()
+                    .then(|| Instant::now() + Duration::from_millis(250));
                 thread::scope(|scope| {
                     let Ok(_writer) =
                         thread::Builder::new().spawn_scoped(scope, || write_stream(&reader))
@@ -121,13 +173,7 @@ impl Connection {
                         reader.disconnect();
                         return;
                     };
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = reader.read(&mut buf, u32::MAX) {
-                        // SAFETY: rc_input consumes the borrowed bytes synchronously.
-                        if n == 0 || unsafe { rc_input(buf.as_ptr(), n) } < 0 {
-                            break;
-                        }
-                    }
+                    read_stream(&reader, deadline);
                     rc_abort_stream();
                 });
                 unsafe { rc_detach() };

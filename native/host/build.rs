@@ -187,14 +187,31 @@ fn overlays(src: &Path, out: &Path) {
             "if (reconsole::persistent) { break; }\n            write(offset, injection.offset);",
         )],
     );
-    // A client may arrive in the middle of a CSI or OSC. Never send a bare
-    // suffix into a fresh terminal: resnapshot at the next parser boundary.
+    // The parser state is private. Bind a read-only accessor inside its
+    // constructor rather than maintaining a second copy across resets, macros
+    // and screen buffer switches. No callbacks in the parsing hot path.
     project(
         "terminal/parser/stateMachine.cpp",
         &[(
-            "// If we're at the end of the string and have remaining un-printed characters,",
+            "_parserMode.set(Mode::AcceptC1, _isEngineForInput);",
             "",
-            "if (reconsole::persistent && !_isEngineForInput) { reconsole::boundary(_state == VTStates::Ground); }\n    // If we're at the end of the string and have remaining un-printed characters,",
+            r#"_parserMode.set(Mode::AcceptC1, _isEngineForInput);
+    if (reconsole::persistent && !_isEngineForInput)
+    {
+        reconsole::atGround = [](const StateMachine& parser) noexcept {
+            return parser._state == VTStates::Ground;
+        };
+    }"#,
+        )],
+    );
+    // ProcessCtrlEvents releases the last level of the console lock. At
+    // this point nested writes, viewport changes and VT writers have ended.
+    project(
+        "host/handle.cpp",
+        &[(
+            "ProcessCtrlEvents();",
+            "",
+            "if (reconsole::persistent) { reconsole::commit(); }\n        ProcessCtrlEvents();",
         )],
     );
     for file in [

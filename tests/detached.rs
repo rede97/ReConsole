@@ -98,6 +98,37 @@ fn console_client() {
     write("45;67mSPLIT_COMPLETE\x1b[0m");
     assert_eq!(read(), "c");
     write("\x1b[?1049l\x1b[?25hBACK_ON_MAIN");
+    advance.wait();
+
+    // Do not finish the frame until the new connection has sent input. This
+    // forces an actual mid-frame attach without sleeps or scheduling guesses.
+    write("\x1b[?2026h\x1b[H\x1b[2JINCOMPLETE_FRAME");
+    ready.signal();
+    assert_eq!(read(), "d");
+    write("\x1b[H\x1b[2JCOMMITTED_FRAME\x1b[?2026l");
+    for i in 0..64 {
+        write(&format!("|{i:02}"));
+    }
+    write("BURST_END");
+    advance.wait();
+
+    // No more writes until the viewer sees the timeout snapshot.
+    write("\x1b[?2026h\x1b[H\x1b[2JFRAME_WITHOUT_END");
+    ready.signal();
+    assert_eq!(read(), "e");
+    write("\x1b[?2026lLIVE_AFTER_TIMEOUT");
+    advance.wait();
+
+    // SetConsoleMode resets the parser without another VT ProcessString.
+    // The next legacy write must go live, not wait for a stale CSI.
+    write("\x1b[H\x1b[2JRESET_TEST\x1b[38;");
+    ready.signal();
+    assert_eq!(read(), "f");
+    assert_ne!(
+        unsafe { SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT) },
+        0
+    );
+    write("LEGACY_AFTER_RESET");
     assert_eq!(read(), "q");
     write("FINISHED_OK");
 }
@@ -176,6 +207,10 @@ impl View {
             .write_all(&[key])
             .unwrap();
     }
+    fn detach(mut self, session: &Session) {
+        assert!(session.command("detach").status().unwrap().success());
+        self.exited();
+    }
     fn exited(&mut self) {
         let end = Instant::now() + LIMIT;
         while self.child.try_wait().unwrap().is_none() {
@@ -234,8 +269,7 @@ fn reconnect_same_process() {
     assert!(!session.command("attach").output().unwrap().status.success());
     view.send(b'a');
     view.expect("LIVE_ONE");
-    assert!(session.command("detach").status().unwrap().success());
-    view.exited();
+    view.detach(&session);
     advance.signal();
     ready.wait();
     let mut next = View::attach(&session);
@@ -264,7 +298,42 @@ fn reconnect_same_process() {
     );
     next.send(b'c');
     next.expect("BACK_ON_MAIN");
-    next.send(b'q');
-    next.expect("FINISHED_OK");
-    next.exited();
+    next.detach(&session);
+
+    advance.signal();
+    ready.wait();
+    let mut frame = View::attach(&session);
+    frame.send(b'd');
+    frame.expect("BURST_END");
+    let output = String::from_utf8_lossy(&frame.screen);
+    assert!(!output.contains("INCOMPLETE_FRAME"), "{output:?}");
+    assert_eq!(output.matches("COMMITTED_FRAME").count(), 1);
+    let burst: String = (0..64).map(|i| format!("|{i:02}")).collect();
+    assert!(output.ends_with(&format!("{burst}BURST_END")), "{output:?}");
+    assert_eq!(output.matches("\x1bc").count(), 1);
+    frame.detach(&session);
+
+    advance.signal();
+    ready.wait();
+    let mut stalled = View::attach(&session);
+    stalled.expect("FRAME_WITHOUT_END");
+    stalled.send(b'e');
+    stalled.expect("LIVE_AFTER_TIMEOUT");
+    assert_eq!(
+        String::from_utf8_lossy(&stalled.screen)
+            .matches("\x1bc")
+            .count(),
+        1
+    );
+    stalled.detach(&session);
+
+    advance.signal();
+    ready.wait();
+    let mut reset = View::attach(&session);
+    reset.expect("RESET_TEST");
+    reset.send(b'f');
+    reset.expect("LEGACY_AFTER_RESET");
+    reset.send(b'q');
+    reset.expect("FINISHED_OK");
+    reset.exited();
 }
