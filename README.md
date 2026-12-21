@@ -6,7 +6,13 @@
 
 **宿主管会话，客户端管布局。** ReConsole 的核心资源是会话（Session），没有窗格（Pane）、窗口树或分屏布局。桌面分屏、侧边栏书签和手机单屏都可以指向同一批独立会话。客户端按需连接和分离，只有需要改变应用看到的字符网格时才请求 `resize`。
 
-[架构设计与协议](docs/architecture.md) 说明了会话、视图与尺寸的职责边界，并区分已实现的本地能力与计划中的 TTerm Service、SSH 接入。
+## 为什么让会话独立于窗口
+
+和 Agent 一起编程时，人可以守着一个终端反复输入、查看结果。让多个 Agent 在后台连续工作几小时后，人的问题变成了：**哪些会话需要我，现在从哪里接手，处理完能否直接离开？** 启动命令只是第一步。我们希望人离开时，Agent 能继续运行，图形界面和渲染缓存则可以全部释放，把内存留给任务本身。
+
+为此，我们计划**另起一个开源的会话管理与远控项目**，不在 TTerm 上改造。目标是从桌面、Android 或 iOS 按需查看和接管会话。用户可以基于公开协议实现自己的客户端，不必采用相同的界面或渲染框架。
+
+当前 ReConsole 只支持 Windows 本机托管。`reconsole-view` 是验证客户端能否随时退出、重新接入的单窗口原型，不是远程入口。[架构与安全设计](docs/architecture.md) 说明了预研依据、跨平台宿主与鉴权路线，以及远程访问的安全边界。
 
 ## 如何工作
 
@@ -40,6 +46,26 @@ cargo build --release
 | `crates/reconsole-cli` | `reconsole.exe`，可选启动器和交互客户端 | `cargo build --release -p reconsole-cli` |
 
 只有宿主需要构建微软 Terminal 的 C++ 代码。Rust 前端可直接依赖 `reconsole-protocol`，通过 `client::control`、`client::attach` 和 `client::history` 管理会话、打开 VT 流、读取历史，不需要启动 CLI。协议库在连接时会核验调用程序同目录的 `OpenConsole.exe`。
+
+### 预研：单窗口 CPU 客户端
+
+`crates/reconsole-view` 是独立的 Windows 客户端，默认构建不包含它。它使用 [CPUI](https://github.com/DEEIX-AI/cpui) 的 CPU 画布，参考 [ELYTerminal](https://github.com/ELY-Open-Source/ELYTerminal) 将 VT 解析和窗口绘制分开。`alacritty_terminal` 只解析已连接的 VT 流，不启动 PTY。客户端直接连接本机管道，不需要 `reconsole.exe` 或 `conpty.dll`。
+
+```cmd
+cargo build --release -p reconsole-host -p reconsole-view
+cd target\release
+reconsole-view start work -- cmd.exe /d /q
+```
+
+关闭窗口或按 **Ctrl+]** 只分离，不结束后台程序。重新接入时可调整字体：
+
+```cmd
+reconsole-view attach work --font "Consolas, 'JetBrainsMono NF', 微软雅黑" --font-size 16
+```
+
+- 每个进程只打开一个窗口、接入一个会话。窗口大小决定后台网格，重连恢复当前屏幕；滚轮只浏览本次连接的少量滚动内容，不下载宿主历史。
+- 只提供 VS Code Dark+ 终端配色。`--font` 按顺序指定本机字体族，缺字时依次回退；默认是 Consolas、JetBrainsMono NF、Microsoft YaHei。字号按逻辑像素设置，范围 8–36。未打包字体，Nerd Font 图标需要本机安装对应字体。
+- `start`、`attach` 均可加 `--namespace NAME`、`--key-file PATH`，创建会话时用新文件，重连时读取原文件。`start` 还可用 `--history 256KiB` 开启宿主历史。参数均在 `-- PROGRAM` 前指定。退出 Shell 或使用 `reconsole kill work` 才结束会话。
 
 ## 在终端应用中试用
 
@@ -163,11 +189,11 @@ reconsole kill work --namespace tterm --key-file "%LOCALAPPDATA%\work.rckey"
 
 **终端输入等价于以会话用户身份执行命令。** `user` 模式信任同登录会话、同权限的本地代码；`key` 模式还要求持有密钥。不要把这些管道代理到不可信环境。
 
-
 ## TODO 与取舍
 
 - [ ] 对比持续滚屏、原地重绘与空闲三种负载下的历史保留量、常驻内存、首屏延迟和传输量；评估约 1,000 行所需预算。
-- [ ] TTerm 原生直连本地命名管道，省去前台 `reconsole attach` 转接。
+- [ ] 验证大量后台会话仅按需打开视图时的资源占用、接入延迟和状态一致性。
+- [ ] 为 Linux、macOS 设计会话后端和本机鉴权，明确各平台能提供的身份保证。
 - [ ] 先用 `omp` 做长时间运行与反复分离、重连测试，再评估 Codex 和 Claude Code。
 - [ ] 按实际使用需求评估图片、超链接、自定义调色板及其他终端私有模式的恢复。
 

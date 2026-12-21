@@ -4,6 +4,12 @@ members = [
     "crates/reconsole-host",
     "crates/reconsole-protocol",
     "crates/reconsole-cli",
+    "crates/reconsole-view",
+]
+default-members = [
+    "crates/reconsole-host",
+    "crates/reconsole-protocol",
+    "crates/reconsole-cli",
 ]
 
 [workspace.package]
