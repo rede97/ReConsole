@@ -138,10 +138,8 @@ try
 }
 CATCH_RETURN()
 
-extern "C" HRESULT rc_resize(int cols, int rows) noexcept
-try
+static HRESULT resizeLocked(int cols, int rows)
 {
-    const ConsoleLock lock;
     auto& console = ServiceLocator::LocateGlobals().getConsoleInformation();
     RETURN_HR_IF(E_PENDING, WI_IsFlagClear(console.Flags, CONSOLE_INITIALIZED));
     const auto size = console.GetActiveOutputBuffer().GetViewport().Dimensions();
@@ -152,13 +150,27 @@ try
     }
     return S_OK;
 }
-CATCH_RETURN()
 
-extern "C" HRESULT rc_attach() noexcept
+extern "C" HRESULT rc_resize(int cols, int rows) noexcept
 try
 {
     const ConsoleLock lock;
-    input = std::make_unique<Input>();
+    return resizeLocked(cols, rows);
+}
+CATCH_RETURN()
+
+extern "C" HRESULT rc_attach(int cols, int rows) noexcept
+try
+{
+    const ConsoleLock lock;
+    auto next = std::make_unique<Input>();
+    // (0, 0) means no size was requested. The outermost unlock publishes
+    // the snapshot only after the new grid and input state are both ready.
+    if (cols || rows)
+    {
+        RETURN_IF_FAILED(resizeLocked(cols, rows));
+    }
+    input = std::move(next);
     phase = Phase::Pending;
     // Even an idle shell gets a commit at this lock's release.
     return S_OK;

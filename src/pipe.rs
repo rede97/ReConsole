@@ -1,3 +1,15 @@
+mod auth;
+pub mod credential;
+pub mod launch;
+
+pub type Secret = zeroize::Zeroizing<[u8; 32]>;
+
+pub fn generate_key() -> std::io::Result<Secret> {
+    let mut key = Secret::default();
+    auth::random(&mut key[..])?;
+    Ok(key)
+}
+
 use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io;
@@ -11,6 +23,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidA;
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, EqualSid, GetTokenInformation,
     InitializeAcl, InitializeSecurityDescriptor, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
@@ -45,16 +58,102 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-pub fn path(name: &str, channel: &str) -> String {
-    format!(r"\\.\pipe\reconsole.{name}.{channel}")
+pub const DEFAULT_NAMESPACE: &str = "default";
+
+/// The owner is a Windows identity, not a user-provided label or a PID.
+/// The logon SID partitions simultaneous logons of the same account.
+pub struct Namespace {
+    owner: String,
+    name: String,
+    prefix: String,
 }
 
-fn pipe_name(name: &str, channel: &str) -> io::Result<CString> {
-    if !valid_name(name) || !matches!(channel, "ctl" | "vt") {
-        return Err(io::ErrorKind::InvalidInput.into());
+impl Namespace {
+    pub fn current(name: &str) -> io::Result<Self> {
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid namespace",
+            ));
+        }
+        let token = token(unsafe { GetCurrentProcess() })?;
+        let sid = |class| -> io::Result<String> {
+            let mut buffer = SidBuffer::default();
+            let sid = buffer.query(&token, class)?;
+            let mut text = null_mut();
+            // SAFETY: sid points into buffer. Windows owns the NUL-terminated
+            // decimal SID representation until we free it with LocalFree.
+            unsafe {
+                check(ConvertSidToStringSidA(sid, &mut text))?;
+                let value = std::ffi::CStr::from_ptr(text.cast())
+                    .to_string_lossy()
+                    .into_owned();
+                windows_sys::Win32::Foundation::LocalFree(text.cast());
+                Ok(value)
+            }
+        };
+        let owner = sid(TokenUser)?;
+        let logon = sid(TokenLogonSid)?;
+        let name = name.to_ascii_lowercase();
+        let prefix = format!("reconsole.v1.{owner}.{logon}.{name}.");
+        Ok(Self {
+            owner,
+            name,
+            prefix,
+        })
     }
-    // The complete path is ASCII, including all caller-supplied components.
-    Ok(CString::new(path(name, channel))?)
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub fn session<'a>(
+        &'a self,
+        name: &'a str,
+        key: Option<&'a Secret>,
+    ) -> io::Result<Session<'a>> {
+        if !valid_name(name) || self.prefix.len() + name.len() + 13 > 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid session name",
+            ));
+        }
+        Ok(Session {
+            scope: self,
+            name,
+            key,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Session<'a> {
+    pub scope: &'a Namespace,
+    pub name: &'a str,
+    key: Option<&'a Secret>,
+}
+
+impl Session<'_> {
+    pub fn auth_mode(&self) -> &'static str {
+        if self.key.is_some() { "key" } else { "user" }
+    }
+
+    fn pipe_name(&self, channel: &str) -> io::Result<CString> {
+        if !matches!(channel, "ctl" | "vt") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(CString::new(format!(
+            r"\\.\pipe\{}{}.{channel}",
+            self.scope.prefix,
+            self.name.to_ascii_lowercase()
+        ))?)
+    }
 }
 
 fn check(success: i32) -> io::Result<()> {
@@ -145,8 +244,12 @@ pub fn server_pid(file: &File) -> io::Result<u32> {
     Ok(pid)
 }
 
-pub fn open_overlapped(name: &str, channel: &str) -> io::Result<File> {
-    let name = pipe_name(name, channel)?;
+pub fn open_overlapped(
+    session: Session<'_>,
+    channel: &str,
+    expected_pid: Option<u32>,
+) -> io::Result<File> {
+    let name = session.pipe_name(channel)?;
     let open = || unsafe {
         CreateFileA(
             name.as_ptr().cast(),
@@ -171,7 +274,14 @@ pub fn open_overlapped(name: &str, channel: &str) -> io::Result<File> {
         }
     }
     let file = unsafe { File::from_raw_handle(handle) };
-    let server = verify_peer(server_pid(&file)?)?;
+    let pid = server_pid(&file)?;
+    if expected_pid.is_some_and(|expected| expected != pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "session name belongs to another host",
+        ));
+    }
+    let server = verify_peer(pid)?;
     let expected = image(unsafe { GetCurrentProcess() })?.with_file_name("OpenConsole.exe");
     let actual = image(server.as_raw_handle())?;
     if !actual
@@ -182,6 +292,9 @@ pub fn open_overlapped(name: &str, channel: &str) -> io::Result<File> {
             io::ErrorKind::PermissionDenied,
             "pipe server is not the adjacent OpenConsole.exe",
         ));
+    }
+    if let Some(key) = session.key {
+        auth::client(&file, key, name.as_bytes(), pid)?;
     }
     Ok(file)
 }
@@ -258,11 +371,14 @@ pub fn write_all(file: &File, mut buf: &[u8], timeout_ms: u32) -> io::Result<()>
     Ok(())
 }
 
-pub struct Listener(File);
+pub struct Listener {
+    file: File,
+    name: CString,
+}
 
 impl Listener {
-    pub fn new(name: &str, channel: &str) -> io::Result<Self> {
-        let name = pipe_name(name, channel)?;
+    pub fn new(session: Session<'_>, channel: &str) -> io::Result<Self> {
+        let name = session.pipe_name(channel)?;
         let ours = token(unsafe { GetCurrentProcess() })?;
         let mut sid = SidBuffer::default();
         let logon = sid.query(&ours, TokenLogonSid)?;
@@ -300,12 +416,20 @@ impl Listener {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(File::from_raw_handle(handle)))
+            Ok(Self {
+                file: File::from_raw_handle(handle),
+                name,
+            })
         }
     }
 
-    pub fn connect(&self, timeout_ms: u32) -> io::Result<u32> {
-        let connection = overlapped(&self.0, timeout_ms, |handle, ov| unsafe {
+    pub fn connect(
+        &self,
+        session: Session<'_>,
+        expected_pid: Option<u32>,
+        timeout_ms: u32,
+    ) -> io::Result<u32> {
+        let connection = overlapped(&self.file, timeout_ms, |handle, ov| unsafe {
             ConnectNamedPipe(handle, ov)
         });
         let peer = (|| {
@@ -315,8 +439,14 @@ impl Listener {
                 return Err(err);
             }
             let mut pid = 0;
-            check(unsafe { GetNamedPipeClientProcessId(self.0.as_raw_handle(), &mut pid) })?;
-            verify_peer(pid)?;
+            check(unsafe { GetNamedPipeClientProcessId(self.file.as_raw_handle(), &mut pid) })?;
+            if expected_pid.is_some_and(|expected| expected != pid) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let _peer = verify_peer(pid)?;
+            if let Some(key) = session.key {
+                auth::server(&self.file, key, self.name.as_bytes(), pid)?;
+            }
             Ok(pid)
         })();
         if peer.is_err() {
@@ -326,17 +456,17 @@ impl Listener {
     }
 
     pub fn read(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
-        read(&self.0, buf, timeout_ms)
+        read(&self.file, buf, timeout_ms)
     }
 
     pub fn write_all(&self, buf: &[u8], timeout_ms: u32) -> io::Result<()> {
-        write_all(&self.0, buf, timeout_ms)
+        write_all(&self.file, buf, timeout_ms)
     }
 
     pub fn disconnect(&self) {
         unsafe {
-            CancelIoEx(self.0.as_raw_handle(), null());
-            DisconnectNamedPipe(self.0.as_raw_handle());
+            CancelIoEx(self.file.as_raw_handle(), null());
+            DisconnectNamedPipe(self.file.as_raw_handle());
         }
     }
 }

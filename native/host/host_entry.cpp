@@ -11,14 +11,15 @@
 // linked in the headless host; keyboard composition belongs to the client.
 Microsoft::Console::TSF::Handle::~Handle() = default;
 
-extern "C" HRESULT start_headless_console(const wchar_t* command, HANDLE input, HANDLE output, bool persistent) noexcept
+extern "C" HRESULT start_headless_console(const wchar_t* command, HANDLE input, HANDLE output, int firstConsoleArg) noexcept
 try
 {
-    reconsole::persistent = persistent;
+    reconsole::firstConsoleArg = firstConsoleArg;
+    reconsole::persistent = firstConsoleArg > 1;
     ConsoleArguments args{ command, input, output };
     RETURN_IF_FAILED(args.ParseCommandline());
     RETURN_HR_IF(E_INVALIDARG, !args.IsHeadless() || args.ShouldRunAsComServer() || args.GetForceV1());
-    if (persistent)
+    if (reconsole::persistent)
     {
         RETURN_HR_IF(E_INVALIDARG, !args.ShouldCreateServerHandle() || args.HasSignalHandle() ||
                      args.GetInheritCursor() || args.GetClientCommandline().empty() ||

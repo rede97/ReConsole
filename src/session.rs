@@ -1,4 +1,4 @@
-use reconsole_pipe::Listener;
+use reconsole_pipe::{Listener, Session};
 use serde_json::{Value, json};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 unsafe extern "C" {
     fn rc_size(cols: *mut i32, rows: *mut i32) -> i32;
     fn rc_resize(cols: i32, rows: i32) -> i32;
-    fn rc_attach() -> i32;
+    fn rc_attach(cols: i32, rows: i32) -> i32;
     fn rc_snapshot_timeout();
     fn rc_input(data: *const u8, len: usize) -> i32;
     fn rc_detach();
@@ -149,41 +149,50 @@ struct Connection {
     pump: JoinHandle<()>,
 }
 
+// Owned by the pump until both directions have stopped, including spawn errors.
+struct Attachment;
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        unsafe { rc_detach() };
+        *OUTPUT.lock().unwrap() = Queue {
+            closed: true,
+            ..Queue::default()
+        };
+    }
+}
+
 impl Connection {
-    fn start(stream: Listener) -> io::Result<Self> {
+    fn start(stream: Listener, size: Option<Grid>) -> io::Result<Self> {
+        // The VT peer has now authenticated. Commit before accepting another
+        // control request so a later resize cannot race the initial one.
+        *OUTPUT.lock().unwrap() = Queue::default();
+        let attachment = Attachment;
+        let (cols, rows) = size.map_or((0, 0), |s| (s.cols, s.rows));
+        if unsafe { rc_attach(cols, rows) } < 0 {
+            return Err(io::Error::other("console attach failed"));
+        }
         let stream = Arc::new(stream);
         let reader = stream.clone();
         let pump = thread::Builder::new().spawn(move || {
-            *OUTPUT.lock().unwrap() = Queue::default();
-            // SAFETY: control loop grants one attachment, joins before reuse,
-            // and checks that ConDrv has initialized the console first.
-            if unsafe { rc_attach() } >= 0 {
-                // Before the writer starts, an empty queue means the kernel
-                // deferred the initial snapshot. No timer in detached mode.
-                let deadline = OUTPUT
-                    .lock()
-                    .unwrap()
-                    .bytes
-                    .is_empty()
-                    .then(|| Instant::now() + Duration::from_millis(250));
-                thread::scope(|scope| {
-                    let Ok(_writer) =
-                        thread::Builder::new().spawn_scoped(scope, || write_stream(&reader))
-                    else {
-                        reader.disconnect();
-                        return;
-                    };
-                    read_stream(&reader, deadline);
-                    rc_abort_stream();
-                });
-                unsafe { rc_detach() };
-            } else {
-                reader.disconnect();
-            }
-            *OUTPUT.lock().unwrap() = Queue {
-                closed: true,
-                ..Queue::default()
-            };
+            let _attachment = attachment;
+            // The kernel can defer the snapshot across a partial frame.
+            let deadline = OUTPUT
+                .lock()
+                .unwrap()
+                .bytes
+                .is_empty()
+                .then(|| Instant::now() + Duration::from_millis(250));
+            thread::scope(|scope| {
+                let Ok(_writer) =
+                    thread::Builder::new().spawn_scoped(scope, || write_stream(&reader))
+                else {
+                    reader.disconnect();
+                    return;
+                };
+                read_stream(&reader, deadline);
+                rc_abort_stream();
+            });
         })?;
         Ok(Self { stream, pump })
     }
@@ -224,7 +233,12 @@ fn request(pipe: &Listener) -> Result<Value, RpcError> {
     Err((-32600, "expected one request of at most 4096 bytes"))
 }
 
-fn resize(params: &Value) -> Result<(), RpcError> {
+struct Grid {
+    cols: i32,
+    rows: i32,
+}
+
+fn grid(params: &Value) -> Result<Grid, RpcError> {
     let cols = params["cols"]
         .as_u64()
         .filter(|n| (2..=500).contains(n))
@@ -233,20 +247,20 @@ fn resize(params: &Value) -> Result<(), RpcError> {
         .as_u64()
         .filter(|n| (2..=300).contains(n))
         .ok_or(INVALID)?;
-    if unsafe { rc_resize(cols as i32, rows as i32) } < 0 {
-        return Err((-32003, "resize failed"));
-    }
-    Ok(())
+    Ok(Grid {
+        cols: cols as i32,
+        rows: rows as i32,
+    })
 }
 
 enum Action {
     None,
-    Attach(Listener),
+    Attach(Listener, Option<Grid>),
     Terminate,
 }
 
 fn handle(
-    name: &str,
+    session: Session<'_>,
     active: &mut Option<Connection>,
     req: &Value,
 ) -> Result<(Value, Action), RpcError> {
@@ -270,23 +284,31 @@ fn handle(
     let mut action = Action::None;
     let result = match req["method"].as_str().unwrap() {
         "session.info" | "session.attach" => {
+            let (cols, rows) = size()?;
             if req["method"] == "session.attach" {
                 if active.is_some() {
                     return Err((-32001, "session already attached"));
                 }
-                size()?;
+                let requested = if params.get("cols").is_some() || params.get("rows").is_some() {
+                    Some(grid(params)?)
+                } else {
+                    None
+                };
                 let stream =
-                    Listener::new(name, "vt").map_err(|_| (-32000, "cannot reserve VT pipe"))?;
-                if params.get("cols").is_some() || params.get("rows").is_some() {
-                    resize(params)?;
-                }
-                action = Action::Attach(stream);
+                    Listener::new(session, "vt").map_err(|_| (-32000, "cannot reserve VT pipe"))?;
+                action = Action::Attach(stream, requested);
             }
-            let (cols, rows) = size()?;
-            json!({"name":name,"pid":std::process::id(),"cols":cols,"rows":rows,"attached":active.is_some()})
+            json!({
+                "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
+                "auth":session.auth_mode(), "pid":std::process::id(),
+                "cols":cols, "rows":rows, "attached":active.is_some()
+            })
         }
         "session.resize" => {
-            resize(params)?;
+            let size = grid(params)?;
+            if unsafe { rc_resize(size.cols, size.rows) } < 0 {
+                return Err((-32003, "resize failed"));
+            }
             Value::Bool(true)
         }
         "session.detach" => {
@@ -304,11 +326,10 @@ fn handle(
     Ok((result, action))
 }
 
-pub fn serve(name: &str, ctl: Listener) -> ! {
+pub fn serve(session: Session<'_>, ctl: Listener) -> ! {
     let mut active = None;
     loop {
-        let Ok(pid) = ctl.connect(u32::MAX) else {
-            ctl.disconnect();
+        let Ok(pid) = ctl.connect(session, None, u32::MAX) else {
             continue;
         };
         let mut id = Value::Null;
@@ -316,7 +337,7 @@ pub fn serve(name: &str, ctl: Listener) -> ! {
             if req["id"].is_number() {
                 id = req["id"].clone();
             }
-            handle(name, &mut active, &req)
+            handle(session, &mut active, &req)
         });
         let (reply, action) = match response {
             Ok((result, action)) => (json!({"jsonrpc":"2.0","id":id,"result":result}), action),
@@ -335,9 +356,9 @@ pub fn serve(name: &str, ctl: Listener) -> ! {
         }
         ctl.disconnect();
         match action {
-            Action::Attach(stream) if sent => {
-                if stream.connect(5000).is_ok_and(|peer| peer == pid) {
-                    active = Connection::start(stream).ok();
+            Action::Attach(stream, size) if sent => {
+                if stream.connect(session, Some(pid), 5000).is_ok() {
+                    active = Connection::start(stream, size).ok();
                 }
             }
             Action::Terminate => unsafe { rc_terminate() },

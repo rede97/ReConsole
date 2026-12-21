@@ -3,3 +3,4 @@
 /native/Generated Files/
 /openconsole-cli/target/
 /target/
+*.rckey

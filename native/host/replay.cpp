@@ -81,14 +81,13 @@ namespace
         current = next;
     }
 
-    void append_page(std::string& out, const SCREEN_INFORMATION& screen, til::size size)
+    void append_page(std::string& out, const SCREEN_INFORMATION& screen, const TextBuffer& buffer, til::size size)
     {
-        const auto& buffer = screen.GetTextBuffer();
-        const auto& cursor = buffer.GetCursor();
+        // DECSET 1049 saves the cursor before entering the alternate page.
+        // The host restores those coordinates, not the reflowed text offset.
+        const auto& cursor = screen.GetTextBuffer().GetCursor();
         const auto pos = cursor.GetPosition();
-        const auto page = screen.GetVtPageArea();
-        // Resizing in the alternate buffer defers the main buffer resize until
-        // exit. Clip its old page to the client without resizing the live model.
+        const auto page = &buffer == &screen.GetTextBuffer() ? screen.GetVtPageArea() : buffer.GetSize();
         const auto top = std::clamp(pos.y - size.height + 1, page.Top(), std::max(page.Top(), page.BottomExclusive() - size.height));
         const auto bottom = std::min(page.BottomExclusive(), top + size.height);
         const auto wrap = WI_IsFlagSet(screen.OutputMode, ENABLE_WRAP_AT_EOL_OUTPUT);
@@ -181,15 +180,39 @@ namespace
 // Called under LockConsole. No VtIo writer: the reset is for the new peer only.
 std::string reconsole_snapshot()
 {
-    const auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
-    const auto& main = console.GetActiveOutputBuffer().GetMainBuffer();
+    auto& console = Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().getConsoleInformation();
+    auto& main = console.GetActiveOutputBuffer().GetMainBuffer();
     const auto size = main.GetActiveBuffer().GetVtPageArea().Dimensions();
+    const auto alt = main.GetAltBuffer();
+    const auto oldSize = main.GetBufferSize().Dimensions();
     std::string out = "\x1b" "c";
-    append_page(out, main, size);
-    if (const auto alt = main.GetAltBuffer())
+    if (alt && oldSize != size && console.GetWrapText())
+    {
+        // ConPTY defers resizing the hidden main buffer until 1049l. Project
+        // the same reflow for this snapshot only: clipping the old lines
+        // would lose their right halves when a narrower client exits the TUI.
+        TextBuffer projected{ size, TextAttribute{}, 0, false, nullptr };
+        if (oldSize.width != size.width && oldSize.height > size.height)
+        {
+            // _handleDeferredResize changes the width before shrinking height.
+            TextBuffer intermediate{ { size.width, oldSize.height }, TextAttribute{}, 0, false, nullptr };
+            TextBuffer::Reflow(main.GetTextBuffer(), intermediate);
+            TextBuffer::Reflow(intermediate, projected);
+        }
+        else
+        {
+            TextBuffer::Reflow(main.GetTextBuffer(), projected);
+        }
+        append_page(out, main, projected, size);
+    }
+    else
+    {
+        append_page(out, main, main.GetTextBuffer(), size);
+    }
+    if (alt)
     {
         out += "\x1b[?1049h";
-        append_page(out, *alt, size);
+        append_page(out, *alt, alt->GetTextBuffer(), size);
     }
     append_modes(out, console);
     return out;

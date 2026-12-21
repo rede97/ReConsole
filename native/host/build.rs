@@ -132,7 +132,7 @@ fn overlays(src: &Path, out: &Path) {
             (
                 "for (auto i = 1; i < argc; ++i)",
                 "",
-                "for (auto i = reconsole::persistent ? 3 : 1; i < argc; ++i)",
+                "for (auto i = reconsole::firstConsoleArg; i < argc; ++i)",
             ),
             (
                 "return IsValidHandle(_vtInHandle) ||",
@@ -214,12 +214,25 @@ fn overlays(src: &Path, out: &Path) {
             "if (reconsole::persistent) { reconsole::commit(); }\n        ProcessCtrlEvents();",
         )],
     );
+    // DECRST 1049 can restore the cursor onto the padding cell before a
+    // wrapped wide glyph. Extending the line to include that cell during
+    // reflow would insert a space that was never written by the application.
+    project(
+        "buffer/out/textBuffer.cpp",
+        &[(
+            "oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);",
+            "",
+            r#"if (!reconsole::persistent || !oldRow.WasWrapForced() || !oldRow.WasDoubleBytePadded())
+            {
+                oldRowLimit = std::max(oldRowLimit, oldCursorPos.x + 1);
+            }"#,
+        )],
+    );
     for file in [
         "host/_output.cpp",
         "host/getset.cpp",
         "host/screenInfo.cpp",
         "host/selection.cpp",
-        "buffer/out/textBuffer.cpp",
         "terminal/adapter/adaptDispatch.cpp",
         "terminal/adapter/PageManager.cpp",
     ] {

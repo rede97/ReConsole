@@ -9,6 +9,9 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
+#[path = "detached/resize.rs"]
+mod resize;
+
 const CLI: &str = env!("CARGO_BIN_EXE_reconsole");
 const LIMIT: Duration = Duration::from_secs(8);
 
@@ -22,6 +25,7 @@ impl Event {
         assert!(!h.is_null());
         Self(unsafe { OwnedHandle::from_raw_handle(h) })
     }
+    #[track_caller]
     fn wait(&self) {
         assert_eq!(
             unsafe { WaitForSingleObject(self.0.as_raw_handle(), LIMIT.as_millis() as u32) },
@@ -133,22 +137,206 @@ fn console_client() {
     write("FINISHED_OK");
 }
 
-struct Session(String);
+struct Session {
+    name: String,
+    namespace: Option<String>,
+    key: Option<std::path::PathBuf>,
+}
 impl Session {
     fn command(&self, method: &str) -> Command {
         let mut cmd = Command::new(CLI);
-        cmd.args([method, &self.0]);
+        cmd.arg(method);
+        if method != "list" {
+            cmd.arg(&self.name);
+        }
+        if let Some(ns) = &self.namespace {
+            cmd.args(["--namespace", ns]);
+        }
+        if let Some(path) = &self.key {
+            cmd.arg("--key-file").arg(path);
+        }
         cmd
     }
     fn info(&self) -> serde_json::Value {
-        let out = self.command("info").output().unwrap();
-        serde_json::from_slice(&out.stdout).unwrap()
+        success(&mut self.command("info"))
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.command("kill").output();
+        if let Some(path) = &self.key {
+            let _ = std::fs::remove_file(path);
+        }
     }
+}
+
+fn success(cmd: &mut Command) -> serde_json::Value {
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn denied(cmd: &mut Command) {
+    let output = cmd.output().unwrap();
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{cmd:?}: {output:?}"
+    );
+}
+
+#[test]
+fn scoped_capabilities() {
+    let ns = format!("private-{:016x}", getrandom::u64().unwrap());
+    let key = |suffix: &str| std::env::temp_dir().join(format!("{ns}-{suffix}.rckey"));
+    let protected = Session {
+        name: "work".into(),
+        namespace: Some(ns.clone()),
+        key: Some(key("one")),
+    };
+    let other = Session {
+        name: "other".into(),
+        namespace: Some(ns.clone()),
+        key: Some(key("two")),
+    };
+    let public = Session {
+        name: "work".into(),
+        namespace: Some(format!("{ns}-local")),
+        key: None,
+    };
+    let start = |s: &Session| success(s.command("start").args(["--", "cmd.exe", "/d", "/q"]));
+    let initial = success(
+        protected
+            .command("start")
+            .args(["--auth", "key", "--", "cmd.exe", "/d", "/q"]),
+    );
+    assert_eq!(initial["auth"], "key");
+    assert_eq!(initial["namespace"], ns);
+    assert!(initial["owner"].as_str().unwrap().starts_with("S-1-"));
+    let separate = start(&public);
+    assert_eq!(separate["auth"], "user");
+    assert_ne!(separate["pid"], initial["pid"]);
+    assert_eq!(separate["owner"], initial["owner"]);
+    start(&other);
+    assert_eq!(success(&mut public.command("list"))["pid"], separate["pid"]);
+    assert_eq!(
+        success(&mut protected.command("list"))["pid"],
+        initial["pid"]
+    );
+    let hidden = Command::new(CLI)
+        .args(["list", "--namespace", &ns])
+        .output()
+        .unwrap();
+    assert!(hidden.status.success() && hidden.stdout.is_empty());
+    let file = protected.key.as_ref().unwrap();
+    let original = std::fs::read(file).unwrap();
+    denied(protected.command("start").args(["--", "cmd.exe"]));
+    assert_eq!(std::fs::read(file).unwrap(), original);
+    let duplicate = key("duplicate");
+    denied(
+        Command::new(CLI)
+            .args([
+                "start",
+                "WORK",
+                "--namespace",
+                &ns.to_ascii_uppercase(),
+                "--key-file",
+            ])
+            .arg(&duplicate)
+            .args(["--", "cmd.exe"]),
+    );
+    assert!(!duplicate.exists());
+    for args in [
+        &["info"][..],
+        &["attach"],
+        &["resize", "102", "45"],
+        &["detach"],
+        &["kill"],
+    ] {
+        let mut cmd = Command::new(CLI);
+        cmd.args([args[0], "work", "--namespace", &ns])
+            .args(&args[1..]);
+        denied(&mut cmd);
+        denied(cmd.arg("--key-file").arg(other.key.as_ref().unwrap()));
+    }
+    assert_eq!(protected.info(), initial);
+    let mixed_case = success(
+        Command::new(CLI)
+            .args([
+                "info",
+                "Work",
+                "--namespace",
+                &ns.to_ascii_uppercase(),
+                "--key-file",
+            ])
+            .arg(file),
+    );
+    assert_eq!(mixed_case["pid"], initial["pid"]);
+    denied(public.command("kill").arg("--key-file").arg(file));
+    assert_eq!(public.info(), separate);
+
+    let mut v = View::attach(&protected);
+    v.expect(">");
+    v.child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"set /a 712*61\r")
+        .unwrap();
+    v.expect("43432");
+    denied(Command::new(CLI).args(["detach", "work", "--namespace", &ns]));
+    assert_eq!(protected.info()["attached"], true);
+    v.detach(&protected);
+    let mut restored = View::attach(&protected);
+    restored.expect("43432");
+    assert_eq!(protected.info()["pid"], initial["pid"]);
+    assert!(
+        protected
+            .command("resize")
+            .args(["93", "29"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(protected.info()["cols"], 93);
+    assert!(protected.command("kill").status().unwrap().success());
+    restored.exited();
+}
+
+#[test]
+fn invalid_options_and_failed_start_are_closed() {
+    let name = format!("missing-{:016x}", getrandom::u64().unwrap());
+    let path = std::env::temp_dir().join(format!("{name}.rckey"));
+    for args in [
+        ["--namespace", "bad.name"],
+        ["--auth", "key"],
+        ["--auth", "unknown"],
+        ["--namespace", ".."],
+    ] {
+        denied(
+            Command::new(CLI)
+                .args(["start", &name])
+                .args(args)
+                .args(["--", "cmd.exe", "/d", "/c", "exit"]),
+        );
+    }
+    denied(
+        Command::new(CLI)
+            .args(["start", &name, "--auth", "user", "--key-file"])
+            .arg(&path)
+            .args(["--", "cmd.exe"]),
+    );
+    denied(
+        Command::new(CLI)
+            .args(["start", &name, "--auth", "key", "--key-file"])
+            .arg(&path)
+            .args(["--", "missing-reconsole-command-24098.exe"]),
+    );
+    assert!(!path.exists());
+    denied(Command::new(CLI).args(["info", &name]));
 }
 
 struct View {
@@ -158,8 +346,12 @@ struct View {
 }
 impl View {
     fn attach(session: &Session) -> Self {
+        Self::with_options(session, &[])
+    }
+    fn with_options(session: &Session, options: &[&str]) -> Self {
         let mut child = session
             .command("attach")
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -229,15 +421,19 @@ impl Drop for View {
 
 #[test]
 fn reconnect_same_process() {
-    let session = Session(format!("probe-{}", std::process::id()));
-    let ready = Event::new(&session.0, "ready");
-    let advance = Event::new(&session.0, "advance");
+    let session = Session {
+        name: format!("probe-{}", std::process::id()),
+        namespace: None,
+        key: None,
+    };
+    let ready = Event::new(&session.name, "ready");
+    let advance = Event::new(&session.name, "advance");
     let start = session
         .command("start")
         .args(["--cols", "80", "--rows", "25", "--"])
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "console_client", "--nocapture"])
-        .env("RECONSOLE_TEST_NAME", &session.0)
+        .env("RECONSOLE_TEST_NAME", &session.name)
         .output()
         .unwrap();
     assert!(
