@@ -10,7 +10,7 @@
 
 和 Agent 一起编程时，人可以守着一个终端反复输入、查看结果。让多个 Agent 在后台连续工作几小时后，人的问题变成了：**哪些会话需要我，现在从哪里接手，处理完能否直接离开？** 启动命令只是第一步。我们希望人离开时，Agent 能继续运行，图形界面和渲染缓存则可以全部释放，把内存留给任务本身。
 
-为此，我们计划**另起一个开源的会话管理与远控项目**，不在 TTerm 上改造。目标是从桌面、Android 或 iOS 按需查看和接管会话。用户可以基于公开协议实现自己的客户端，不必采用相同的界面或渲染框架。
+多会话管理与 SSH 客户端位于 `reconsole-service` crate，生成 `rcs.exe`。它与单会话宿主分开运行，采用普通用户身份，不注册 Windows SCM 服务。当前支持本机管理及 SSH 回环验证；跨设备移动客户端仍需单独实现。
 
 当前 ReConsole 只支持 Windows 本机托管。`reconsole-view` 是验证客户端能否随时退出、重新接入的单窗口原型，不是远程入口。[架构与安全设计](docs/architecture.md) 说明了预研依据、跨平台宿主与鉴权路线，以及远程访问的安全边界。
 
@@ -44,6 +44,9 @@ cargo build --release
 | `crates/reconsole-host` | `OpenConsole.exe`，创建控制台、管理会话、快照与历史 | `cargo build --release -p reconsole-host` |
 | `crates/reconsole-protocol` | Rust 库，本地管道、身份校验、凭据与客户端请求 | `cargo build --release -p reconsole-protocol` |
 | `crates/reconsole-cli` | `reconsole.exe`，可选启动器和交互客户端 | `cargo build --release -p reconsole-cli` |
+| `crates/reconsole-service` | `rcs.exe`，用户级后台服务、多会话管理与 SSH 客户端 | `cargo build --release -p reconsole-service` |
+
+服务端和客户端均检查对端映像路径。部署时将 `rcs.exe`、`reconsole.exe` 与 `OpenConsole.exe` 放在同一目录。
 
 只有宿主需要构建微软 Terminal 的 C++ 代码。Rust 前端可直接依赖 `reconsole-protocol`，通过 `client::control`、`client::attach`、`client::snapshot` 和 `client::history` 管理会话、打开 VT 流、读取历史，不需要启动 CLI。协议库在连接时会核验调用程序同目录的 `OpenConsole.exe`。
 
@@ -89,6 +92,34 @@ target\host-probe.exe target\release\OpenConsole.exe target\release\conpty.dll
 ```
 
 探针使用真实 Win32 客户端，核对宿主映像路径、Unicode 输入输出、Ctrl+C、光标继承、主备屏切换、颜色与擦除、滚屏、缩放和关闭。它还输出宿主的工作集、峰值工作集、私有提交、线程和句柄数。与原版对比时，在另一个目录放置原版 EXE 与相同 DLL，再将两个路径一起传给探针。
+
+## 实验：本机分离与重连
+## 用户级多会话服务与 SSH
+
+`rcs` 默认只管理它启动的会话，按服务实例使用独立命名空间。每个会话有自己的 DPAPI 密钥；记录包含启动目录、命令参数和运行状态。服务退出不会结束 Shell；服务重启后可重新读取凭据并管理活着的宿主。
+
+```cmd
+cd target\release
+rcs service start
+rcs start work --cwd D:\ReConsole -- cmd.exe /d /q
+rcs start coding --cwd D:\ReConsole --history 1MiB -- omp.exe
+rcs list
+rcs snapshot work
+rcs attach work
+```
+
+支持 `info`、`detach`、`resize NAME COLS ROWS`、`kill`、`forget NAME` 和 `service stop`。交互中按 **Ctrl+]** 分离。`--service NAME` 选择服务实例，`--cwd` 必须指定远端存在的绝对工作目录。`snapshot` 是不接管屏幕的读取，但没有独立的只读凭据。
+
+远程命令通过系统 OpenSSH 执行固定的 `rcs bridge`，再连接同用户的本地服务；不使用网络监听或端口转发，主机密钥、身份认证和加密由 SSH 提供：
+
+```cmd
+rcs service start --allow-ssh
+rcs --ssh user@server list
+rcs --ssh user@server attach work
+rcs --ssh user@server --remote D:/ReConsole/target/release/rcs.exe list
+```
+
+默认仅接受同登录会话的客户端；`--allow-ssh` 显式允许同用户的其他登录接入。`--ssh-config FILE` 可指定 SSH 配置；`--remote` 仅允许远端绝对 `rcs.exe` 路径，不包含参数或 shell 表达式。命令参数保存在用户本地会话记录中，不要用命令行传密码。服务以中等完整性运行并拒绝提权令牌；不要从管理员终端启动。
 
 ## 实验：本机分离与重连
 

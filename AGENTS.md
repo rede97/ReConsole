@@ -14,7 +14,8 @@
 - 宿主的 `native/build_common.rs` 负责依赖和工具链；`build.rs` 在 Cargo `OUT_DIR` 生成裁剪副本；`native/host.vcxproj` 编译静态库。修改覆盖逻辑时让无法定位的上游片段导致构建失败，禁止静默退回完整 GUI 宿主。
 - 仅保留兼容 `GetConsoleWindow()` 所需的不可见 HWND 及消息泵。不要引入绘图引擎、字体渲染、桌面窗口或渲染线程。VT 数据传输不是图形渲染。
 - `crates/reconsole-protocol/` 共享本地管道、身份校验、密钥交接和客户端请求；`crates/reconsole-cli/` 提供可选启动器和交互工具。二者必须能脱离宿主 C++ 构建单独使用。
-- 使用 Cargo、Git、NuGet、MSBuild 和 MSVC，构建与验证不调用 PowerShell。不要提交 `target/`、`artifacts/`、`obj/`、本地快捷方式、凭据或从其他项目复制的二进制文件。
+- `crates/reconsole-service/` 提供普通用户权限的 `rcs.exe` 后台管理进程和交互/SSH 客户端。一个服务进程管理其启动的多个独立宿主，服务退出不结束会话。源码同仓但进程独立，不把多会话管理或网络访问编进宿主。管道拒绝远程连接，SSH 由系统 OpenSSH 执行固定桥接命令，不提供网络监听、端口转发或跨用户授权。
+- 使用 Cargo、Git、NuGet、MSBuild 和 MSVC，构建与验证不调用 PowerShell。修改协议或服务时检查 `cargo check --release -p reconsole-service` 并运行 `cargo test --release -p reconsole-service`。不要提交 `target/`、`artifacts/`、`obj/`、本地快捷方式、凭据或从其他项目复制的二进制文件。
 
 ## 验证
 
