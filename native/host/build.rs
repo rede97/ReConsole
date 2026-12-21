@@ -38,6 +38,11 @@ fn overlays(src: &Path, out: &Path) {
                 source = source.replace(guard, &format!("if constexpr (false) {guard}"));
             }
         }
+        if source.contains("reconsole::") {
+            let insertion = source.find("#include \"precomp.h\"").expect("missing PCH")
+                + "#include \"precomp.h\"".len();
+            source.insert_str(insertion, "\n#include \"session.h\"");
+        }
         write_if_changed(out.join(file), &source);
         let (component, _) = file.rsplit_once('/').unwrap();
         let component = component.replace('/', "\\");
@@ -119,10 +124,81 @@ fn overlays(src: &Path, out: &Path) {
             ),
         ],
     );
+    // Persistent sessions use the VT state machine without inheriting a
+    // terminal's handles. The Rust entry point has already validated NAME.
+    project(
+        "host/ConsoleArguments.cpp",
+        &[
+            (
+                "for (auto i = 1; i < argc; ++i)",
+                "",
+                "for (auto i = reconsole::persistent ? 3 : 1; i < argc; ++i)",
+            ),
+            (
+                "return IsValidHandle(_vtInHandle) ||",
+                "",
+                "return reconsole::persistent || IsValidHandle(_vtInHandle) ||",
+            ),
+        ],
+    );
+    project(
+        "host/consoleInformation.cpp",
+        &[
+            (
+                "const auto ok = _vtIo.IsUsingVt();",
+                "",
+                "const auto ok = _vtIo.IsUsingVt() && reconsole::forwarding();",
+            ),
+            (
+                "const auto ok = _vtIo.IsUsingVt() && (pCurrentScreenBuffer",
+                "",
+                "const auto ok = _vtIo.IsUsingVt() && reconsole::forwarding() && (pCurrentScreenBuffer",
+            ),
+        ],
+    );
+    project(
+        "host/VtIo.cpp",
+        &[
+            (
+                "// No point in calling WriteFile",
+                "",
+                "if (reconsole::persistent) { reconsole::output(_front); return; }\n    // No point in calling WriteFile",
+            ),
+            (
+                "// The reverse of what we did in StartIfNeeded.",
+                "",
+                "if (reconsole::persistent) { reconsole::finish(); return; }\n    // The reverse of what we did in StartIfNeeded.",
+            ),
+        ],
+    );
+    project(
+        "host/outputStream.cpp",
+        &[(
+            "// ConPTY should not respond to requests.",
+            "return;",
+            "if (gci.IsInVtIoMode() && reconsole::forwarding())\n    {\n        ",
+        )],
+    );
+    project(
+        "host/_stream.cpp",
+        &[(
+            "write(offset, injection.offset);",
+            "",
+            "if (reconsole::persistent) { break; }\n            write(offset, injection.offset);",
+        )],
+    );
+    // A client may arrive in the middle of a CSI or OSC. Never send a bare
+    // suffix into a fresh terminal: resnapshot at the next parser boundary.
+    project(
+        "terminal/parser/stateMachine.cpp",
+        &[(
+            "// If we're at the end of the string and have remaining un-printed characters,",
+            "",
+            "if (reconsole::persistent && !_isEngineForInput) { reconsole::boundary(_state == VTStates::Ground); }\n    // If we're at the end of the string and have remaining un-printed characters,",
+        )],
+    );
     for file in [
         "host/_output.cpp",
-        "host/_stream.cpp",
-        "host/consoleInformation.cpp",
         "host/getset.cpp",
         "host/screenInfo.cpp",
         "host/selection.cpp",
@@ -159,7 +235,7 @@ fn main() {
     run(&mut build);
 
     for file in [out.join("headless_host.lib"), out.join("obj/host.res")] {
-        println!("cargo:rustc-link-arg={}", file.display());
+        println!("cargo:rustc-link-arg-bin=OpenConsole={}", file.display());
     }
     for lib in [
         "ntdll",
@@ -176,20 +252,20 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }
-    println!("cargo:rustc-link-arg=/LTCG");
-    println!("cargo:rustc-link-arg=/guard:cf");
+    println!("cargo:rustc-link-arg-bin=OpenConsole=/LTCG");
+    println!("cargo:rustc-link-arg-bin=OpenConsole=/guard:cf");
     // Shortcut properties and accessibility are optional in a PTY session.
     // Keep the APIs available without loading their DLLs for every shell.
     for dll in ["icu", "UIAutomationCore", "ole32", "oleaut32", "propsys"] {
-        println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}.dll");
+        println!("cargo:rustc-link-arg-bin=OpenConsole=/DELAYLOAD:{dll}.dll");
     }
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg-bin=OpenConsole=/MANIFEST:EMBED");
     println!(
-        "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
+        "cargo:rustc-link-arg-bin=OpenConsole=/MANIFESTINPUT:{}",
         src.join("host/exe/openconsole.exe.manifest").display()
     );
     println!(
-        "cargo:rustc-link-arg=/MAP:{}",
+        "cargo:rustc-link-arg-bin=OpenConsole=/MAP:{}",
         out.join("host.map").display()
     );
     for path in [

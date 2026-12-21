@@ -22,7 +22,7 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <ForcedIncludeFiles>$(OutDir)TilFeatureStaging.h</ForcedIncludeFiles>
-      <AdditionalIncludeDirectories>$(Src);$(WilInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(Src);$(WilInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <Optimization>MinSpace</Optimization>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <AdditionalOptions>%(AdditionalOptions) /MP6</AdditionalOptions>
@@ -56,7 +56,7 @@
       <PrecompiledHeaderOutputFile>$(IntDir)%(Component)\precomp.pch</PrecompiledHeaderOutputFile>
       <ObjectFileName>$(IntDir)%(Component)\</ObjectFileName>
     </ClCompile>
-    <ClCompile Include="host_entry.cpp;headless_input.cpp">
+    <ClCompile Include="host_entry.cpp;headless_input.cpp;session.cpp;replay.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ResourceCompile Include="host.rc" />

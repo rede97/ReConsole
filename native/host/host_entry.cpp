@@ -5,17 +5,25 @@
 #include "interactivity/inc/ServiceLocator.hpp"
 #include "server/Entrypoints.h"
 #include "inc/conint.h"
+#include "session.h"
 
 // Globals owns an empty TSF handle. No TSF implementation can be created or
 // linked in the headless host; keyboard composition belongs to the client.
 Microsoft::Console::TSF::Handle::~Handle() = default;
 
-extern "C" HRESULT start_headless_console(const wchar_t* command, HANDLE input, HANDLE output) noexcept
+extern "C" HRESULT start_headless_console(const wchar_t* command, HANDLE input, HANDLE output, bool persistent) noexcept
 try
 {
+    reconsole::persistent = persistent;
     ConsoleArguments args{ command, input, output };
     RETURN_IF_FAILED(args.ParseCommandline());
     RETURN_HR_IF(E_INVALIDARG, !args.IsHeadless() || args.ShouldRunAsComServer() || args.GetForceV1());
+    if (persistent)
+    {
+        RETURN_HR_IF(E_INVALIDARG, !args.ShouldCreateServerHandle() || args.HasSignalHandle() ||
+                     args.GetInheritCursor() || args.GetClientCommandline().empty() ||
+                     args.GetWidth() < 2 || args.GetWidth() > 500 || args.GetHeight() < 2 || args.GetHeight() > 300);
+    }
 
     TraceLoggingRegister(g_hConhostV2EventTraceProvider);
     wil::SetResultLoggingCallback(&Tracing::TraceFailure);

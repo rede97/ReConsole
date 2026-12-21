@@ -2,7 +2,7 @@
 
 面向 Windows 的无头 OpenConsole 宿主。用 Rust 管理启动和生命周期，静态链接来自 [Microsoft Terminal v1.25.2733.0](https://github.com/microsoft/terminal/tree/v1.25.2733.0) 的 Console Host 与 ConDrv 服务端。一个会话一个宿主，适合运行交互式 Shell、TUI 和命令行 Agent。
 
-**当前可以替换应用随附的无头 `OpenConsole.exe`。还不能在关闭客户端后保活、分离或重连。** 这是独立项目，不是微软发行版，也不是 `conpty.dll` 的重写。
+**默认模式**可替换应用随附的无头 `OpenConsole.exe`，关闭行为不变。**实验模式**用 `reconsole start` 创建独立本机会话，允许断开后重新接入同一进程。不是微软发行版，也不是 `conpty.dll` 的重写。
 
 ## 如何工作
 
@@ -22,7 +22,7 @@ cargo build --release
 
 已有副本可以用 `git submodule update --init --recursive` 补齐 `terminal/`。不要使用缺失上游 tag 的浅克隆。首次构建可能需要通过 Git 和 NuGet 下载 fmt、GSL 和 WIL。构建不用 PowerShell，不修改微软源码。
 
-生成 `target\release\OpenConsole.exe`。运行时无需分发本项目的 C++ 静态库。Cargo 不会生成或下载 `conpty.dll`。
+生成 `target\release\OpenConsole.exe` 和 `target\release\reconsole.exe`，运行时无需分发本项目的 C++ 静态库。Cargo 不会生成或下载 `conpty.dll`。
 
 ## 在终端应用中试用
 
@@ -47,9 +47,39 @@ target\host-probe.exe target\release\OpenConsole.exe target\release\conpty.dll
 
 探针使用真实 Win32 客户端，核对宿主映像路径、Unicode 输入输出、Ctrl+C、光标继承、主备屏切换、颜色与擦除、滚屏、缩放和关闭。它还输出宿主的工作集、峰值工作集、私有提交、线程和句柄数。与原版对比时，在另一个目录放置原版 EXE 与相同 DLL，再将两个路径一起传给探针。
 
-## 后续方向：分离与重连
+## 实验：本机分离与重连
 
-目标是让客户端退出后，原来的 Shell 或 Agent 继续运行，而不是重新启动命令并回放日志。计划保留当前兼容模式，另设显式启用的独立托管模式：通过受限的本机命名管道连接，先恢复屏幕，再转入实时 VT 输入输出。不新增网络监听，不要求另一个常驻进程维护第二套屏幕。
+将两份 EXE 保持在同一目录。独立托管直接启动宿主，不需要 `conpty.dll`。在 `cmd.exe` 中运行：
+
+```cmd
+cd target\release
+reconsole start work --cols 120 --rows 30 -- cmd.exe /d /q
+reconsole list
+reconsole attach work
+```
+
+在会话中输入 `set MARK=alive`，按 **Ctrl+]** 分离。新开一个终端，运行 `reconsole attach work`，执行 `echo %MARK%`。这是同一个 Shell，不是按原命令重启。也可以在 TTerm 的本地配置里将命令设为 `reconsole.exe` 的完整路径加 `attach work`。这个用法是通过普通前台终端运行 CLI，并非修改了 TTerm 的原生后端。分离后 CLI 不必继续运行。
+
+- `reconsole info work` 查看宿主 PID、尺寸和连接状态。名称限 1–64 个 ASCII 字母、数字、`-`、`_`，不区分大小写。一次只能有一个交互客户端。
+- `reconsole resize work 100 32` 调整尺寸。列范围 2–500，行范围 2–300。交互式 `attach` 默认跟随当前控制台尺寸，也可指定 `--cols` 和 `--rows`。
+- `reconsole detach work` 从其他命令行断开客户端，或直接关闭连接。`reconsole kill work` 请求关闭整个控制台。最后一个控制台进程退出即结束会话；**不能跨宿主退出、注销或重启恢复**。启动方的 Windows 作业对象若强制结束子进程，也会结束会话。
+- `cargo test --release --test detached` 在仓库根目录运行真实会话测试，不需要图形终端。测试程序的一份子进程作为后台 TUI，验证离线查询、屏幕恢复、独占接入和跨写入的 VT 序列。
+
+### 数据流与安全边界
+
+每个宿主只管理一个会话。未连接时仍维护原生屏幕，由宿主响应支持的光标位置、尺寸、设备属性和颜色查询；不保留 VT 输出日志。重连先从主屏和活动备用屏生成 UTF-8 VT 快照，再切换到实时输出。快照会重置客户端的终端状态，请使用专用标签页。挂起的转义序列在完整后重新同步。慢客户端积压过多或写入超时会被分离，不让 Shell 等待其消费。
+
+快照覆盖可见字符、常见 SGR 样式、光标与部分输入模式，不恢复完整滚动历史、图片、超链接、自定义调色板、滚动边界或所有终端私有扩展。已连接时由前端回应应用发出的查询；协议客户端不能只读不回。普通 `--headless` 会话无法事后转换为独立会话。
+
+控制管道 `\\.\pipe\reconsole.NAME.ctl` 每次连接收发一条以 LF 结尾的 JSON-RPC 2.0 请求和响应（请求最多 4096 字节，数字 id），读完响应后关闭。支持 `session.info`、`session.attach`、`session.resize`、`session.detach` 和 `session.terminate`。例如：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"session.attach","params":{"cols":120,"rows":30}}
+```
+
+收到成功响应后由**同一客户端进程**在 5 秒内连接 `\\.\pipe\reconsole.NAME.vt`，双向传输原始 UTF-8 VT 字节。关闭数据管道即分离。控制面和数据面都禁止远程客户端；管道 DACL 只放行本次登录 SID，双方还核对用户、登录会话和完整性级别。CLI 校验同目录的宿主映像及两条管道的服务端 PID。没有网络监听。
+
+**同登录会话、同权限的本地代码属于信任范围。** 会话名不是密码。获准访问的进程可以读取屏幕、输入命令或关闭会话；不要把这些管道代理到不可信环境。
 
 `openconsole-cli/` 是早期的独立 VT 文本快照工具，不在宿主运行路径中。
 
