@@ -1,0 +1,321 @@
+use crate::invalid;
+use reconsole_protocol::{device, valid_name};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const TTL: Duration = Duration::from_secs(120);
+const ATTEMPTS: u8 = 5;
+
+pub fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "device access denied")
+}
+
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Observe,
+    Control,
+    Manage,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Device {
+    name: String,
+    key: [u8; 32],
+    role: Role,
+    session: Option<String>,
+}
+
+pub struct Grant {
+    device: Device,
+    revoked: AtomicBool,
+}
+
+impl Grant {
+    pub fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    pub fn authorize(&self, req: &Value) -> io::Result<()> {
+        let op = req["op"].as_str().ok_or_else(denied)?;
+        if let Some(scope) = &self.device.session
+            && !req["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(scope))
+        {
+            return Err(denied());
+        }
+        let ok = match op {
+            "list" => self.device.session.is_none(),
+            "info" | "snapshot" => true,
+            "attach" | "detach" | "resize" => self.device.role != Role::Observe,
+            "start" | "kill" | "forget" => self.device.role == Role::Manage,
+            _ => false,
+        };
+        if ok && !self.revoked() {
+            Ok(())
+        } else {
+            Err(denied())
+        }
+    }
+}
+
+struct Invite {
+    expires: Instant,
+    role: Role,
+    session: Option<String>,
+    attempts: u8,
+    state: Stage,
+}
+
+enum Stage {
+    Offered {
+        code: String,
+        qr: String,
+    },
+    Pending {
+        device: Device,
+        confirmation: String,
+    },
+}
+
+/// Serialized by Service. An invitation can transition to Pending exactly once.
+pub struct Devices {
+    directory: PathBuf,
+    invite: Option<Invite>,
+    grants: BTreeMap<String, Arc<Grant>>,
+}
+
+impl Devices {
+    pub fn load(root: &Path) -> io::Result<Self> {
+        let directory = root.join("devices");
+        fs::create_dir_all(&directory)?;
+        let mut store = Self {
+            directory,
+            grants: BTreeMap::new(),
+            invite: None,
+        };
+        for entry in fs::read_dir(&store.directory)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|s| s == "json") {
+                let device: Device = serde_json::from_reader(File::open(&path)?)?;
+                if !valid_name(&device.name)
+                    || store.path(&device.name) != path
+                    || store.known(&device.key)
+                {
+                    return Err(invalid("invalid device registration"));
+                }
+                store.insert(device);
+            }
+        }
+        Ok(store)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.join(format!("device-{name}.json"))
+    }
+    fn known(&self, key: &[u8; 32]) -> bool {
+        self.grants.values().any(|g| &g.device.key == key)
+    }
+    fn insert(&mut self, device: Device) {
+        self.grants.insert(
+            device.name.clone(),
+            Arc::new(Grant {
+                device,
+                revoked: AtomicBool::new(false),
+            }),
+        );
+    }
+
+    pub fn grant(&self, key: &[u8; 32]) -> io::Result<Arc<Grant>> {
+        self.grants
+            .values()
+            .find(|g| &g.device.key == key)
+            .cloned()
+            .ok_or_else(denied)
+    }
+
+    fn expire(&mut self) {
+        if self
+            .invite
+            .as_ref()
+            .is_some_and(|i| Instant::now() >= i.expires || i.attempts == 0)
+        {
+            self.invite = None;
+        }
+    }
+
+    pub fn submit(&mut self, key: [u8; 32], req: &Value, packet: &[u8]) -> io::Result<Value> {
+        self.expire();
+        let name = req["name"]
+            .as_str()
+            .filter(|s| valid_name(s))
+            .ok_or_else(denied)?
+            .to_ascii_lowercase();
+        if self.grants.contains_key(&name) || self.known(&key) {
+            return Err(denied());
+        }
+        let invite = self.invite.as_mut().ok_or_else(denied)?;
+        let Stage::Offered { code, qr } = &invite.state else {
+            return Err(denied());
+        };
+        let supplied = req["invite"].as_str().ok_or_else(denied)?;
+        if supplied != code && supplied != qr {
+            invite.attempts -= 1;
+            return Err(denied());
+        }
+        let device = Device {
+            name,
+            key,
+            role: invite.role,
+            session: invite.session.clone(),
+        };
+        let reply = json!({"pending":device.name,"role":device.role,"session":device.session});
+        invite.state = Stage::Pending {
+            device,
+            confirmation: device::confirmation(packet),
+        };
+        Ok(reply)
+    }
+
+    pub fn local(&mut self, service: &str, req: &Value) -> io::Result<Value> {
+        self.expire();
+        match req["op"].as_str() {
+            Some("pair") => {
+                let role: Role = serde_json::from_value(req["role"].clone())?;
+                let session = req["session"].as_str().map(str::to_ascii_lowercase);
+                if session.as_ref().is_some_and(|s| !valid_name(s)) {
+                    return Err(invalid("invalid session scope"));
+                }
+                let code = format!("{:08}", u64::from_le_bytes(random()?) % 100_000_000);
+                let qr = format!(
+                    "reconsole:pair:v1:{service}:{:032x}",
+                    u128::from_le_bytes(random()?)
+                );
+                let reply = json!({"code":code, "qr":qr, "role":role, "session":session, "expires_in":TTL.as_secs()});
+                self.invite = Some(Invite {
+                    expires: Instant::now() + TTL,
+                    role,
+                    session,
+                    attempts: ATTEMPTS,
+                    state: Stage::Offered { code, qr },
+                });
+                Ok(reply)
+            }
+            Some("pair.cancel") => {
+                self.invite = None;
+                Ok(Value::Bool(true))
+            }
+            Some("devices") => {
+                let describe =
+                    |d: &Device| json!({"name":d.name,"role":d.role,"session":d.session});
+                let pending = match self.invite.as_ref().map(|i| &i.state) {
+                    Some(Stage::Pending { device, .. }) => describe(device),
+                    _ => Value::Null,
+                };
+                Ok(
+                    json!({"pending":pending,"devices":self.grants.values().map(|g| describe(&g.device)).collect::<Vec<_>>()}),
+                )
+            }
+            Some("devices.approve") => {
+                let invite = self.invite.as_ref().ok_or_else(denied)?;
+                let Stage::Pending {
+                    device,
+                    confirmation,
+                } = &invite.state
+                else {
+                    return Err(denied());
+                };
+                if req["name"] != device.name || req["confirmation"] != *confirmation {
+                    return Err(denied());
+                }
+                let path = self.path(&device.name);
+                let tmp = path.with_extension("pending");
+                let mut file = File::create(&tmp)?;
+                file.write_all(&serde_json::to_vec(device)?)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(tmp, path)?;
+                let Stage::Pending { device, .. } = self.invite.take().unwrap().state else {
+                    unreachable!()
+                };
+                self.insert(device);
+                Ok(Value::Bool(true))
+            }
+            Some("devices.revoke") => {
+                let name = req["name"].as_str().ok_or_else(denied)?;
+                let grant = self
+                    .grants
+                    .get(name)
+                    .ok_or_else(|| invalid("unknown device"))?;
+                fs::remove_file(self.path(name))?;
+                grant.revoked.store(true, Ordering::Release);
+                self.grants.remove(name);
+                Ok(Value::Bool(true))
+            }
+            _ => Err(invalid("invalid device operation")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiration_and_attempt_limit_apply_to_both_invitation_formats() {
+        let mut devices = Devices {
+            directory: PathBuf::new(),
+            invite: None,
+            grants: BTreeMap::new(),
+        };
+        let offer = json!({"op":"pair","role":"observe"});
+        let first = devices.local("work", &offer).unwrap();
+        let request = |code: &Value| json!({"name":"phone","invite":code});
+        for _ in 0..ATTEMPTS {
+            assert!(
+                devices
+                    .submit([1; 32], &request(&json!("incorrect")), b"")
+                    .is_err()
+            );
+        }
+        assert!(
+            devices
+                .submit([1; 32], &request(&first["qr"]), b"")
+                .is_err()
+        );
+        let second = devices.local("work", &offer).unwrap();
+        devices.invite.as_mut().unwrap().expires = Instant::now();
+        assert!(
+            devices
+                .submit([1; 32], &request(&second["code"]), b"")
+                .is_err()
+        );
+        let third = devices.local("work", &offer).unwrap();
+        devices
+            .submit([1; 32], &request(&third["qr"]), b"proof")
+            .unwrap();
+        assert!(
+            devices
+                .submit([2; 32], &request(&third["code"]), b"proof")
+                .is_err()
+        );
+        devices.invite.as_mut().unwrap().expires = Instant::now();
+        let approval = json!({"op":"devices.approve","name":"phone","confirmation":device::confirmation(b"proof")});
+        assert!(devices.local("work", &approval).is_err());
+        assert!(devices.grant(&[1; 32]).is_err());
+    }
+}

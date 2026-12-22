@@ -1,4 +1,6 @@
 //! Service v1 wire format. The transport is a duplex byte stream, not a PTY.
+pub mod device;
+
 use std::io::{self, Read, Write};
 
 pub const MAX_REQUEST: usize = 65536;

@@ -1,4 +1,5 @@
 //! Windows session adapter. OpenConsole owns ConDrv, the screen and the history.
+pub mod device;
 pub mod ipc;
 
 use openconsole_protocol::{Secret, client, credential, pipe};

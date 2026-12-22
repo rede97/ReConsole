@@ -1,9 +1,12 @@
+use crate::devices::{self, Devices, Grant};
 use reconsole_core::{Registry, Reply, SessionBackend, Terminal};
+use reconsole_protocol::device;
 use reconsole_protocol::{Input as InputFrame, MAX_REPLY, MAX_REQUEST, read_frame, write_frame};
 use reconsole_windows::{WindowsBackend, ipc};
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
@@ -11,27 +14,75 @@ struct Service<B> {
     name: String,
     allow_ssh: bool,
     registry: Registry<B>,
+    devices: Mutex<Devices>,
     workers: AtomicUsize,
 }
 
 impl<B: SessionBackend> Service<B> {
-    fn handle(&self, mut stream: ipc::Stream) -> io::Result<()> {
+    fn device_request(
+        &self,
+        stream: &mut ipc::Stream,
+        access: &mut Option<Arc<Grant>>,
+    ) -> io::Result<Reply<B::Stream>> {
+        if !self.allow_ssh {
+            return Err(devices::denied());
+        }
+        let challenge = devices::random()?;
+        write_frame(stream, &challenge)?;
+        let packet = read_frame(stream, MAX_REQUEST + device::HEADER)?;
+        let (key, bytes) = device::verify(&self.name, &challenge, &packet)?;
+        let req: Value = serde_json::from_slice(bytes)?;
+        let mut devices = self.devices.lock().unwrap();
+        if req["op"] == "pair.submit" {
+            return devices.submit(key, &req, &packet).map(Reply::Data);
+        }
+        let grant = devices.grant(&key)?;
+        drop(devices);
+        grant.authorize(&req)?;
+        *access = Some(grant);
+        self.registry.dispatch(&req)
+    }
+
+    fn handle(&self, mut stream: ipc::Stream, owner: bool) -> io::Result<()> {
         stream.set_read_timeout(5000);
-        let req: Value = serde_json::from_slice(&read_frame(&mut stream, MAX_REQUEST)?)?;
-        let op = req["op"].as_str();
-        let stop = op == Some("stop");
-        let result = match op {
-            Some("status") => Ok(Reply::Data(
-                json!({"pid":std::process::id(),"service":self.name,"allow_ssh":self.allow_ssh}),
-            )),
-            Some("stop") => Ok(Reply::Data(Value::Bool(true))),
-            _ => self.registry.dispatch(&req),
+        let first = read_frame(&mut stream, MAX_REQUEST)?;
+        let mut stop = false;
+        let mut access = None;
+        let result = if first == device::HELLO {
+            self.device_request(&mut stream, &mut access)
+        } else if !owner {
+            Err(devices::denied())
+        } else {
+            let req: Value = serde_json::from_slice(&first)?;
+            match req["op"].as_str() {
+                Some("status") => Ok(Reply::Data(
+                    json!({"pid":std::process::id(),"service":self.name,"allow_ssh":self.allow_ssh}),
+                )),
+                Some("stop") => {
+                    stop = true;
+                    Ok(Reply::Data(Value::Bool(true)))
+                }
+                Some("pair") if !self.allow_ssh => Err(crate::invalid(
+                    "start service with --allow-ssh before pairing",
+                )),
+                Some("pair" | "pair.cancel" | "devices" | "devices.approve" | "devices.revoke") => {
+                    self.devices
+                        .lock()
+                        .unwrap()
+                        .local(&self.name, &req)
+                        .map(Reply::Data)
+                }
+                _ => self.registry.dispatch(&req),
+            }
         };
+        if access.as_deref().is_some_and(Grant::revoked) {
+            return Err(devices::denied());
+        }
         let response = match result {
             Ok(Reply::Attached(terminal)) => {
                 // After this reply only raw VT may be written, even on error.
                 write_frame(&mut stream, br#"{"ok":true}"#)?;
-                return relay(&mut stream, terminal);
+                return relay(&mut stream, terminal, access.as_deref());
             }
             Ok(Reply::Data(data)) => json!({"ok":data}),
             Err(e) => json!({"error":e.to_string()}),
@@ -67,19 +118,24 @@ impl Read for Input<'_> {
     }
 }
 
-fn relay(stream: &mut ipc::Stream, terminal: impl Terminal) -> io::Result<()> {
+fn relay(
+    stream: &mut ipc::Stream,
+    terminal: impl Terminal,
+    access: Option<&Grant>,
+) -> io::Result<()> {
+    let revoked = || access.is_some_and(Grant::revoked);
     let mut output = stream.try_clone()?;
     stream.set_read_timeout(150);
     let closed = AtomicBool::new(false);
     thread::scope(|scope| {
         let writer = thread::Builder::new().spawn_scoped(scope, || {
             let mut buf = [0; 16384];
-            while !closed.load(Ordering::Acquire) {
+            while !closed.load(Ordering::Acquire) && !revoked() {
                 match terminal.read(&mut buf, 150) {
                     Err(e) if e.kind() == ErrorKind::TimedOut => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if output.write_all(&buf[..n]).is_err() {
+                        if revoked() || output.write_all(&buf[..n]).is_err() {
                             break;
                         }
                     }
@@ -92,6 +148,9 @@ fn relay(stream: &mut ipc::Stream, terminal: impl Terminal) -> io::Result<()> {
             closed: &closed,
         };
         while let Ok(frame) = read_frame(&mut input, MAX_REQUEST) {
+            if revoked() {
+                break;
+            }
             let result = match InputFrame::decode(&frame) {
                 Ok(InputFrame::Bytes(bytes)) => terminal.input(bytes),
                 Ok(InputFrame::Resize(cols, rows)) => terminal.resize(cols, rows),
@@ -110,14 +169,16 @@ fn relay(stream: &mut ipc::Stream, terminal: impl Terminal) -> io::Result<()> {
 
 pub fn serve(name: &str, allow_ssh: bool) -> io::Result<()> {
     let mut listener = ipc::Listener::new(name, allow_ssh)?;
+    let backend = WindowsBackend::new(name)?;
     let service = Arc::new(Service {
         name: name.to_owned(),
         allow_ssh,
-        registry: Registry::new(WindowsBackend::new(name)?)?,
+        devices: Mutex::new(Devices::load(backend.directory())?),
+        registry: Registry::new(backend)?,
         workers: AtomicUsize::new(0),
     });
     loop {
-        let stream = match listener.accept() {
+        let (stream, local) = match listener.accept() {
             Ok(stream) => stream,
             Err(e) => {
                 eprintln!("accept: {e}");
@@ -131,7 +192,7 @@ pub fn serve(name: &str, allow_ssh: bool) -> io::Result<()> {
         service.workers.fetch_add(1, Ordering::Relaxed);
         if thread::Builder::new()
             .spawn(move || {
-                let _ = owner.handle(stream);
+                let _ = owner.handle(stream, local);
                 owner.workers.fetch_sub(1, Ordering::Relaxed);
             })
             .is_err()

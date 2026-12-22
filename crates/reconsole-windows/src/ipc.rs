@@ -179,7 +179,7 @@ impl Endpoint {
 
     // Hold the process open across the handoff so the PID cannot be recycled
     // between checking these credentials and binding the second pipe to it.
-    fn verify(&self, pid: u32, peer: Peer) -> io::Result<OwnedHandle> {
+    fn verify(&self, pid: u32, peer: Peer) -> io::Result<(OwnedHandle, bool)> {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
             return Err(io::Error::last_os_error());
@@ -197,12 +197,12 @@ impl Endpoint {
             } != 0)
         };
         require(same_sid(TokenUser)?, "different Windows user")?;
+        let local = same_sid(TokenLogonSid)? && integrity(&theirs)? == MEDIUM;
         match peer {
             Peer::Service => require_service_token(&theirs)?,
-            Peer::Client { allow_ssh: false } => require(
-                same_sid(TokenLogonSid)? && integrity(&theirs)? == MEDIUM,
-                "different Windows logon or integrity level",
-            )?,
+            Peer::Client { allow_ssh: false } => {
+                require(local, "different Windows logon or integrity level")?
+            }
             Peer::Client { allow_ssh: true } => require(
                 integrity(&theirs)? >= MEDIUM,
                 "reconsole client must have at least medium integrity",
@@ -212,7 +212,7 @@ impl Endpoint {
             image(process.as_raw_handle(), &mut [0; 32768])? == self.image,
             "pipe peer must run the same reconsole executable path",
         )?;
-        Ok(process)
+        Ok((process, local))
     }
 }
 
@@ -425,16 +425,17 @@ impl Listener {
         })
     }
 
-    pub fn accept(&mut self) -> io::Result<Stream> {
+    /// The second value is true only for a verified local owner logon.
+    pub fn accept(&mut self) -> io::Result<(Stream, bool)> {
         let result = self.handoff();
         self.rendezvous.disconnect();
         result
     }
 
-    fn handoff(&mut self) -> io::Result<Stream> {
+    fn handoff(&mut self) -> io::Result<(Stream, bool)> {
         self.rendezvous.listen(INFINITE)?;
         let pid = self.rendezvous.client_pid()?;
-        let _peer = self.endpoint.verify(
+        let (_peer, local) = self.endpoint.verify(
             pid,
             Peer::Client {
                 allow_ssh: self.allow_ssh,
@@ -446,7 +447,7 @@ impl Listener {
         self.rendezvous.write_all(&id)?;
         stream.listen(TIMEOUT_MS)?;
         require(stream.client_pid()? == pid, "unexpected data pipe client")?;
-        Ok(stream)
+        Ok((stream, local))
     }
 }
 

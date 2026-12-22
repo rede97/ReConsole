@@ -42,19 +42,42 @@ reconsole attach work
 
 按 **Ctrl+]** 分离。`info NAME` 查看状态，`resize NAME COLS ROWS` 改变后台网格，`detach NAME` 释放交互连接。`snapshot NAME` 读取当前活动页，不接管输入。`stop NAME` 终止指定会话；`forget NAME` 只清理已退出会话的记录和凭据。**`service stop` 只停止管理服务**。服务重启后，使用相同用户、登录和 `--service NAME` 可重新管理仍在运行的宿主，不能恢复已经退出的程序。
 
-服务只管理自己创建的会话。`--cwd DIR` 指定服务器工作目录；命令行参数会写入本地注册记录，不要传明文凭据。每个宿主只接受一个交互客户端，多个客户端可以查询其他会话或读取快照。当前没有仅允许观察的独立凭据。
+服务只管理自己创建的会话。`--cwd DIR` 指定服务器工作目录；命令行参数会写入本地注册记录，不要传明文凭据。每个宿主只接受一个交互客户端，其他已授权设备可以查询或读取快照。
 
-## 通过 SSH 访问
+## 配对设备和 SSH
 
-远端用 `reconsole service start --allow-ssh` 启动服务，允许同一用户的其他登录接入。已在运行的服务需先停止再启动。提前配置 SSH 密钥和可信的主机指纹，客户端执行：
+本机同登录、同权限的管理命令无需配对。跨登录或 SSH 访问要求相同 Windows 用户、预先验证 SSH 主机密钥、配置 SSH 非交互登录，并通过设备配对。先在宿主机执行（已经启动的服务需先 `reconsole service stop`）：
 
 ```cmd
-reconsole --ssh user@server list
-reconsole --ssh user@server attach work
-reconsole --ssh user@server --remote D:/Tools/reconsole.exe snapshot work
+reconsole service start --allow-ssh
+reconsole pair --control --session work
 ```
 
-`--remote` 指定远端与服务相同的可执行文件，路径不能含空格或 shell 表达式。`--ssh-config FILE` 选择本地 OpenSSH 配置。当前仅通过 SSH 非 PTY 命令通道运行 `reconsole.exe bridge SERVICE`，不监听网络端口，不提供端口转发。允许 SSH 后，同一用户的其他受信登录可执行完整管理操作。设备配对和多观察者协议属于[设计方案](docs/architecture.md)，不是已开放的接口。
+电脑显示二维码和八位手输码，二者共用一份两分钟有效、最多五次尝试的邀请。`pair --json` 供其他前端读取。`pair cancel`、重新发码或服务重启都会作废旧邀请。请勿分享屏幕截图或保存邀请日志。
+
+在另一台 Windows 设备上选一个不存在的本地凭据文件，在提示时粘贴扫码内容或输入手输码，不要放进命令行参数：
+
+```cmd
+reconsole --ssh user@server --device phone.rckey pair request phone
+```
+
+核对设备端返回的 `confirmation`，在宿主机执行 `reconsole devices` 查看待批准的名称、权限和范围，再把下面的 `CHECK` 换成设备上的校验码（不是邀请手输码）：
+
+```cmd
+reconsole devices approve phone CHECK
+```
+
+之后在设备端复用自己的凭据：
+
+```cmd
+reconsole --ssh user@server --device phone.rckey snapshot work
+reconsole --ssh user@server --device phone.rckey attach work
+```
+
+- 默认仅观察（`list`、`info`、`snapshot`）；`--control` 增加交互、分离和缩放；`--manage` 再增加创建、停止和清理会话。按名称限定 `--session work` 后不允许枚举其他会话，直接用 `info work`。同名重建仍在授权范围内。输入权等同于以会话用户身份执行命令。
+- 宿主机执行 `reconsole devices revoke phone` 撤销设备并断开其交互流，不停止 Agent。设备密钥由客户端 Windows DPAPI 保护。丢失文件需撤销、重新配对。设备授权不限制已经拥有同账号 Shell 的人；如需限制 SSH 登录本身，应在 SSH 服务端单独限制权限。
+- 省略 `--ssh`、保留 `--device` 可在本机走相同签名流程。`--service NAME` 必须在两端相同。`--remote D:/Tools/reconsole.exe` 指定与远端服务相同的程序路径，不允许空格或 shell 表达式；`--ssh-config FILE` 选择本地 OpenSSH 配置。
+- SSH 仅运行 `reconsole.exe bridge SERVICE`，不分配 PTY、不监听网络端口或转发端口。未配对的旧版桥接客户端不能接入。移动 App 与 WebSocket 尚未提供，[协议和权限说明](docs/architecture.md)。
 
 ## 图形客户端
 

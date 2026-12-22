@@ -9,6 +9,9 @@ name = "reconsole"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "0.4"
+qrcode = { version = "0.14.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
 reconsole-core.workspace = true
 reconsole-protocol.workspace = true
 reconsole-windows.workspace = true

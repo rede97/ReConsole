@@ -1,5 +1,7 @@
 use crate::invalid;
+use reconsole_protocol::device;
 use reconsole_protocol::{Input, MAX_REPLY, MAX_REQUEST, read_frame, valid_name, write_frame};
+use reconsole_windows::device::Identity;
 use reconsole_windows::ipc;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -28,6 +30,7 @@ pub fn call(
     ssh: Option<&str>,
     remote: Option<&str>,
     config: Option<&str>,
+    device_path: Option<&str>,
     mut request: Value,
 ) -> io::Result<Value> {
     check_service(service)?;
@@ -49,7 +52,12 @@ pub fn call(
     if bytes.len() > MAX_REQUEST {
         return Err(invalid("request exceeds 65536 bytes"));
     }
-    if let Some(host) = ssh {
+    let enroll = request["op"] == "pair.submit";
+    let identity = device_path
+        .map(|path| Identity::open(path.as_ref(), service, enroll))
+        .transpose()?;
+    let auth = identity.as_ref().map(|key| (service, key));
+    let response = if let Some(host) = ssh {
         let mut child = ssh_command(host, remote.unwrap_or("reconsole.exe"), service, config)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -60,6 +68,7 @@ pub fn call(
             &bytes,
             attach,
             size,
+            auth,
         );
         if result.is_err() {
             let _ = child.kill();
@@ -70,11 +79,15 @@ pub fn call(
         if !status.success() {
             return Err(io::Error::other(format!("SSH exited with {status}")));
         }
-        Ok(value)
+        value
     } else {
         let pipe = ipc::connect(service)?;
-        exchange(pipe.try_clone()?, pipe, &bytes, attach, size)
+        exchange(pipe.try_clone()?, pipe, &bytes, attach, size, auth)?
+    };
+    if let Some(key) = identity {
+        key.persist()?;
     }
+    Ok(response)
 }
 
 fn exchange(
@@ -83,8 +96,20 @@ fn exchange(
     request: &[u8],
     attach: bool,
     size: Option<Size>,
+    auth: Option<(&str, &Identity)>,
 ) -> io::Result<Value> {
-    write_frame(&mut writer, request)?;
+    let mut confirmation = None;
+    if let Some((service, key)) = auth {
+        write_frame(&mut writer, device::HELLO)?;
+        let nonce = read_frame(&mut reader, MAX_REPLY)?;
+        let challenge = <&[u8; 32]>::try_from(nonce.as_slice())
+            .map_err(|_| invalid("device handshake rejected; check --allow-ssh"))?;
+        let packet = key.sign(service, challenge, request);
+        confirmation = Some(device::confirmation(&packet));
+        write_frame(&mut writer, &packet)?;
+    } else {
+        write_frame(&mut writer, request)?;
+    }
     let mut response: Value = serde_json::from_slice(&read_frame(&mut reader, MAX_REPLY)?)?;
     if let Some(message) = response["error"].as_str() {
         return Err(io::Error::other(message.to_owned()));
@@ -96,6 +121,11 @@ fn exchange(
         ));
     };
     if !attach {
+        if result.get("pending").is_some()
+            && let Some(check) = confirmation
+        {
+            result["confirmation"] = json!(check);
+        }
         return Ok(result.take());
     }
     let _input = ConsoleMode::input()?;
@@ -202,23 +232,34 @@ fn ssh_command(
     Ok(ssh)
 }
 
-/// Single-use remote endpoint. Only the first frame is an RPC, and a successful
-/// attach switches stdout permanently to raw VT, including on subsequent errors.
+/// The SSH bridge never forwards a local-owner request, even on loopback.
 pub fn bridge(service: &str) -> io::Result<()> {
     check_service(service)?;
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err(invalid("bridge requires binary stdin and stdout (ssh -T)"));
     }
-    let request = read_frame(&mut io::stdin(), MAX_REQUEST)?;
-    let attach = serde_json::from_slice::<Value>(&request)?["op"] == "attach";
+    if read_frame(&mut io::stdin(), MAX_REQUEST)? != device::HELLO {
+        return Err(invalid("expected a device handshake"));
+    }
+    let mut out = io::stdout();
     let upstream = (|| -> io::Result<_> {
         let mut pipe = ipc::connect(service)?;
-        write_frame(&mut pipe, &request)?;
+        write_frame(&mut pipe, device::HELLO)?;
+        let challenge = read_frame(&mut pipe, MAX_REPLY)?;
+        if challenge.len() != 32 {
+            return Err(invalid("device access disabled"));
+        }
+        write_frame(&mut out, &challenge)?;
+        let packet = read_frame(&mut io::stdin(), MAX_REQUEST + device::HEADER)?;
+        let request = packet
+            .get(device::HEADER..)
+            .ok_or_else(|| invalid("invalid proof"))?;
+        let attach = serde_json::from_slice::<Value>(request)?["op"] == "attach";
+        write_frame(&mut pipe, &packet)?;
         let response = read_frame(&mut pipe, MAX_REPLY)?;
-        Ok((pipe, response))
+        Ok((pipe, response, attach))
     })();
-    let mut out = io::stdout();
-    let (pipe, response) = match upstream {
+    let (pipe, response, attach) = match upstream {
         Ok(pair) => pair,
         Err(error) => {
             return write_frame(
