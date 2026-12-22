@@ -58,7 +58,9 @@ reconsole --ssh user@server --remote D:/Tools/reconsole.exe snapshot work
 
 ### 预研：单窗口 CPU 客户端
 
-`crates/reconsole-view` 是独立的 Windows 客户端，默认构建不包含它。它使用 [CPUI](https://github.com/DEEIX-AI/cpui) 的 CPU 画布，参考 [ELYTerminal](https://github.com/ELY-Open-Source/ELYTerminal) 将 VT 解析和窗口绘制分开。`alacritty_terminal` 只解析已连接的 VT 流，不启动 PTY。客户端直接连接本机管道，不需要 `reconsole.exe` 或 `conpty.dll`。
+`crates/reconsole-view` 是独立的 Windows 客户端，默认构建不包含它。客户端通过本机管道直连 ReConsole，在窗口进程内使用 [Winc v0.1.970](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-pty) 的终端库解析 VT、处理键盘和鼠标协议，使用 [CPUI](https://github.com/DEEIX-AI/cpui) 在 CPU 上绘制。无需启动 Winc 编辑器、`winc-pty` 辅助进程、`reconsole.exe` 或 `conpty.dll`。
+
+单独构建客户端，再把 [openconsole-rs](https://github.com/rede97/openconsole-rs) 构建的 `OpenConsole.exe` 放到 `target\release`，与 `reconsole-view.exe` 同目录：
 
 ```cmd
 cargo build --release -p reconsole-view
@@ -72,9 +74,17 @@ reconsole-view start work -- cmd.exe /d /q
 reconsole-view attach work --font "Consolas, 'JetBrainsMono NF', 微软雅黑" --font-size 16
 ```
 
-- 每个进程只打开一个窗口、接入一个会话。窗口大小决定后台网格，重连恢复当前屏幕；滚轮只浏览本次连接的少量滚动内容，不下载宿主历史。
+| 操作 | 鼠标或快捷键 |
+| --- | --- |
+| 选择 | 拖选、双击选词、三击选行，`Ctrl+Shift+A` 全选。应用接管鼠标时按住 Shift 可本地选择。 |
+| 复制与粘贴 | 右键菜单；`Ctrl+Shift+C` 复制，`Ctrl+V` 或 `Ctrl+Shift+V` 粘贴。`Ctrl+C` 有选区时复制，没选区时发送给程序。 |
+| 查找 | `Ctrl+Shift+F` 打开，按字面量查找，不区分大小写。Enter / Shift+Enter 循环定位，Esc 关闭。查找框不改变应用网格。 |
+| 回看 | 滚轮、右侧滚动条或 Shift+PageUp / PageDown；Shift+Home / End 到开头或末尾。输入时返回实时画面。 |
+
+- 每个进程只打开一个窗口、接入一个会话。窗口大小决定后台网格，重连恢复当前屏幕。搜索和选择只访问当前屏幕与本次连接保留的最多 128 行本地回滚，不下载宿主历史。备用屏不显示主屏回滚。应用启用鼠标上报时，滚轮和点击交给应用，按住 Shift 可绕过上报。
+- 输入法组字期间按开始位置固定预编辑文本，候选窗跟随组字插入点；调整窗口时限制在可见区域。
 - 只提供 VS Code Dark+ 终端配色。`--font` 按顺序指定本机字体族，缺字时依次回退；默认是 Consolas、JetBrainsMono NF、Microsoft YaHei。字号按逻辑像素设置，范围 8–36。未打包字体，Nerd Font 图标需要本机安装对应字体。
-- `start`、`attach` 均可加 `--namespace NAME`、`--key-file PATH`，创建会话时用新文件，重连时读取原文件。`start` 还可用 `--history 256KiB` 开启宿主历史。参数均在 `-- PROGRAM` 前指定。退出 Shell 或使用 `openconsole-cli kill work` 才结束会话。
+- `start`、`attach` 均可加 `--namespace NAME`、`--key-file PATH`，创建会话时用新文件，重连时读取原文件。`start` 还可用 `--history 256KiB` 开启宿主历史。参数均在 `-- PROGRAM` 前指定。这是宿主直连会话，不在服务注册表内。退出 Shell 或使用 openconsole-rs 提供的 `openconsole-cli kill work` 结束会话。
 
 ## 验证
 
@@ -86,5 +96,7 @@ cargo test --release -p reconsole-service -p reconsole-protocol
 ```
 
 ## 上游许可
+
+窗口原型使用 Winc **v0.1.970**（`b16b828`）的 `winc-pty` 和 `winc-emoji`，网格、块元素与 Powerline 绘制改编自同一版本的 [终端视图](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-app/src/view/terminal)。该版本采用 Apache-2.0；Winc 自 0.2.0 起更换许可，升级前需重新评估。分发客户端时保留[归属声明](crates/reconsole-view/NOTICE)和 [Apache-2.0 许可](crates/reconsole-view/LICENSE-Apache-2.0)。
 
 另行分发 `OpenConsole.exe` 或其他 Microsoft Terminal 衍生代码时，请保留相应的[微软 MIT 许可](LICENSE-Microsoft-Terminal)和版权声明。

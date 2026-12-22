@@ -1,5 +1,6 @@
-use alacritty_terminal::term::TermMode;
-use cpui::{Input, Key, KeyCode, Mods, Response, Shortcut, Ui};
+use cpui::{Input, Key, KeyCode, Response, Shortcut, Ui};
+use winc_pty::input::{DISAMBIGUATE, Key as TermKey, Mods, encode};
+use winc_pty::protocol::Modes;
 
 // .ime() already claims the editing keys, including arrows, Enter and Space.
 pub const KEYS: &[Key] = &[
@@ -22,7 +23,13 @@ pub const KEYS: &[Key] = &[
     Key::F12,
 ];
 
-pub fn collect(ui: &mut Ui<'_>, response: &Response, mode: TermMode, out: &mut Vec<u8>) -> bool {
+pub fn collect(
+    ui: &mut Ui<'_>,
+    response: &Response,
+    mode: Modes,
+    keyboard: u8,
+    out: &mut Vec<u8>,
+) -> bool {
     let Some(ime) = ui.ime_on(response) else {
         return false;
     };
@@ -31,19 +38,20 @@ pub fn collect(ui: &mut Ui<'_>, response: &Response, mode: TermMode, out: &mut V
         // CPUI inserts Space and clipboard contents here too. A paste held until
         // after an editing key can arrive without the original paste shortcut.
         if ime.pasted() || text.contains(char::is_control) {
-            paste(text, mode.contains(TermMode::BRACKETED_PASTE), out);
+            paste(text, mode.has(Modes::BRACKETED_PASTE), out);
         } else {
-            out.extend_from_slice(text.as_bytes());
+            encode(TermKey::Text(text), Mods::default(), mode, keyboard, out);
         }
     }
-    let detach = keys(ui.input(), mode, out);
+    let detach = keys(ui.input(), mode, keyboard, out);
     if ui.input().keys.contains(&Key::Tab) {
         ui.take_key(Key::Tab);
     }
     detach
 }
 
-fn paste(text: &str, bracketed: bool, out: &mut Vec<u8>) {
+// Winc's paste uses CR even inside brackets and leaves other controls intact.
+pub(super) fn paste(text: &str, bracketed: bool, out: &mut Vec<u8>) {
     if bracketed {
         out.extend_from_slice(b"\x1b[200~");
     }
@@ -66,12 +74,17 @@ fn paste(text: &str, bracketed: bool, out: &mut Vec<u8>) {
     }
 }
 
-fn keys(input: &Input, mode: TermMode, out: &mut Vec<u8>) -> bool {
+fn keys(input: &Input, mode: Modes, keyboard: u8, out: &mut Vec<u8>) -> bool {
     // Shortcuts retain modifiers even for keys claimed by .ime(). CPUI also
     // emits an editing key for each named key and Ctrl+A/C/X/Y/Z. Pair them
     // once: CPUI can defer a suffix of the editing keys to a later UI pass.
     let mut editing = input.keys.iter();
     for &Shortcut { key, mods } in &input.shortcuts {
+        let mods = Mods {
+            ctrl: mods.ctrl,
+            shift: mods.shift,
+            alt: mods.alt,
+        };
         match key {
             KeyCode::Char(c) if mods.ctrl => {
                 if matches!(c, 'a' | 'c' | 'x' | 'y' | 'z') && editing.next().is_none() {
@@ -80,24 +93,25 @@ fn keys(input: &Input, mode: TermMode, out: &mut Vec<u8>) -> bool {
                 if mods.alt || c == 'v' {
                     continue;
                 }
-                out.push(match c {
-                    ']' if !mods.shift => return true,
-                    'a'..='z' => c as u8 & 0x1f,
-                    '@' | '2' => 0,
-                    '[' | '3' => 0x1b,
-                    '\\' | '4' => 0x1c,
-                    ']' | '5' => 0x1d,
-                    '^' | '6' => 0x1e,
-                    '_' | '-' | '7' => 0x1f,
-                    '/' if mods.shift => 0x7f,
-                    '/' => 0x1f,
-                    '?' | '8' => 0x7f,
-                    _ => continue,
-                });
+                if c == ']' && !mods.shift {
+                    return true;
+                }
+                // CPUI gives the unshifted key. Legacy Ctrl+? sends DEL, but
+                // Kitty reports the slash key and Shift separately.
+                let c = if c == '/' && mods.shift && keyboard & DISAMBIGUATE == 0 {
+                    '?'
+                } else {
+                    c
+                };
+                encode(TermKey::Char(c), mods, mode, keyboard, out);
             }
-            KeyCode::Named(Key::Space) if mods.ctrl => out.push(0),
+            KeyCode::Named(Key::Space) if mods.ctrl => {
+                encode(TermKey::Char(' '), mods, mode, keyboard, out);
+            }
             KeyCode::Named(Key::Insert) if mods.shift && !mods.ctrl => {} // Paste.
-            KeyCode::Named(key) if editing.next().is_some() => named(key, mods, mode, out),
+            KeyCode::Named(key) if editing.next().is_some() => {
+                named(key, mods, mode, keyboard, out)
+            }
             _ => {}
         }
     }
@@ -107,70 +121,58 @@ fn keys(input: &Input, mode: TermMode, out: &mut Vec<u8>) -> bool {
         ..Mods::default()
     };
     for &key in editing {
-        named(key, held, mode, out);
+        named(key, held, mode, keyboard, out);
     }
     false
 }
 
-fn named(key: Key, mut mods: Mods, mode: TermMode, out: &mut Vec<u8>) {
-    let cursor = if mode.contains(TermMode::APP_CURSOR) {
-        b'O'
-    } else {
-        b'['
-    };
-    let (prefix, parameter, last) = match key {
-        Key::Escape => return out.push(0x1b),
-        Key::Enter => return out.push(b'\r'),
-        Key::Tab if mods.shift => return out.extend_from_slice(b"\x1b[Z"),
-        Key::Tab => return out.push(b'\t'),
-        Key::Backspace => return out.push(if mods.ctrl { 0x08 } else { 0x7f }),
-        Key::SelectAll => return out.push(0x01),
-        Key::Copy => return out.push(0x03),
-        Key::Cut => return out.push(0x18),
-        Key::Redo => return out.push(if mods.shift { 0x1a } else { 0x19 }),
-        Key::Undo => return out.push(0x1a),
-        Key::WordLeft | Key::WordRight => {
-            mods.ctrl = true;
-            (cursor, "", if key == Key::WordLeft { b'D' } else { b'C' })
-        }
-        Key::Up => (cursor, "", b'A'),
-        Key::Down => (cursor, "", b'B'),
-        Key::Right => (cursor, "", b'C'),
-        Key::Left => (cursor, "", b'D'),
-        Key::Home => (cursor, "", b'H'),
-        Key::End => (cursor, "", b'F'),
-        Key::Insert => (b'[', "2", b'~'),
-        Key::Delete => (b'[', "3", b'~'),
-        Key::PageUp => (b'[', "5", b'~'),
-        Key::PageDown => (b'[', "6", b'~'),
-        Key::F1 => (b'O', "", b'P'),
-        Key::F2 => (b'O', "", b'Q'),
-        Key::F3 => (b'O', "", b'R'),
-        Key::F4 => (b'O', "", b'S'),
-        Key::F5 => (b'[', "15", b'~'),
-        Key::F6 => (b'[', "17", b'~'),
-        Key::F7 => (b'[', "18", b'~'),
-        Key::F8 => (b'[', "19", b'~'),
-        Key::F9 => (b'[', "20", b'~'),
-        Key::F10 => (b'[', "21", b'~'),
-        Key::F11 => (b'[', "23", b'~'),
-        Key::F12 => (b'[', "24", b'~'),
+fn named(key: Key, mut mods: Mods, mode: Modes, keyboard: u8, out: &mut Vec<u8>) {
+    // Deferred editing actions can arrive after Ctrl has been released.
+    mods.ctrl |= matches!(
+        key,
+        Key::WordLeft
+            | Key::WordRight
+            | Key::SelectAll
+            | Key::Copy
+            | Key::Cut
+            | Key::Redo
+            | Key::Undo
+    );
+    let key = match key {
+        Key::Escape => TermKey::Escape,
+        Key::Enter => TermKey::Enter,
+        Key::Tab => TermKey::Tab,
+        Key::Backspace => TermKey::Backspace,
+        Key::SelectAll => TermKey::Char('a'),
+        Key::Copy => TermKey::Char('c'),
+        Key::Cut => TermKey::Char('x'),
+        Key::Redo if !mods.shift => TermKey::Char('y'),
+        Key::Undo | Key::Redo => TermKey::Char('z'),
+        Key::Up => TermKey::Up,
+        Key::Down => TermKey::Down,
+        Key::Right | Key::WordRight => TermKey::Right,
+        Key::Left | Key::WordLeft => TermKey::Left,
+        Key::Home => TermKey::Home,
+        Key::End => TermKey::End,
+        Key::Insert => TermKey::Insert,
+        Key::Delete => TermKey::Delete,
+        Key::PageUp => TermKey::PageUp,
+        Key::PageDown => TermKey::PageDown,
+        Key::F1 => TermKey::F(1),
+        Key::F2 => TermKey::F(2),
+        Key::F3 => TermKey::F(3),
+        Key::F4 => TermKey::F(4),
+        Key::F5 => TermKey::F(5),
+        Key::F6 => TermKey::F(6),
+        Key::F7 => TermKey::F(7),
+        Key::F8 => TermKey::F(8),
+        Key::F9 => TermKey::F(9),
+        Key::F10 => TermKey::F(10),
+        Key::F11 => TermKey::F(11),
+        Key::F12 => TermKey::F(12),
         _ => return,
     };
-    let modifier = b'1' + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl);
-    if modifier == b'1' {
-        out.extend_from_slice(&[0x1b, prefix]);
-        out.extend_from_slice(parameter.as_bytes());
-    } else {
-        out.extend_from_slice(b"\x1b[");
-        out.extend_from_slice(if parameter.is_empty() {
-            b"1"
-        } else {
-            parameter.as_bytes()
-        });
-        out.extend_from_slice(&[b';', modifier]);
-    }
-    out.push(last);
+    encode(key, mods, mode, keyboard, out);
 }
 
 #[cfg(test)]
@@ -192,8 +194,43 @@ mod tests {
             input.push_shortcut(Shortcut::new(c).ctrl());
         }
         let mut out = Vec::new();
-        assert!(keys(&input, TermMode::NONE, &mut out));
+        assert!(keys(&input, Modes::default(), 0, &mut out));
         assert_eq!(out, b"\x03\x04\x1a");
+    }
+
+    #[test]
+    fn kitty_disambiguates_shortcuts_but_keeps_paste_and_detach_local() {
+        let mut input = Input::default();
+        input.push_shortcut(Shortcut::new('c').ctrl());
+        input.push_shortcut(Shortcut::new('v').ctrl());
+        input.push_shortcut(Shortcut::new(Key::Insert).shift());
+        input.push_shortcut(Shortcut::new(Key::Space).ctrl());
+        input.push_shortcut(Shortcut::new('/').ctrl().shift());
+        input.push_shortcut(Shortcut::new(Key::Escape));
+        input.push_shortcut(Shortcut::new(']').ctrl());
+        let mut out = Vec::new();
+        assert!(keys(&input, Modes::default(), DISAMBIGUATE, &mut out));
+        assert_eq!(out, b"\x1b[99;5u\x1b[32;5u\x1b[47;6u\x1b[27u");
+    }
+
+    #[test]
+    fn deferred_editing_actions_keep_ctrl_after_release() {
+        let mut input = Input::default();
+        input.push_key(Key::Copy);
+        input.push_key(Key::WordLeft);
+        let mut out = Vec::new();
+        keys(&input, Modes::default(), DISAMBIGUATE, &mut out);
+        assert_eq!(out, b"\x1b[99;5u\x1b[1;5D");
+    }
+
+    #[test]
+    fn legacy_ctrl_question_mark_sends_del_and_enter_respects_newline_mode() {
+        let mut input = Input::default();
+        input.push_shortcut(Shortcut::new('/').ctrl().shift());
+        input.push_shortcut(Shortcut::new(Key::Enter));
+        let mut out = Vec::new();
+        keys(&input, Modes(Modes::NEWLINE), 0, &mut out);
+        assert_eq!(out, b"\x7f\r\n");
     }
 
     #[test]
@@ -203,7 +240,7 @@ mod tests {
         input.push_shortcut(Shortcut::new(Key::Left).ctrl());
         input.push_shortcut(Shortcut::new(Key::F12).shift());
         let mut out = Vec::new();
-        keys(&input, TermMode::APP_CURSOR, &mut out);
+        keys(&input, Modes(Modes::APP_CURSOR), 0, &mut out);
         assert_eq!(out, b"\x1bOD\x1b[1;5D\x1b[24;2~");
     }
 }

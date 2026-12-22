@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 
+mod composition;
 mod connection;
+mod controls;
+mod find;
 mod input;
 mod render;
 mod terminal;
+mod text;
 
-use alacritty_terminal::{grid::Scroll, term::TermMode};
 use connection::{Connection, Options};
 use cpui::{App, AppControl, Appearance, Font, Frame, Rect, Sizing, Ui};
 use openconsole_protocol::pipe;
@@ -14,6 +17,7 @@ use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::ExitCode;
 use terminal::Terminal;
+use winc_pty::{input as vt, protocol::Modes};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 struct View {
@@ -28,9 +32,8 @@ struct Session {
     terminal: Terminal,
     layout: Layout,
     focused: bool,
-    preedit: String,
+    controls: controls::Controls,
     input: Vec<u8>,
-    wheel: f32,
 }
 
 impl View {
@@ -47,12 +50,20 @@ impl View {
                 terminal: Terminal::open(file, size, ui.waker())?,
                 layout,
                 focused: ui.window_focused(),
-                preedit: String::new(),
+                controls: controls::Controls::default(),
                 input: Vec::new(),
-                wheel: 0.,
             });
         }
         let s = self.active.as_mut().unwrap();
+        // Drain queued output at the old size. A redraw triggered by resize must
+        // be parsed only after both ends have switched to the new grid.
+        if let Some(delay) = s.terminal.update()? {
+            ui.request_repaint_after(delay);
+        }
+        if s.terminal.screen.closed {
+            ui.close_window();
+            return Ok(());
+        }
         if changed {
             ui.set_title(format_args!(
                 "{}    ·    {} × {}    —    ReConsole",
@@ -63,75 +74,36 @@ impl View {
                 s.host.resize(size.cols, size.rows)?;
             }
             s.layout = layout;
+            s.terminal.screen.resize(size);
         }
-        let mut screen = s.terminal.screen.lock().unwrap();
-        if changed {
-            screen.term.resize(size);
-            screen.size = size;
-            screen.revision += 1;
-        }
-        screen.wake_pending = false;
-        let mode = *screen.term.mode();
+        let mode = s.terminal.screen.modes;
         s.input.clear();
         let focused = ui.window_focused();
         if s.focused != focused {
-            if mode.contains(TermMode::FOCUS_IN_OUT) {
-                s.input
-                    .extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
-            }
+            vt::focus(focused, mode, &mut s.input);
             s.focused = focused;
-            screen.revision += 1;
+            s.terminal.screen.revision += 1;
         }
-        let caret = screen.term.grid().cursor.point;
-        let cell = layout.cell(caret.column.0, caret.line.0);
-        if ui.input().scroll != 0. {
-            s.wheel -= ui.input().scroll / cell.h;
-            let lines = s.wheel.trunc() as i32;
-            s.wheel -= lines as f32;
-            if lines != 0 {
-                if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-                    for _ in 0..lines.unsigned_abs().min(32) {
-                        s.input
-                            .extend_from_slice(if lines > 0 { b"\x1b[A" } else { b"\x1b[B" });
-                    }
-                } else {
-                    screen.term.scroll_display(Scroll::Delta(lines));
-                    screen.revision += 1;
-                }
-            }
-        }
+        let screen = &mut s.terminal.screen;
         let revision = screen.revision;
-        drop(screen);
         let area = ui
             .custom_area(0, Sizing::FILL, Sizing::FILL)
             .opaque()
-            .revision(revision)
+            .revision(screen.revision)
             .keys(input::KEYS)
-            .ime()
-            .response();
-        if !area.focused() {
-            ui.focus(&area);
+            .ime();
+        let area = if mode.has(Modes::MOUSE_MOTION) {
+            area.track_pointer()
+        } else {
+            area
         }
-        ui.set_ime_caret(&area, cell);
-        let composing = ui.ime_on(&area).map_or("", |ime| ime.preedit());
-        if s.preedit != composing {
-            s.preedit.clear();
-            s.preedit.push_str(composing);
-            s.terminal.screen.lock().unwrap().revision += 1;
-            ui.request_repaint();
-        }
-        let start = s.input.len();
-        if input::collect(ui, &area, mode, &mut s.input) {
+        .response();
+        if s.controls.update(ui, &area, layout, screen, &mut s.input) {
             ui.close_window();
             return Ok(());
         }
-        if s.input.len() > start {
-            let mut screen = s.terminal.screen.lock().unwrap();
-            if screen.term.grid().display_offset() != 0 {
-                screen.term.scroll_display(Scroll::Bottom);
-                screen.revision += 1;
-                ui.request_repaint();
-            }
+        if screen.revision != revision {
+            ui.request_repaint();
         }
         if !s.input.is_empty() {
             pipe::write_all(&s.terminal.stream, &s.input, 1000)?;
@@ -152,26 +124,23 @@ impl App for View {
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
-        if app.windows().is_empty()
-            || self
-                .active
-                .as_ref()
-                .is_some_and(|s| s.terminal.screen.lock().unwrap().closed)
-        {
+        if app.windows().is_empty() {
             app.quit();
+        } else if let Some(s) = &mut self.active {
+            // Even a minimized TUI may be blocked on a device query.
+            if let Err(e) = s.terminal.update() {
+                message(&e.to_string(), true);
+                app.quit();
+            } else if s.terminal.screen.closed {
+                app.quit();
+            }
         }
     }
 
     fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
         if let Some(s) = &self.active {
-            let screen = s.terminal.screen.lock().unwrap();
-            s.layout.paint(
-                frame,
-                rect,
-                screen.term.renderable_content(),
-                s.focused,
-                &s.preedit,
-            );
+            s.layout
+                .paint(frame, rect, &s.terminal.screen, s.focused, &s.controls);
         }
     }
 }

@@ -9,7 +9,9 @@ name = "reconsole-view"
 path = "src/main.rs"
 
 [dependencies]
-alacritty_terminal = { version = "0.26.0", default-features = false }
+# Last Apache-2.0 release of Winc. Review licensing before updating.
+winc-pty = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "b16b8282d8cbdbe6b7a2ec3e5e1d893231bf9fdf" }
+winc-emoji = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "b16b8282d8cbdbe6b7a2ec3e5e1d893231bf9fdf" }
 cpui = "0.4.3"
 openconsole-protocol.workspace = true
 serde_json.workspace = true
