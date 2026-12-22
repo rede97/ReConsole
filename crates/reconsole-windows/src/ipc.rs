@@ -5,7 +5,6 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use openconsole_protocol::pipe;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -22,8 +21,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
-    SECURITY_SQOS_PRESENT,
+    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
@@ -43,7 +42,7 @@ const MEDIUM: u32 = SECURITY_MANDATORY_MEDIUM_RID as u32;
 // FILE_GENERIC_WRITE includes FILE_APPEND_DATA, aliased to FILE_CREATE_PIPE_INSTANCE.
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
-fn check(success: i32) -> io::Result<()> {
+pub(super) fn check(success: i32) -> io::Result<()> {
     if success == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -149,12 +148,17 @@ fn image(process: HANDLE, buffer: &mut [u16]) -> io::Result<&[u16]> {
 }
 
 enum Peer {
+    Host,
     Service,
     Client { allow_ssh: bool },
 }
 
 struct Endpoint {
     name: CString,
+    identity: Identity,
+}
+
+pub(super) struct Identity {
     token: OwnedHandle,
     image: Vec<u16>,
 }
@@ -167,14 +171,48 @@ impl Endpoint {
                 "invalid service name",
             ));
         }
-        let process = unsafe { GetCurrentProcess() };
-        let token = token(process)?;
-        let user = sid_text(&token, TokenUser)?;
+        let identity = Identity::current()?;
+        let user = identity.user()?;
         // SSH logons must be able to find the same endpoint. The DACL and
         // peer policy, not a logon-dependent name, control cross-logon access.
         let name = CString::new(format!(r"\\.\pipe\reconsole-service.v1.{user}.{service}"))?;
-        let image = image(process, &mut [0; 32768])?.to_vec();
-        Ok(Self { name, token, image })
+        Ok(Self { name, identity })
+    }
+}
+
+impl Identity {
+    pub(super) fn current() -> io::Result<Self> {
+        let process = unsafe { GetCurrentProcess() };
+        Ok(Self {
+            token: token(process)?,
+            image: image(process, &mut [0; 32768])?.to_vec(),
+        })
+    }
+
+    pub(super) fn user(&self) -> io::Result<String> {
+        sid_text(&self.token, TokenUser)
+    }
+
+    pub(super) fn logon(&self) -> io::Result<String> {
+        sid_text(&self.token, TokenLogonSid)
+    }
+
+    pub(super) fn open_host(
+        &self,
+        path: &CStr,
+        expected: Option<u32>,
+        deadline: Instant,
+    ) -> io::Result<(Stream, u32)> {
+        let stream = open(path, deadline)?;
+        let pid = stream.server_pid()?;
+        if expected.is_some_and(|p| p != pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "session belongs to another host",
+            ));
+        }
+        self.verify(pid, Peer::Host)?;
+        Ok((stream, pid))
     }
 
     // Hold the process open across the handoff so the PID cannot be recycled
@@ -197,8 +235,32 @@ impl Endpoint {
             } != 0)
         };
         require(same_sid(TokenUser)?, "different Windows user")?;
-        let local = same_sid(TokenLogonSid)? && integrity(&theirs)? == MEDIUM;
+        let local = same_sid(TokenLogonSid)?
+            && match peer {
+                Peer::Host => same_sid(TokenIntegrityLevel)?,
+                _ => integrity(&theirs)? == MEDIUM,
+            };
+        let mut buffer = [0; 32768];
+        let actual = image(process.as_raw_handle(), &mut buffer)?;
         match peer {
+            Peer::Host => {
+                require(local, "different host logon or integrity level")?;
+                let end = self
+                    .image
+                    .iter()
+                    .rposition(|&ch| ch == b'\\' as u16)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+                    + 1;
+                let expected = b"OpenConsole.exe";
+                let adjacent = actual.strip_prefix(&self.image[..end]).is_some_and(|name| {
+                    name.len() == expected.len()
+                        && name.iter().zip(expected).all(|(&unit, ch)| {
+                            u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(ch))
+                        })
+                });
+                require(adjacent, "pipe server is not the adjacent OpenConsole.exe")?;
+                return Ok((process, local));
+            }
             Peer::Service => require_service_token(&theirs)?,
             Peer::Client { allow_ssh: false } => {
                 require(local, "different Windows logon or integrity level")?
@@ -209,14 +271,14 @@ impl Endpoint {
             )?,
         }
         require(
-            image(process.as_raw_handle(), &mut [0; 32768])? == self.image,
+            actual == self.image,
             "pipe peer must run the same reconsole executable path",
         )?;
         Ok((process, local))
     }
 }
 
-struct Security(PSECURITY_DESCRIPTOR);
+pub(super) struct Security(PSECURITY_DESCRIPTOR);
 
 // The self-relative descriptor owns no external pointers and is freed via
 // LocalFree, which has no thread affinity.
@@ -235,7 +297,16 @@ impl Security {
         let sid = sid_text(token, if allow_ssh { TokenUser } else { TokenLogonSid })?;
         // OWNER RIGHTS limits the implicit owner grant to READ_CONTROL, not
         // WRITE_DAC. Neither ACE grants permission to create a pipe instance.
-        let sddl = CString::new(format!("D:P(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;{sid})"))?;
+        Self::from_sddl(format!("D:P(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;{sid})"))
+    }
+
+    pub(super) fn owner_only() -> io::Result<Self> {
+        let user = sid_text(&token(unsafe { GetCurrentProcess() })?, TokenUser)?;
+        Self::from_sddl(format!("O:{user}D:P(A;;FA;;;{user})"))
+    }
+
+    fn from_sddl(value: String) -> io::Result<Self> {
+        let sddl = CString::new(value)?;
         let mut sd = null_mut();
         check(unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorA(
@@ -248,12 +319,16 @@ impl Security {
         Ok(Self(sd))
     }
 
-    fn create(&self, name: &CStr, capacity: u32) -> io::Result<Stream> {
-        let attributes = SECURITY_ATTRIBUTES {
+    pub(super) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0,
             bInheritHandle: 0,
-        };
+        }
+    }
+
+    fn create(&self, name: &CStr, capacity: u32) -> io::Result<Stream> {
+        let attributes = self.attributes();
         let handle = unsafe {
             CreateNamedPipeA(
                 name.as_ptr().cast(),
@@ -322,6 +397,64 @@ impl Stream {
     }
 
     fn listen(&self, timeout_ms: u32) -> io::Result<()> {
+        let result = self.operation(timeout_ms, |handle, ov| unsafe {
+            ConnectNamedPipe(handle, ov)
+        });
+        match result {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
+    pub(super) fn read_for(&self, buf: &mut [u8], ms: u32) -> io::Result<usize> {
+        self.operation(ms, |handle, ov| unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                null_mut(),
+                ov,
+            )
+        })
+    }
+
+    pub(super) fn receive(&self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.read_for(buf, remaining(deadline)?)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    pub(super) fn send(&self, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.operation(remaining(deadline)?, |handle, ov| unsafe {
+                WriteFile(
+                    handle,
+                    buf.as_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    null_mut(),
+                    ov,
+                )
+            })?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+
+    // Each concurrent operation needs its own event. On timeout, drain this
+    // operation (not the other direction) before releasing its stack and buffer.
+    fn operation(
+        &self,
+        timeout_ms: u32,
+        start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
+    ) -> io::Result<usize> {
         let handle = self.as_raw_handle();
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
         if event.is_null() {
@@ -333,14 +466,11 @@ impl Stream {
             ..Default::default()
         };
         let ov = &raw mut operation;
-        if unsafe { ConnectNamedPipe(handle, ov) } != 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error().map(|v| v as u32) {
-            Some(ERROR_PIPE_CONNECTED) => return Ok(()),
-            Some(ERROR_IO_PENDING) => (),
-            _ => return Err(err),
+        if start(handle, ov) == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(err);
+            }
         }
         let mut bytes = 0;
         unsafe {
@@ -356,12 +486,28 @@ impl Stream {
                 // stop using the stack-resident OVERLAPPED before we return.
                 CancelIoEx(handle, ov);
                 if GetOverlappedResult(handle, ov, &mut bytes, 1) == 0 {
-                    return Err(io::ErrorKind::TimedOut.into());
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED as i32)
+                    {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    return Err(err);
                 }
             }
         }
-        Ok(())
+        Ok(bytes as usize)
     }
+}
+
+pub(super) fn remaining(deadline: Instant) -> io::Result<u32> {
+    let ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    if ms == 0 {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(ms as u32)
 }
 
 impl Read for Stream {
@@ -369,7 +515,7 @@ impl Read for Stream {
         if buf.is_empty() {
             return Ok(0);
         }
-        match pipe::read(&self.file, buf, self.read_ms) {
+        match self.read_for(buf, self.read_ms) {
             Err(e)
                 if matches!(
                     e.raw_os_error().map(|v| v as u32),
@@ -385,7 +531,10 @@ impl Read for Stream {
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        pipe::write_all(&self.file, buf, TIMEOUT_MS)?;
+        self.send(
+            buf,
+            Instant::now() + Duration::from_millis(TIMEOUT_MS as u64),
+        )?;
         Ok(buf.len())
     }
 
@@ -414,8 +563,8 @@ pub struct Listener {
 impl Listener {
     pub fn new(service: &str, allow_ssh: bool) -> io::Result<Self> {
         let endpoint = Endpoint::current(service)?;
-        require_service_token(&endpoint.token)?;
-        let security = Security::new(&endpoint.token, allow_ssh)?;
+        require_service_token(&endpoint.identity.token)?;
+        let security = Security::new(&endpoint.identity.token, allow_ssh)?;
         let rendezvous = security.create(&endpoint.name, 4096)?;
         Ok(Self {
             endpoint,
@@ -435,14 +584,14 @@ impl Listener {
     fn handoff(&mut self) -> io::Result<(Stream, bool)> {
         self.rendezvous.listen(INFINITE)?;
         let pid = self.rendezvous.client_pid()?;
-        let (_peer, local) = self.endpoint.verify(
+        let (_peer, local) = self.endpoint.identity.verify(
             pid,
             Peer::Client {
                 allow_ssh: self.allow_ssh,
             },
         )?;
         let mut id = [0u8; 16];
-        id.copy_from_slice(&openconsole_protocol::generate_key()?[..16]);
+        getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
         let stream = self.security.create(&data_name(id)?, 65536)?;
         self.rendezvous.write_all(&id)?;
         stream.listen(TIMEOUT_MS)?;
@@ -451,8 +600,7 @@ impl Listener {
     }
 }
 
-fn open(name: &CStr) -> io::Result<Stream> {
-    let start = Instant::now();
+fn open(name: &CStr, deadline: Instant) -> io::Result<Stream> {
     loop {
         let handle = unsafe {
             CreateFileA(
@@ -475,25 +623,19 @@ fn open(name: &CStr) -> io::Result<Stream> {
         if err.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
             return Err(err);
         }
-        let remaining = Duration::from_millis(TIMEOUT_MS as u64).saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        check(unsafe {
-            WaitNamedPipeA(name.as_ptr().cast(), remaining.as_millis().max(1) as u32)
-        })?;
+        check(unsafe { WaitNamedPipeA(name.as_ptr().cast(), remaining(deadline)?) })?;
     }
 }
 
 pub fn connect(service: &str) -> io::Result<Stream> {
     let endpoint = Endpoint::current(service)?;
-    let mut rendezvous = open(&endpoint.name)?;
+    let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS as u64);
+    let rendezvous = open(&endpoint.name, deadline)?;
     let pid = rendezvous.server_pid()?;
-    let _peer = endpoint.verify(pid, Peer::Service)?;
-    rendezvous.set_read_timeout(TIMEOUT_MS);
+    let _peer = endpoint.identity.verify(pid, Peer::Service)?;
     let mut id = [0; 16];
-    rendezvous.read_exact(&mut id)?;
-    let stream = open(&data_name(id)?)?;
+    rendezvous.receive(&mut id, deadline)?;
+    let stream = open(&data_name(id)?, deadline)?;
     require(stream.server_pid()? == pid, "unexpected data pipe server")?;
     Ok(stream)
 }

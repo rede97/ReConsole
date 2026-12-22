@@ -10,19 +10,17 @@ ReConsole 是面向 Shell、TUI 和 AI Agent 的多会话管理服务。它按�
 
 ## 构建与部署
 
-使用 Windows x64 Rust stable 与 MSVC。根目录运行 `cargo build --release` 生成 `target\release\reconsole.exe`，包含用户级服务和客户端，不注册 Windows SCM 服务。构建 ReConsole 不编译微软 Terminal。运行时需要同目录、同版本协议的 `OpenConsole.exe`，不需要 `conpty.dll` 或直连 CLI。
-
-首次部署可将两个仓库并排放置，在 ReConsole 根目录执行：
+只需克隆 ReConsole。使用 Windows x64 Rust stable 和 MSVC，在仓库根目录执行：
 
 ```cmd
-git clone https://github.com/rede97/openconsole-rs.git ..\openconsole-rs
-git -C ..\openconsole-rs switch --detach 666fd2b46948e9cd70de12c3553a5569bc91df09
-cargo build --release --manifest-path ..\openconsole-rs\Cargo.toml -p openconsole-host
-cargo build --release
-copy /Y ..\openconsole-rs\target\release\OpenConsole.exe target\release\
+cargo build --release --locked
 ```
 
-Windows 宿主的构建环境见 [openconsole-rs 构建说明](https://github.com/rede97/openconsole-rs#构建)。只有使用原生宿主工具或开发 Windows 后端才需要了解[宿主协议](https://github.com/rede97/openconsole-rs/blob/main/docs/architecture.md)。
+产物 `target\release\reconsole.exe` 包含用户级服务和客户端，不注册 Windows SCM 服务。构建只依赖本仓库和 crates.io 包，不拉取 openconsole-rs、微软 Terminal 或任何子模块，也不下载可执行文件。
+
+**只有运行 Windows 会话的机器需要宿主。** 从 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 下载与系统匹配的 ZIP，按对应 `.sha256` 校验后，只需将 `OpenConsole.exe` 放到 `reconsole.exe` 同一可信目录。无需 `conpty.dll`、`openconsole-cli.exe` 或常驻终端。仅通过 SSH 连接其他机器的客户端只需 `reconsole.exe` 和系统 OpenSSH。
+
+ReConsole 使用[本机协议 v1](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md)，不是任意同名的 Windows 系统程序。请勿替换系统文件。升级时先在独立目录验证宿主兼容性；已有宿主在退出前仍需保留原安装路径。
 
 **从旧版本升级**：先用原 `rcs.exe service stop` 停止旧服务，保留宿主及注册目录，再换用 `reconsole.exe service start`。旧的直连命令 `reconsole.exe` 现称 `openconsole-cli.exe`，由 openconsole-rs 提供。旧的独立会话不会自动注册到服务。若需保留旧工具，请用独立部署目录，避免覆盖。
 

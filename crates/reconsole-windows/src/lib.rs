@@ -1,11 +1,14 @@
 //! Windows session adapter. OpenConsole owns ConDrv, the screen and the history.
+mod credential;
 pub mod device;
+mod host;
 pub mod ipc;
 
-use openconsole_protocol::{Secret, client, credential, pipe};
+use credential::Secret;
+use host::{Namespace, TIMEOUT};
 use reconsole_core::{SessionBackend, Terminal};
 use serde_json::{Value, json};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,18 +20,18 @@ use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATIO
 use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 
 pub struct WindowsBackend {
-    scope: Arc<pipe::Namespace>,
+    scope: Arc<Namespace>,
     directory: PathBuf,
 }
 
 impl WindowsBackend {
     pub fn new(service: &str) -> io::Result<Self> {
-        let scope = pipe::Namespace::current(service)?;
+        let scope = Namespace::current(service)?;
         let local = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| io::Error::other("LOCALAPPDATA unavailable"))?;
         let directory = Path::new(&local)
             .join("ReConsole-Service")
-            .join(scope.prefix().trim_end_matches('.'));
+            .join(scope.prefix.trim_end_matches('.'));
         Ok(Self {
             scope: Arc::new(scope),
             directory,
@@ -36,17 +39,17 @@ impl WindowsBackend {
     }
 
     fn key_path(&self, name: &str) -> io::Result<PathBuf> {
-        self.scope.session(name, None)?;
+        self.scope.validate(name)?;
         Ok(self.directory.join(format!("session-{name}.rckey")))
     }
 
     fn key(&self, name: &str) -> io::Result<Secret> {
-        credential::load(&self.key_path(name)?, self.scope.prefix().as_bytes())
+        credential::load(&self.key_path(name)?, self.scope.prefix.as_bytes())
     }
 
     fn action(&self, name: &str, method: &str, params: Value) -> io::Result<()> {
         let key = self.key(name)?;
-        client::control(self.scope.session(name, Some(&key))?, method, params).map(drop)
+        self.scope.session(name, &key).action(method, params, None)
     }
 }
 
@@ -60,7 +63,6 @@ impl SessionBackend for WindowsBackend {
     }
 
     fn start(&self, name: &str, cwd: &Path, args: &[&str], history: &str) -> io::Result<()> {
-        pipe::history_bytes(history)?;
         let key_path = self.key_path(name)?;
         // The host creates the DPAPI file exclusively and commits it after spawn.
         // It never inherits the service's input, output or IPC streams.
@@ -69,7 +71,7 @@ impl SessionBackend for WindowsBackend {
                 "--persistent",
                 name,
                 "--namespace",
-                self.scope.name(),
+                &self.scope.name,
                 "--history",
                 history,
                 "--key-file",
@@ -83,7 +85,7 @@ impl SessionBackend for WindowsBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let deadline = Instant::now() + client::TIMEOUT;
+        let deadline = Instant::now() + TIMEOUT;
         let mut key = None;
         let ready = (|| loop {
             if let Some(status) = child.try_wait()? {
@@ -95,7 +97,7 @@ impl SessionBackend for WindowsBackend {
                 return Err(io::Error::new(ErrorKind::TimedOut, "OpenConsole not ready"));
             }
             if key.is_none() {
-                match credential::load(&key_path, self.scope.prefix().as_bytes()) {
+                match credential::load(&key_path, self.scope.prefix.as_bytes()) {
                     Ok(secret) => key = Some(secret),
                     Err(e)
                         if e.kind() == ErrorKind::NotFound
@@ -110,14 +112,8 @@ impl SessionBackend for WindowsBackend {
                     Err(e) => return Err(e),
                 }
             }
-            let session = self.scope.session(name, key.as_ref())?;
-            match client::request(
-                session,
-                "session.info",
-                json!({}),
-                Some(child.id()),
-                deadline,
-            ) {
+            let session = self.scope.session(name, key.as_ref().unwrap());
+            match session.info(Some(child.id()), deadline) {
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::NotFound) => {
                     thread::sleep(Duration::from_millis(20))
                 }
@@ -132,8 +128,11 @@ impl SessionBackend for WindowsBackend {
 
     fn info(&self, name: &str) -> io::Result<Option<Value>> {
         let key = self.key(name)?;
-        let session = self.scope.session(name, Some(&key))?;
-        match client::control(session, "session.info", json!({})) {
+        match self
+            .scope
+            .session(name, &key)
+            .info(None, Instant::now() + TIMEOUT)
+        {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             result => result.map(Some),
         }
@@ -144,9 +143,7 @@ impl SessionBackend for WindowsBackend {
     }
     fn snapshot(&self, name: &str) -> io::Result<Value> {
         let key = self.key(name)?;
-        let mut data = Vec::new();
-        client::snapshot(&mut data, self.scope.session(name, Some(&key))?, "json")?;
-        Ok(serde_json::from_slice(&data)?)
+        self.scope.session(name, &key).snapshot()
     }
     fn resize(&self, name: &str, cols: u16, rows: u16) -> io::Result<()> {
         self.action(name, "session.resize", json!({"cols":cols,"rows":rows}))
@@ -163,7 +160,7 @@ impl SessionBackend for WindowsBackend {
             || json!({}),
             |(cols, rows)| json!({"cols":cols,"rows":rows}),
         );
-        let (pid, vt) = client::attach(self.scope.session(name, Some(&key))?, params)?;
+        let (pid, vt) = self.scope.session(name, &key).attach(params)?;
         Ok(WindowsTerminal {
             pid,
             vt,
@@ -176,28 +173,24 @@ impl SessionBackend for WindowsBackend {
 
 pub struct WindowsTerminal {
     pid: u32,
-    vt: File,
-    scope: Arc<pipe::Namespace>,
+    vt: ipc::Stream,
+    scope: Arc<Namespace>,
     name: String,
     key: Secret,
 }
 
 impl Terminal for WindowsTerminal {
     fn read(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
-        pipe::read(&self.vt, buf, timeout_ms)
+        self.vt.read_for(buf, timeout_ms)
     }
     fn input(&self, bytes: &[u8]) -> io::Result<()> {
-        pipe::write_all(&self.vt, bytes, 3000)
+        self.vt.send(bytes, Instant::now() + Duration::from_secs(3))
     }
     fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
-        let session = self.scope.session(&self.name, Some(&self.key))?;
-        client::request(
-            session,
+        self.scope.session(&self.name, &self.key).action(
             "session.resize",
             json!({"cols":cols,"rows":rows}),
             Some(self.pid),
-            Instant::now() + client::TIMEOUT,
         )
-        .map(drop)
     }
 }

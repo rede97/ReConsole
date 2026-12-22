@@ -219,19 +219,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "openconsole-protocol"
-version = "0.1.0"
-source = "git+https://github.com/rede97/openconsole-rs.git?rev=666fd2b46948e9cd70de12c3553a5569bc91df09#666fd2b46948e9cd70de12c3553a5569bc91df09"
-dependencies = [
- "getrandom",
- "hmac",
- "serde_json",
- "sha2 0.11.3",
- "windows-sys",
- "zeroize",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -295,11 +282,14 @@ dependencies = [
 name = "reconsole-windows"
 version = "0.1.0"
 dependencies = [
- "openconsole-protocol",
+ "getrandom",
+ "hmac",
  "reconsole-core",
  "reconsole-protocol",
  "serde_json",
+ "sha2 0.11.3",
  "windows-sys",
+ "zeroize",
 ]
 
 [[package]]

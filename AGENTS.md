@@ -9,7 +9,7 @@
 ## 源码和构建
 
 - `crates/reconsole-core/` 管理注册记录和 SessionBackend；`crates/reconsole-protocol/` 定义平台无关的服务协议。这两个包不能依赖 Windows API、宿主实现或桌面 UI。
-- `crates/reconsole-windows/` 是 Windows 后端，负责服务端点、身份与密钥校验、直启宿主和接入。使用固定版本的 `openconsole-protocol`。变更版本时评估本机协议和旧会话兼容性，同步更新部署说明。
+- `crates/reconsole-windows/` 是 Windows 后端，负责服务端点、身份与密钥校验、直启宿主和接入。仅依赖同目录 `OpenConsole.exe` 和本机协议 v1；不得引入 openconsole-rs 的 Cargo、路径或 Git 源码依赖。变更协议时使用发布版宿主验证新旧会话兼容性，同步更新部署说明。
 - `crates/reconsole-service/` 提供普通用户权限的 `reconsole.exe` 服务、交互和 SSH 客户端。图形客户端属于独立项目 ConView，不在此工作区构建或链接。
 - 使用 Cargo、Git 和 MSVC，构建与验证不调用 PowerShell。不要提交 `target/`、`artifacts/`、`obj/`、本地快捷方式、凭据或从其他项目复制的二进制文件。
 

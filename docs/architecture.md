@@ -56,7 +56,8 @@ ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普
 
 - `reconsole-core`：`Registry` 登记命令、目录和会话名称，通过 `SessionBackend` 启动、查询、快照、连接及释放会话。`Terminal` 提供双向字节流和尺寸调整。核心不依赖 Windows SID、命名管道、DPAPI 或 ConDrv。
 - `reconsole-protocol`：跨平台的服务帧格式，不是 Windows 宿主协议。一次请求使用小端 u32 长度和 UTF-8 JSON，请求最大 64 KiB，应答最大 16 MiB。成功 attach 后服务端输出原始 VT；客户端继续发送带长度的帧，空帧为分离，`00` 加字节流为输入，`01` 加两个小端 u16 为列、行。终端输入不得混入 JSON 回复。
-- `reconsole-windows`：管理 Windows 身份和服务管道，在当前登录对应的注册目录下定位凭据。Windows 后端直接以 `--persistent`、命名空间和新凭据路径创建同目录 `OpenConsole.exe`，用新进程 PID 和密钥核验就绪。不会递归调用 `reconsole.exe start`，不需要直连 CLI。见 [Windows 单会话协议及一致性保证](https://github.com/rede97/openconsole-rs/blob/main/docs/architecture.md)。
+- `reconsole-windows`：实现 [Windows 宿主协议 v1](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md) 的客户端，不依赖宿主源码、SDK 或 ABI。服务用 `--persistent`、命名空间和新凭据路径启动同目录 `OpenConsole.exe`。宿主创建的 DPAPI 文件仍以用户 SID、登录 SID 和命名空间构成的前缀为上下文，服务重启无需更换会话密钥。设备凭据与宿主凭据使用不同的 DPAPI 上下文。
+- `.ctl` 传输 JSON-RPC 控制请求，`.vt` 传输交互字节，`.snap` 分块导出活动页。每条管道均核对服务端进程身份、映像路径和双方 HMAC-SHA256 证明；启动与数据连接另核对预期 PID。握手失败不降级，不回退到系统 ConPTY。宿主版本可独立更新，但必须保持命令行、命名管道、认证和帧格式兼容。
 - `reconsole-service`：Windows 用户级守护进程、命令行和 SSH 桥接。服务停止只释放管理连接；宿主自行维护屏幕和可选历史。服务重启通过注册信息和凭据重新查询宿主，不依赖旧 PID。
 
 ## 3. 用户级服务与 SSH 接入

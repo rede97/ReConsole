@@ -1,4 +1,4 @@
-use openconsole_protocol::{Secret, credential, generate_key};
+use crate::credential::{self, Secret, generate_key};
 use std::io;
 use std::path::Path;
 
