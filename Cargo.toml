@@ -5,13 +5,6 @@ members = [
     "crates/reconsole-protocol",
     "crates/reconsole-windows",
     "crates/reconsole-service",
-    "crates/reconsole-view",
-]
-default-members = [
-    "crates/reconsole-core",
-    "crates/reconsole-protocol",
-    "crates/reconsole-windows",
-    "crates/reconsole-service",
 ]
 
 [workspace.package]

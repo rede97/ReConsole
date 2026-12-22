@@ -18,13 +18,11 @@ ReConsole 的目标是让前端可以退出，而原来的控制台应用继续�
 
 另一次预研中，使用 `alacritty_terminal` 的早期 `reconsole-view` 在 1350 × 810 的窗口接入一个刚启动的 `omp` 会话，三轮测得客户端私有提交中位数约 14.7 MiB，工作集约 28.2 MiB。两次测量的窗口、负载、运行时长和内存口径不同，不能据此计算节省比例或断言存在泄漏。选择分离架构的理由是无人查看时根本不必保留窗口，而非某个框架在一次测试中胜出。
 
-当前窗口原型直接复用 [Winc v0.1.970 的终端内核](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-pty/src)，把宿主发来的首屏和实时 VT 交给同一个解析器。字宽、输入编码、查询回复与差量帧使用上游库；编辑器内部的终端视图不是独立控件，因此只移植适配 CPUI 的网格绘制部分。窗口退出即释放这份显示状态，重连仍以宿主的快照为准。Winc 的 PTY 启动器、编辑器和远程协议均不参与会话生命周期。
-
-后续计划将图形客户端拆为独立的 GPL-3.0-or-later 开源项目，与 Winc 的许可路线保持一致，届时再评估同步新版终端实现。当前原型仍固定使用 Apache-2.0 版本；此计划不改变 ReConsole 宿主、协议库、CLI 或服务的许可。
+图形客户端已独立为 [ConView](https://github.com/rede97/conview)，采用 GPL-3.0-or-later。它在自己的窗口进程中使用 Winc 终端库和 CPUI，关闭窗口即释放显示状态，重连仍以宿主快照为准。ReConsole 不编译或链接图形客户端，服务、协议和单会话宿主的许可不因此改变。
 
 ### 当前实现与规划
 
-ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普通用户运行的服务进程。Windows 的单会话运行环境由独立的 [openconsole-rs](https://github.com/rede97/openconsole-rs) 提供。它不依赖 ReConsole 才能保活，也不需要 ReConsole 为它维护第二份终端状态。`reconsole-view` 是独立的单窗口直连原型，不自动接入服务注册表。
+ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普通用户运行的服务进程。Windows 的单会话运行环境由独立的 [openconsole-rs](https://github.com/rede97/openconsole-rs) 提供。它不依赖 ReConsole 才能保活，也不需要 ReConsole 为它维护第二份终端状态。ConView 直接创建的本地会话不自动接入服务注册表。
 
 ### 设计原则：会话是资源，布局属于客户端
 
