@@ -1,9 +1,0 @@
-// From Microsoft Terminal host/res.rc. Copyright (c) Microsoft Corporation. MIT.
-#include "host/resource.h"
-LANGUAGE 9, 1
-STRINGTABLE
-BEGIN
-    ID_CONSOLE_MSGCMDLINEF2, "Enter char to copy up to: "
-    ID_CONSOLE_MSGCMDLINEF4, "Enter char to delete up to: "
-    ID_CONSOLE_MSGCMDLINEF9, "Enter command number: "
-END

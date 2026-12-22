@@ -5,7 +5,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use reconsole_protocol::pipe;
+use openconsole_protocol::pipe;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -136,7 +136,7 @@ fn require_service_token(token: &OwnedHandle) -> io::Result<()> {
     }
     require(
         elevation.TokenIsElevated == 0 && integrity(token)? == MEDIUM,
-        "rcs service requires a non-elevated, medium-integrity Windows token",
+        "reconsole service requires a non-elevated, medium-integrity Windows token",
     )
 }
 
@@ -161,7 +161,7 @@ struct Endpoint {
 
 impl Endpoint {
     fn current(service: &str) -> io::Result<Self> {
-        if !pipe::valid_name(service) {
+        if !reconsole_protocol::valid_name(service) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid service name",
@@ -205,12 +205,12 @@ impl Endpoint {
             )?,
             Peer::Client { allow_ssh: true } => require(
                 integrity(&theirs)? >= MEDIUM,
-                "rcs client must have at least medium integrity",
+                "reconsole client must have at least medium integrity",
             )?,
         }
         require(
             image(process.as_raw_handle(), &mut [0; 32768])? == self.image,
-            "pipe peer must run the same rcs executable path",
+            "pipe peer must run the same reconsole executable path",
         )?;
         Ok(process)
     }
@@ -441,7 +441,7 @@ impl Listener {
             },
         )?;
         let mut id = [0u8; 16];
-        id.copy_from_slice(&reconsole_protocol::generate_key()?[..16]);
+        id.copy_from_slice(&openconsole_protocol::generate_key()?[..16]);
         let stream = self.security.create(&data_name(id)?, 65536)?;
         self.rendezvous.write_all(&id)?;
         stream.listen(TIMEOUT_MS)?;

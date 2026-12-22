@@ -6,7 +6,7 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use cpui::Waker;
-use reconsole_protocol::pipe;
+use openconsole_protocol::pipe;
 use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex, mpsc};

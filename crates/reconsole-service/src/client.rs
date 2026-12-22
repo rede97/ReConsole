@@ -1,5 +1,6 @@
-use crate::{invalid, ipc, read_frame, write_frame};
-use reconsole_protocol::pipe::valid_name;
+use crate::invalid;
+use reconsole_protocol::{Input, MAX_REPLY, MAX_REQUEST, read_frame, valid_name, write_frame};
+use reconsole_windows::ipc;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
@@ -13,8 +14,6 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::{Console::*, SystemInformation::GetSystemDirectoryW};
 
-const MAX_REQUEST: usize = 65536;
-const MAX_REPLY: usize = 16 * 1024 * 1024;
 type Size = (u16, u16);
 
 fn check_service(service: &str) -> io::Result<()> {
@@ -51,7 +50,7 @@ pub fn call(
         return Err(invalid("request exceeds 65536 bytes"));
     }
     if let Some(host) = ssh {
-        let mut child = ssh_command(host, remote.unwrap_or("rcs.exe"), service, config)?
+        let mut child = ssh_command(host, remote.unwrap_or("reconsole.exe"), service, config)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -148,7 +147,7 @@ fn safe_character(b: u8) -> bool {
 }
 
 fn valid_remote(path: &str) -> bool {
-    if path.eq_ignore_ascii_case("rcs.exe") {
+    if path.eq_ignore_ascii_case("reconsole.exe") {
         return true;
     }
     let [drive, b':', b'/' | b'\\', ..] = path.as_bytes() else {
@@ -158,7 +157,7 @@ fn valid_remote(path: &str) -> bool {
     drive.is_ascii_alphabetic()
         && parts
             .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("rcs.exe"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("reconsole.exe"))
         && parts.all(|s| !s.is_empty() && !s.ends_with('.') && s.bytes().all(safe_character))
 }
 
@@ -175,7 +174,7 @@ fn ssh_command(
     // identifier and executable belong there. All RPC arguments travel on stdin.
     if !valid_remote(remote) {
         return Err(invalid(
-            "expected rcs.exe or a drive-absolute path to rcs.exe without spaces or shell metacharacters",
+            "expected reconsole.exe or a drive-absolute path to reconsole.exe without spaces or shell metacharacters",
         ));
     }
     let mut ssh = Command::new(system_ssh()?);
@@ -302,11 +301,10 @@ fn copy_input(bridge: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Resul
     if bridge {
         loop {
             let frame = read_frame(&mut input, MAX_REQUEST)?;
-            match frame.as_slice() {
-                [] => return Ok(()),
-                [0, _, ..] | [1, _, _, _, _] => send(&frame)?,
-                _ => return Err(invalid("invalid attach frame")),
+            if Input::decode(&frame)? == Input::Detach {
+                return Ok(());
             }
+            send(&frame)?;
         }
     }
     if input.is_terminal() {
@@ -469,18 +467,18 @@ mod tests {
 
     #[test]
     fn remote_executable_is_one_unquoted_cmd_token() {
-        assert!(valid_remote("rcs.exe"));
-        assert!(valid_remote("D:/ReConsole/target/release/rcs.exe"));
-        assert!(valid_remote(r"C:\Tools\rcs.exe"));
+        assert!(valid_remote("reconsole.exe"));
+        assert!(valid_remote("D:/ReConsole/target/release/reconsole.exe"));
+        assert!(valid_remote(r"C:\Tools\reconsole.exe"));
         for path in [
-            "C:rcs.exe",
-            "rcs.exe & whoami",
-            "C:/%PATH%/rcs.exe",
-            "C:/a!b/rcs.exe",
-            "C:/../rcs.exe",
+            "C:reconsole.exe",
+            "reconsole.exe & whoami",
+            "C:/%PATH%/reconsole.exe",
+            "C:/a!b/reconsole.exe",
+            "C:/../reconsole.exe",
             "C:/other.exe",
-            "C:/a\nb/rcs.exe",
-            r"\\server\bin\rcs.exe",
+            "C:/a\nb/reconsole.exe",
+            r"\\server\bin\reconsole.exe",
         ] {
             assert!(!valid_remote(path), "{path:?}");
         }

@@ -1,16 +1,16 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/reconsole-host",
+    "crates/reconsole-core",
     "crates/reconsole-protocol",
-    "crates/reconsole-cli",
+    "crates/reconsole-windows",
     "crates/reconsole-service",
     "crates/reconsole-view",
 ]
 default-members = [
-    "crates/reconsole-host",
+    "crates/reconsole-core",
     "crates/reconsole-protocol",
-    "crates/reconsole-cli",
+    "crates/reconsole-windows",
     "crates/reconsole-service",
 ]
 
@@ -19,8 +19,10 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+reconsole-core = { path = "crates/reconsole-core" }
 reconsole-protocol = { path = "crates/reconsole-protocol" }
-getrandom = "0.4"
+reconsole-windows = { path = "crates/reconsole-windows" }
+openconsole-protocol = { git = "https://github.com/rede97/openconsole-rs.git", rev = "666fd2b46948e9cd70de12c3553a5569bc91df09" }
 serde_json = "1"
 windows-sys = "0.61.2"
 

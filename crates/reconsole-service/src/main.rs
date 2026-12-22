@@ -1,10 +1,9 @@
 mod client;
-mod ipc;
 mod server;
 
-use reconsole_protocol::pipe::valid_name;
+use reconsole_protocol::valid_name;
 use serde_json::{Value, json};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
@@ -15,37 +14,18 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
-const HELP: &str = "rcs [--service NAME] [--ssh USER@HOST [--remote DRIVE:/path/rcs.exe] [--ssh-config FILE]] COMMAND
+const HELP: &str = "reconsole [--service NAME] [--ssh USER@HOST [--remote DRIVE:/path/reconsole.exe] [--ssh-config FILE]] COMMAND
   service start [--allow-ssh]    Start local background service (default: local logon only)
   service run [--allow-ssh]      Run service in foreground
   service status | service stop  Stop leaves hosted programs alive
   start NAME [--cwd DIR] [--history SIZE] -- PROGRAM [ARG ...]
   list | info NAME | snapshot NAME | attach NAME | detach NAME
-  resize NAME COLS ROWS | kill NAME | forget NAME
+  resize NAME COLS ROWS | stop NAME | forget NAME
 Ctrl+] detaches. The service controls only sessions it started. --allow-ssh trusts other
 logons of the same Windows user. Use trusted programs; command arguments are recorded.";
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn write_frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let size = u32::try_from(bytes.len()).map_err(|_| invalid("frame too large"))?;
-    out.write_all(&size.to_le_bytes())?;
-    out.write_all(bytes)?;
-    out.flush()
-}
-
-fn read_frame(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
-    let mut size = [0; 4];
-    input.read_exact(&mut size)?;
-    let size = u32::from_le_bytes(size) as usize;
-    if size > max {
-        return Err(invalid("frame too large"));
-    }
-    let mut bytes = vec![0; size];
-    input.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
@@ -57,7 +37,7 @@ fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
         .chain([0])
         .collect();
     let opt = if allow_ssh { " --allow-ssh" } else { "" };
-    let mut command: Vec<_> = format!("rcs.exe --service {service} service run{opt}\0")
+    let mut command: Vec<_> = format!("reconsole.exe --service {service} service run{opt}\0")
         .encode_utf16()
         .collect();
     let startup = STARTUPINFOW {
@@ -114,8 +94,9 @@ fn request(args: &[&str], remote: bool) -> io::Result<Value> {
     Ok(match args {
         ["service", op @ ("status" | "stop")] => json!({"op":op}),
         ["list"] => json!({"op":"list"}),
+        ["stop", name] => json!({"op":"kill","name":name}),
         [
-            op @ ("info" | "snapshot" | "attach" | "detach" | "kill" | "forget"),
+            op @ ("info" | "snapshot" | "attach" | "detach" | "forget"),
             name,
         ] => json!({"op":op, "name":name}),
         ["resize", name, cols, rows] => {
@@ -148,7 +129,7 @@ fn request(args: &[&str], remote: bool) -> io::Result<Value> {
             };
             json!({"op":"start", "name":name,"cwd":path,"command":&rest[split+1..],"history":history.unwrap_or("0")})
         }
-        _ => return Err(invalid("invalid command; see rcs help")),
+        _ => return Err(invalid("invalid command; see reconsole help")),
     })
 }
 
@@ -204,7 +185,7 @@ fn main() -> ExitCode {
     match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "rcs: {e}");
+            let _ = writeln!(io::stderr(), "reconsole: {e}");
             ExitCode::FAILURE
         }
     }

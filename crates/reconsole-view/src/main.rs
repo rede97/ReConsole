@@ -8,7 +8,7 @@ mod terminal;
 use alacritty_terminal::{grid::Scroll, term::TermMode};
 use connection::{Connection, Options};
 use cpui::{App, AppControl, Appearance, Font, Frame, Rect, Sizing, Ui};
-use reconsole_protocol::pipe;
+use openconsole_protocol::pipe;
 use render::Layout;
 use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
