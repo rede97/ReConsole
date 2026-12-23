@@ -42,6 +42,12 @@ reconsole attach work
 
 服务只管理自己创建的会话。`--cwd DIR` 指定服务器工作目录；命令行参数会写入本地注册记录，不要传明文凭据。每个宿主只接受一个交互客户端，其他已授权设备可以查询或读取快照。
 
+### 不接管终端查看活动
+
+`reconsole list` 一次列出本服务的会话，`reconsole info NAME` 查看其中一个。支持状态查询的 Windows 宿主在 `host.telemetry` 返回 `activity.kind`、`activity.percent`、`command.state`、`command.exit_code`，以及 `vt.bytes_per_second`、`vt.bytes_total`、`vt.last_output_ms_ago`。无需打开终端、下载屏幕或启用历史。旧宿主（包括 v0.1.0）没有该字段，不能当作空闲。
+
+`status` 表示会话连接状态，与命令是否成功、是否仍有输出相互独立。进度和命令结果来自应用主动发送的 OSC 标记，不是进程诊断；计算中也可能没有输出。按会话授权的设备使用 `info NAME`。
+
 ## 配对设备和 SSH
 
 本机同登录、同权限的管理命令无需配对。跨登录或 SSH 访问要求相同 Windows 用户、预先验证 SSH 主机密钥、配置 SSH 非交互登录，并通过设备配对。先在宿主机执行（已经启动的服务需先 `reconsole service stop`）：
