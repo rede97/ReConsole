@@ -62,6 +62,63 @@ pub enum Output<'a> {
     Activity(Activity, bool),
 }
 
+impl Activity {
+    /// Decode a v1 activity kind and value from a native terminal interface.
+    pub fn from_wire(kind: u8, value: u8) -> io::Result<Self> {
+        let kind = match kind {
+            0 if value == 0 => ActivityKind::Idle,
+            1 if value <= 100 => ActivityKind::Progress,
+            2 if value <= 100 => ActivityKind::Error,
+            3 if value == 0 => ActivityKind::Busy,
+            4 if value <= 100 => ActivityKind::Paused,
+            5 if value == 0 => ActivityKind::Success,
+            6 if value == 0 => ActivityKind::Failure,
+            7 if value == 0 => ActivityKind::Finished,
+            _ => return Err(ErrorKind::InvalidData.into()),
+        };
+        Ok(Self { kind, value })
+    }
+}
+
+impl Output<'_> {
+    /// Encoded size including the header, for charging a bounded send queue.
+    pub fn framed_len(self) -> usize {
+        4 + match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Commit(_) => 32,
+            Self::Activity(..) => 4,
+        }
+    }
+
+    /// Append one negotiated output record. Never frame a raw attachment.
+    /// The host must only send negotiated extensions, and commits in order.
+    /// Invalid records leave the queue unchanged.
+    pub fn append_frame(self, queue: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Bytes(bytes) if (1..=MAX_VT_FRAME as usize).contains(&bytes.len()) => {
+                queue.reserve(self.framed_len());
+                queue.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                queue.extend_from_slice(bytes);
+            }
+            Self::Commit(mark) if mark.first <= mark.next => {
+                queue.reserve(self.framed_len());
+                queue.extend_from_slice(&0u32.to_le_bytes());
+                for n in [mark.sequence, mark.generation, mark.first, mark.next] {
+                    queue.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            Self::Activity(hint, initial) => {
+                let kind = hint.kind as u8;
+                Activity::from_wire(kind, hint.value).map_err(|_| ErrorKind::InvalidInput)?;
+                queue.extend_from_slice(&u32::MAX.to_le_bytes());
+                queue.extend_from_slice(&[kind, hint.value, initial as u8, 0]);
+            }
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Frame {
     Header,
@@ -175,21 +232,13 @@ impl OutputDecoder {
                     let Some([kind, value, initial, reserved]) = self.field::<4>(&mut bytes) else {
                         break;
                     };
-                    let kind = match kind {
-                        0 if value == 0 => ActivityKind::Idle,
-                        1 if value <= 100 => ActivityKind::Progress,
-                        2 if value <= 100 => ActivityKind::Error,
-                        3 if value == 0 => ActivityKind::Busy,
-                        4 if value <= 100 => ActivityKind::Paused,
-                        5 if value == 0 => ActivityKind::Success,
-                        6 if value == 0 => ActivityKind::Failure,
-                        7 if value == 0 => ActivityKind::Finished,
-                        _ => return Err(ErrorKind::InvalidData.into()),
-                    };
                     if initial > 1 || reserved != 0 {
                         return Err(ErrorKind::InvalidData.into());
                     }
-                    emit(Output::Activity(Activity { kind, value }, initial == 1));
+                    emit(Output::Activity(
+                        Activity::from_wire(kind, value)?,
+                        initial == 1,
+                    ));
                     Frame::Header
                 }
             };

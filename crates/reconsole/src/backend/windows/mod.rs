@@ -2,7 +2,6 @@
 //!
 //! Use a **persistent** v1 host from the [ReConsole releases](https://github.com/rede97/ReConsole/releases).
 //! The standard headless ConPTY binary does not accept `--persistent`.
-#![cfg(windows)]
 mod direct;
 mod host;
 mod launch;
@@ -10,7 +9,8 @@ pub use direct::{DirectAuth, DirectHost, DirectSession};
 use reconsole_platform_windows::{credential, ipc};
 
 use credential::Secret;
-use host::{Namespace, TIMEOUT};
+use host::{Session, TIMEOUT};
+use reconsole_platform_windows::host::Namespace;
 use reconsole_tty::{Capabilities, HistoryPage, HostInfo, SessionBackend, Snapshot, Terminal};
 use serde_json::{Value, json};
 use std::fs;
@@ -28,12 +28,12 @@ pub struct WindowsBackend {
 impl WindowsBackend {
     /// Resolve the current identity and registry path without starting a host.
     pub fn new(service: &str) -> io::Result<Self> {
-        let scope = Namespace::current(service, DirectHost::Adjacent)?;
+        let scope = Namespace::current(service)?;
         let local = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| io::Error::other("LOCALAPPDATA unavailable"))?;
         let directory = Path::new(&local)
             .join("ReConsole-Service")
-            .join(scope.prefix.trim_end_matches('.'));
+            .join(scope.prefix().trim_end_matches('.'));
         Ok(Self {
             scope: Arc::new(scope),
             directory,
@@ -46,14 +46,7 @@ impl WindowsBackend {
     }
 
     fn key(&self, name: &str) -> io::Result<Secret> {
-        credential::load_host(&self.key_path(name)?, self.scope.prefix.as_bytes())
-    }
-
-    fn action(&self, name: &str, method: &str, params: Value) -> io::Result<()> {
-        let key = self.key(name)?;
-        self.scope
-            .session(name, Some(&key))
-            .action(method, params, None)
+        credential::load_host(&self.key_path(name)?, self.scope.prefix().as_bytes())
     }
 }
 
@@ -71,8 +64,17 @@ impl SessionBackend for WindowsBackend {
         // Commit the capability before starting the host. A manager crash
         // after CreateProcess must not leave a running, unreachable session.
         let key = credential::generate_key()?;
-        credential::save_host(&key_path, &key, self.scope.prefix.as_bytes())?;
-        let result = launch::start(&self.scope, name, cwd, args, history, &key);
+        credential::save_host(&key_path, &key, self.scope.prefix().as_bytes())?;
+        let session = Session::new(&self.scope, name, Some(&key));
+        let result = launch::Launch {
+            host: DirectHost::Adjacent,
+            cwd: Some(cwd),
+            size: None,
+            pending: None,
+        }
+        .start(&session, args, history, |pid, deadline| {
+            session.info(Some(pid), deadline).map(drop)
+        });
         if result.is_err() {
             fs::remove_file(key_path)?;
         }
@@ -81,11 +83,7 @@ impl SessionBackend for WindowsBackend {
 
     fn info(&self, name: &str) -> io::Result<Option<HostInfo>> {
         let key = self.key(name)?;
-        match self
-            .scope
-            .session(name, Some(&key))
-            .info(None, Instant::now() + TIMEOUT)
-        {
+        match Session::new(&self.scope, name, Some(&key)).info(None, Instant::now() + TIMEOUT) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             result => Ok(Some(serde_json::from_value(result?)?)),
         }
@@ -97,33 +95,20 @@ impl SessionBackend for WindowsBackend {
     fn snapshot(&self, name: &str) -> io::Result<Snapshot> {
         let key = self.key(name)?;
         Ok(serde_json::from_value(
-            self.scope.session(name, Some(&key)).snapshot()?,
+            Session::new(&self.scope, name, Some(&key)).snapshot()?,
         )?)
     }
     fn resize(&self, name: &str, cols: u16, rows: u16) -> io::Result<()> {
-        self.action(name, "session.resize", json!({"cols":cols,"rows":rows}))
+        Session::new(&self.scope, name, Some(&self.key(name)?)).resize(cols, rows, None)
     }
     fn detach(&self, name: &str) -> io::Result<()> {
-        self.action(name, "session.detach", json!({}))
+        Session::new(&self.scope, name, Some(&self.key(name)?)).detach()
     }
     fn terminate(&self, name: &str) -> io::Result<()> {
-        self.action(name, "session.terminate", json!({}))
+        Session::new(&self.scope, name, Some(&self.key(name)?)).terminate()
     }
     fn attach(&self, name: &str, size: Option<(u16, u16)>) -> io::Result<Self::Stream> {
-        let key = self.key(name)?;
-        let params = size.map_or_else(
-            || json!({}),
-            |(cols, rows)| json!({"cols":cols,"rows":rows}),
-        );
-        WindowsTerminal::attach(
-            &self.scope,
-            name,
-            Some(key),
-            params,
-            None,
-            Instant::now() + TIMEOUT,
-        )
-        .map(|(stream, _)| stream)
+        WindowsTerminal::attach(&self.scope, name, Some(self.key(name)?), raw_params(size))
     }
 
     fn attach_view(
@@ -137,10 +122,16 @@ impl SessionBackend for WindowsBackend {
             name,
             Some(self.key(name)?),
             view_params(cols, rows),
-            None,
-            Instant::now() + TIMEOUT,
         )
+        .map(WindowsTerminal::into_view)
     }
+}
+
+fn raw_params(size: Option<(u16, u16)>) -> Value {
+    size.map_or_else(
+        || json!({}),
+        |(cols, rows)| json!({"cols":cols,"rows":rows}),
+    )
 }
 
 fn view_params(cols: u16, rows: u16) -> Value {
@@ -164,25 +155,38 @@ impl WindowsTerminal {
         name: &str,
         key: Option<Secret>,
         params: Value,
-        expected: Option<u32>,
-        deadline: Instant,
-    ) -> io::Result<(Self, Capabilities)> {
-        let (host, vt, caps) = scope
-            .session(name, key.as_ref())
-            .attach(params, expected, deadline)?;
-        let terminal = Self {
+    ) -> io::Result<Self> {
+        let attachment = Session::new(scope, name, key.as_ref()).attach(
+            params,
+            None,
+            Instant::now() + TIMEOUT,
+        )?;
+        Ok(Self::new(scope, name, key, attachment))
+    }
+
+    fn new(
+        scope: &Arc<Namespace>,
+        name: &str,
+        key: Option<Secret>,
+        (host, vt, caps): host::Attachment,
+    ) -> Self {
+        Self {
             host,
             vt,
             scope: Arc::clone(scope),
             name: name.into(),
             key,
-            caps: caps.clone(),
-        };
-        Ok((terminal, caps))
+            caps,
+        }
     }
 
-    fn session(&self) -> host::Session<'_> {
-        self.scope.session(&self.name, self.key.as_ref())
+    fn into_view(self) -> (Self, Capabilities) {
+        let caps = self.caps.clone();
+        (self, caps)
+    }
+
+    fn session(&self) -> Session<'_> {
+        Session::new(&self.scope, &self.name, self.key.as_ref())
     }
 }
 
@@ -194,11 +198,7 @@ impl Terminal for WindowsTerminal {
         self.vt.send(bytes, Instant::now() + Duration::from_secs(3))
     }
     fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
-        self.session().action(
-            "session.resize",
-            json!({"cols":cols,"rows":rows}),
-            Some(self.host.id()),
-        )
+        self.session().resize(cols, rows, Some(self.host.id()))
     }
     fn history_page(&self, generation: u64, before: u64, rows: usize) -> io::Result<HistoryPage> {
         let id = self.caps.session_id().ok_or(ErrorKind::Unsupported)?;

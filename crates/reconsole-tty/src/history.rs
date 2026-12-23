@@ -18,7 +18,7 @@ pub fn parse_history(value: &str) -> io::Result<usize> {
         .parse::<usize>()
         .ok()
         .and_then(|n| n.checked_mul(multiplier))
-        .filter(|&n| n <= reconsole_tty::MAX_HISTORY_BYTES)
+        .filter(|&n| n <= crate::MAX_HISTORY_BYTES)
         .ok_or_else(|| invalid("expected a history budget from 0 to 64MiB"))
 }
 

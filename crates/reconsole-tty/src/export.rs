@@ -27,12 +27,12 @@ fn chunk_len(input: &mut impl Read) -> io::Result<usize> {
     Ok(n)
 }
 
-struct Chunks<'a, W> {
-    out: &'a mut W,
+struct Chunks<W> {
+    out: W,
     remaining: u64,
 }
 
-impl<W: Write> Write for Chunks<'_, W> {
+impl<W: Write> Write for Chunks<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = bytes.len().min(CHUNK_LIMIT);
         if n == 0 {
@@ -57,22 +57,63 @@ fn finish(out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
+/// Buffered v1 export channel for hosts that generate text or JSON on demand.
+/// Write UTF-8 to this sink and call [`Self::finish`] only on success. Dropping
+/// the writer without finishing leaves the receiver with an incomplete export.
+pub struct ExportWriter<W: Write>(BufWriter<Chunks<W>>);
+
+impl<W: Write> ExportWriter<W> {
+    fn new(out: W, remaining: u64) -> Self {
+        Self(BufWriter::with_capacity(
+            CHUNK_LIMIT,
+            Chunks { out, remaining },
+        ))
+    }
+
+    /// A text or JSON history export. Selection limits apply before encoding.
+    pub fn history(out: W) -> Self {
+        Self::new(out, u64::MAX)
+    }
+
+    /// A lines page, bounded to 4 MiB of JSON.
+    pub fn page(out: W) -> Self {
+        Self::new(out, MAX_PAGE_JSON as u64)
+    }
+
+    /// An active-screen export bounded to [`MAX_REPLY`] bytes.
+    pub fn snapshot(out: W) -> Self {
+        Self::new(out, MAX_REPLY as u64)
+    }
+
+    /// Flush the payload, send a zero-length terminator and flush the channel.
+    pub fn finish(self) -> io::Result<()> {
+        let mut chunks = self
+            .0
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        finish(&mut chunks.out)
+    }
+}
+
+impl<W: Write> Write for ExportWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Write a JSON `snap` export. Serialization is streamed and the terminating
 /// zero length is only sent on success. Close the channel on any error.
 pub fn write_snapshot(out: &mut impl Write, value: &Value) -> io::Result<()> {
     if !value["text"].is_string() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let chunks = Chunks {
-        out,
-        remaining: MAX_REPLY as u64,
-    };
-    let mut writer = BufWriter::with_capacity(CHUNK_LIMIT, chunks);
+    let mut writer = ExportWriter::snapshot(out);
     serde_json::to_writer(&mut writer, value)?;
-    let chunks = writer
-        .into_inner()
-        .map_err(io::IntoInnerError::into_error)?;
-    finish(chunks.out)
+    writer.finish()
 }
 
 fn read_json<T: DeserializeOwned>(input: &mut impl Read, limit: usize) -> io::Result<T> {
@@ -264,7 +305,7 @@ pub fn write_history(out: &mut impl Write, source: &mut impl Read) -> io::Result
         remaining: u64::MAX,
     };
     copy_text(&mut chunks, |buf| source.read(buf))?;
-    finish(out)
+    finish(chunks.out)
 }
 
 /// Copy a text or JSON `hist` export (or text snapshot) to a UTF-8 sink in

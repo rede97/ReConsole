@@ -23,7 +23,29 @@ impl<'de, const RESULT: bool> Deserialize<'de> for Control<RESULT> {
             type Value = Control<IS_RESULT>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a control object, boolean action result or null")
+                f.write_str("a JSON control value")
+            }
+
+            // Preserve a malformed params value through envelope decoding so
+            // the server can return -32602 with the caller's numeric ID.
+            fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                Value::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Control)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Control(Value::from(value)))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(Control(Value::from(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(Control(Value::from(value)))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(Control(Value::from(value)))
             }
 
             fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
@@ -55,30 +77,61 @@ impl<'de, const RESULT: bool> Deserialize<'de> for Control<RESULT> {
     }
 }
 
-fn read_line(input: &mut impl Read) -> io::Result<Value> {
+enum Rejection {
+    Read(io::Error),
+    Syntax,
+    Envelope(Value),
+    Params(Value, ParamError),
+}
+
+impl From<Rejection> for io::Error {
+    fn from(error: Rejection) -> Self {
+        match error {
+            Rejection::Read(e) => e,
+            Rejection::Syntax | Rejection::Envelope(_) => invalid(),
+            Rejection::Params(_, reason) => reason.into(),
+        }
+    }
+}
+
+fn rejected_envelope(mut value: Value) -> Rejection {
+    let id = if value["id"].is_number() {
+        value["id"].take()
+    } else {
+        Value::Null
+    };
+    Rejection::Envelope(id)
+}
+
+fn read_line(input: &mut impl Read) -> Result<Value, Rejection> {
     let mut buf = [0; CONTROL_LIMIT];
     let mut used = 0;
     while used < buf.len() {
         let count = match input.read(&mut buf[used..]) {
-            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(0) => return Err(Rejection::Read(ErrorKind::UnexpectedEof.into())),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            other => other?,
+            other => other.map_err(Rejection::Read)?,
         };
         let end = used + count;
         if let Some(offset) = buf[used..end].iter().position(|&b| b == b'\n') {
             if offset + 1 != count {
-                return Err(invalid());
+                return Err(Rejection::Envelope(Value::Null));
             }
-            let Control(value): Control =
-                serde_json::from_slice(&buf[..end]).map_err(|_| invalid())?;
+            let Control(value): Control = serde_json::from_slice(&buf[..end]).map_err(|e| {
+                if e.is_data() {
+                    Rejection::Envelope(Value::Null)
+                } else {
+                    Rejection::Syntax
+                }
+            })?;
             if value["jsonrpc"] != "2.0" {
-                return Err(invalid());
+                return Err(rejected_envelope(value));
             }
             return Ok(value);
         }
         used = end;
     }
-    Err(invalid())
+    Err(Rejection::Envelope(Value::Null))
 }
 
 #[derive(Serialize)]
@@ -127,11 +180,22 @@ fn grid(params: &Value) -> Option<(u16, u16)> {
     valid_grid(cols, rows).then_some((cols, rows))
 }
 
-fn check_params(method: &str, params: &Value) -> io::Result<()> {
+enum ParamError {
+    Invalid,
+    Stale,
+}
+
+impl From<ParamError> for io::Error {
+    fn from(_: ParamError) -> Self {
+        io::Error::new(ErrorKind::InvalidInput, "invalid terminal host params")
+    }
+}
+
+fn check_params(method: &str, params: &Value) -> Result<(), ParamError> {
     let count = match params {
         Value::Object(fields) => fields.len(),
         Value::Null => 0,
-        _ => return Err(ErrorKind::InvalidInput.into()),
+        _ => return Err(ParamError::Invalid),
     };
     let valid = match method {
         "session.info" | "session.detach" | "session.terminate" => count == 0,
@@ -145,13 +209,19 @@ fn check_params(method: &str, params: &Value) -> io::Result<()> {
         }
         "session.resize" => count == 2 && grid(params).is_some(),
         "session.history" if params["format"] == "lines" => {
-            count == 5
-                && params["session_id"].as_str().is_some_and(valid_session_id)
+            let id = params["session_id"].as_str().ok_or(ParamError::Invalid)?;
+            let valid = count == 5
                 && params["generation"].is_u64()
                 && params["before"].is_u64()
                 && params["rows"]
                     .as_u64()
-                    .is_some_and(|n| (1..=MAX_PAGE_ROWS as u64).contains(&n))
+                    .is_some_and(|n| (1..=MAX_PAGE_ROWS as u64).contains(&n));
+            // Older hosts may have used another ID format. A well-shaped
+            // page request naming one of them refers to a stale session.
+            if valid && !valid_session_id(id) {
+                return Err(ParamError::Stale);
+            }
+            valid
         }
         "session.snapshot" | "session.history" => {
             let format = params.get("format");
@@ -167,13 +237,7 @@ fn check_params(method: &str, params: &Value) -> io::Result<()> {
         // A server can return -32601 with the original ID for unknown methods.
         _ => true,
     };
-    if !valid {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "invalid terminal host params",
-        ));
-    }
-    Ok(())
+    valid.then_some(()).ok_or(ParamError::Invalid)
 }
 
 /// Send one v1 control request with numeric ID 1. Attach accepts an optional
@@ -191,15 +255,41 @@ pub fn write_request(out: &mut impl Write, method: &str, params: &Value) -> io::
 /// the original numeric ID. Invalid v1 parameters produce `InvalidInput`;
 /// unknown method names are passed through for a `-32601` response.
 pub fn read_request(input: &mut impl Read) -> io::Result<Value> {
-    let request = read_line(input)?;
-    let method = request["method"].as_str().ok_or_else(invalid)?;
+    decode_request(input).map_err(Into::into)
+}
+
+/// Read and validate a request for dispatch by a v1 host. On rejection,
+/// pass the returned `(id, code, message)` to [`write_reply`] as an error.
+/// The ID is null only when no unambiguous numeric ID could be recovered.
+/// A lines request naming a different host lifetime must also be rejected
+/// by the host with `-32005`, even for a well-formed session ID.
+pub fn read_server_request(input: &mut impl Read) -> Result<Value, (Value, i64, &'static str)> {
+    decode_request(input).map_err(|error| match error {
+        Rejection::Read(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            (Value::Null, -32600, "incomplete request")
+        }
+        Rejection::Read(_) => (Value::Null, -32700, "read failed"),
+        Rejection::Syntax => (Value::Null, -32700, "invalid JSON"),
+        Rejection::Envelope(id) => (id, -32600, "expected JSON-RPC 2.0 request with numeric id"),
+        Rejection::Params(id, ParamError::Invalid) => (id, -32602, "invalid params"),
+        Rejection::Params(id, ParamError::Stale) => (id, -32005, "session changed"),
+    })
+}
+
+fn decode_request(input: &mut impl Read) -> Result<Value, Rejection> {
+    let mut request = read_line(input)?;
+    let Some(method) = request["method"].as_str() else {
+        return Err(rejected_envelope(request));
+    };
     if !request["id"].is_number()
         || request.get("result").is_some()
         || request.get("error").is_some()
     {
-        return Err(invalid());
+        return Err(rejected_envelope(request));
     }
-    check_params(method, &request["params"])?;
+    if let Err(reason) = check_params(method, &request["params"]) {
+        return Err(Rejection::Params(request["id"].take(), reason));
+    }
     Ok(request)
 }
 

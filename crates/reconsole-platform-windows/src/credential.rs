@@ -162,8 +162,10 @@ fn write(file: &mut File, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-// Windows rolls back the private key if enrollment fails or the client exits.
-pub(super) struct PendingFile(File);
+/// An exclusively created credential awaiting successful startup or enrollment.
+/// Windows deletes it on close, even on process exit, until [`Self::persist`].
+#[must_use = "dropping the pending file rolls back credential creation"]
+pub struct PendingFile(File);
 
 impl PendingFile {
     fn delete_on_close(&self, delete: bool) -> io::Result<()> {
@@ -178,7 +180,8 @@ impl PendingFile {
         }
     }
 
-    pub(super) fn persist(self) -> io::Result<()> {
+    /// Commit the credential and release its exclusive file handle.
+    pub fn persist(self) -> io::Result<()> {
         self.delete_on_close(false)
     }
 }
@@ -231,8 +234,10 @@ fn wrap_logon(key: &mut Secret) -> io::Result<()> {
     }
 }
 
-#[cfg(feature = "service")]
-pub(super) fn save(path: &Path, key: &Secret, context: &[u8]) -> io::Result<PendingFile> {
+/// Stage a new user-DPAPI credential without replacing an existing file.
+/// For a direct host, use the namespace prefix as `context` and commit only
+/// after startup. Unlike [`save_host`], this requires user DPAPI.
+pub fn save(path: &Path, key: &Secret, context: &[u8]) -> io::Result<PendingFile> {
     store(path, protect(key, context, 0)?, false)
 }
 

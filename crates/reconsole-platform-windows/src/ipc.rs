@@ -180,6 +180,7 @@ fn image(process: HANDLE, buffer: &mut [u16]) -> io::Result<&[u16]> {
 
 enum Peer {
     Host,
+    HostClient,
     Service,
     Client { allow_ssh: bool },
 }
@@ -303,6 +304,24 @@ impl Identity {
         ))
     }
 
+    pub(super) fn host_pipe(&self, name: &CStr, capacity: u32) -> io::Result<Stream> {
+        Security::new(&self.token, false)?.create(name, capacity)
+    }
+
+    pub(super) fn host_client(
+        &self,
+        stream: &Stream,
+        expected_pid: Option<u32>,
+    ) -> io::Result<(u32, OwnedHandle)> {
+        let pid = stream.client_pid()?;
+        require(
+            expected_pid.is_none_or(|expected| expected == pid),
+            "unexpected terminal client",
+        )?;
+        let (process, _) = self.verify(pid, Peer::HostClient)?;
+        Ok((pid, process))
+    }
+
     // Hold the process open across the handoff so the PID cannot be recycled
     // between checking these credentials and binding the second pipe to it.
     fn verify(&self, pid: u32, peer: Peer) -> io::Result<(OwnedHandle, bool)> {
@@ -325,14 +344,18 @@ impl Identity {
         require(same_sid(TokenUser)?, "different Windows user")?;
         let local = same_sid(TokenLogonSid)?
             && match peer {
-                Peer::Host => same_sid(TokenIntegrityLevel)?,
+                Peer::Host | Peer::HostClient => same_sid(TokenIntegrityLevel)?,
                 _ => integrity(&theirs)? == MEDIUM,
             };
-        let mut buffer = [0; 32768];
-        let actual = image(process.as_raw_handle(), &mut buffer)?;
         match peer {
-            Peer::Host => {
+            Peer::Host | Peer::HostClient => {
                 require(local, "different host logon or integrity level")?;
+                // A desktop client need not be the host or service executable.
+                if matches!(peer, Peer::HostClient) {
+                    return Ok((process, local));
+                }
+                let mut buffer = [0; 32768];
+                let actual = image(process.as_raw_handle(), &mut buffer)?;
                 if self.embedded_host && actual == self.image {
                     return Ok((process, local));
                 }
@@ -362,7 +385,7 @@ impl Identity {
             )?,
         }
         require(
-            actual == self.image,
+            image(process.as_raw_handle(), &mut [0; 32768])? == self.image,
             "pipe peer must run the same reconsole executable path",
         )?;
         Ok((process, local))
@@ -435,10 +458,8 @@ impl Security {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(Stream {
-            file: unsafe { File::from_raw_handle(handle) },
-            read_ms: INFINITE,
-        })
+        // SAFETY: this is the fresh, exclusively owned overlapped server end.
+        Ok(unsafe { Stream::from_overlapped_pipe(File::from_raw_handle(handle)) })
     }
 }
 
@@ -457,6 +478,20 @@ impl AsRawHandle for Stream {
 }
 
 impl Stream {
+    /// Adopt a local named pipe for overlapped I/O without verifying its peer.
+    /// Terminal clients should normally use [`Identity::open_host_process`].
+    ///
+    /// # Safety
+    /// `file` must exclusively own a local pipe opened with `FILE_FLAG_OVERLAPPED`.
+    /// It must have no pending operations and must not be associated with an I/O
+    /// completion port: this stream uses stack-resident operation descriptors.
+    pub unsafe fn from_overlapped_pipe(file: File) -> Self {
+        Self {
+            file,
+            read_ms: INFINITE,
+        }
+    }
+
     /// Duplicate the handle for concurrent input and output.
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
@@ -478,20 +513,41 @@ impl Stream {
         }
     }
 
+    pub(super) fn abort(&self) {
+        // Disconnect alone does not wake an outstanding ConnectNamedPipe.
+        unsafe { CancelIoEx(self.as_raw_handle(), null()) };
+        self.disconnect();
+    }
+
+    /// Borrow this pipe for a complete exchange sharing one absolute deadline.
+    pub fn deadline(&self, end: Instant) -> Deadline<'_> {
+        Deadline { stream: self, end }
+    }
+
     fn client_pid(&self) -> io::Result<u32> {
         let mut pid = 0;
         check(unsafe { GetNamedPipeClientProcessId(self.as_raw_handle(), &mut pid) })?;
         Ok(pid)
     }
 
-    fn server_pid(&self) -> io::Result<u32> {
+    /// Kernel-reported PID of the connected server. This alone does not verify
+    /// the server's access token, executable image or session capability.
+    pub fn server_pid(&self) -> io::Result<u32> {
         let mut pid = 0;
         check(unsafe { GetNamedPipeServerProcessId(self.as_raw_handle(), &mut pid) })?;
         Ok(pid)
     }
 
     fn listen(&self, timeout_ms: u32) -> io::Result<()> {
-        let result = self.operation(timeout_ms, |handle, ov| unsafe {
+        self.listen_unless(timeout_ms, || false)
+    }
+
+    pub(super) fn listen_unless(
+        &self,
+        timeout_ms: u32,
+        cancelled: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
+        let result = self.operation(timeout_ms, cancelled, |handle, ov| unsafe {
             ConnectNamedPipe(handle, ov)
         });
         match result {
@@ -506,15 +562,19 @@ impl Stream {
         if buf.is_empty() {
             return Ok(0);
         }
-        match self.operation(ms, |handle, ov| unsafe {
-            ReadFile(
-                handle,
-                buf.as_mut_ptr(),
-                buf.len().min(u32::MAX as usize) as u32,
-                null_mut(),
-                ov,
-            )
-        }) {
+        match self.operation(
+            ms,
+            || false,
+            |handle, ov| unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    null_mut(),
+                    ov,
+                )
+            },
+        ) {
             Err(e)
                 if matches!(
                     e.raw_os_error().map(|v| v as u32),
@@ -527,29 +587,30 @@ impl Stream {
         }
     }
 
-    pub(super) fn receive(&self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-        while !buf.is_empty() {
-            let n = self.read_for(buf, remaining(deadline)?)?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            buf = &mut buf[n..];
-        }
-        Ok(())
+    /// Send all bytes before an absolute deadline shared by partial writes.
+    pub fn send(&self, buf: &[u8], deadline: Instant) -> io::Result<()> {
+        self.send_with(buf, || remaining(deadline))
     }
 
-    /// Send all bytes before an absolute deadline shared by partial writes.
-    pub fn send(&self, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    pub(super) fn send_with(
+        &self,
+        mut buf: &[u8],
+        timeout: impl Fn() -> io::Result<u32>,
+    ) -> io::Result<()> {
         while !buf.is_empty() {
-            let n = self.operation(remaining(deadline)?, |handle, ov| unsafe {
-                WriteFile(
-                    handle,
-                    buf.as_ptr(),
-                    buf.len().min(u32::MAX as usize) as u32,
-                    null_mut(),
-                    ov,
-                )
-            })?;
+            let n = self.operation(
+                timeout()?,
+                || false,
+                |handle, ov| unsafe {
+                    WriteFile(
+                        handle,
+                        buf.as_ptr(),
+                        buf.len().min(u32::MAX as usize) as u32,
+                        null_mut(),
+                        ov,
+                    )
+                },
+            )?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -563,6 +624,7 @@ impl Stream {
     fn operation(
         &self,
         timeout_ms: u32,
+        cancelled: impl FnOnce() -> bool,
         start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
     ) -> io::Result<usize> {
         let handle = self.as_raw_handle();
@@ -581,6 +643,19 @@ impl Stream {
             if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(err);
             }
+            // A disconnect just before submission could not cancel this I/O.
+            // Recheck after submission and drain even if the callback unwinds.
+            struct Pending(HANDLE, *mut OVERLAPPED);
+            impl Drop for Pending {
+                fn drop(&mut self) {
+                    let _ = unsafe { cancel_and_drain(self.0, self.1) };
+                }
+            }
+            let pending = Pending(handle, ov);
+            if cancelled() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            std::mem::forget(pending);
         }
         let mut bytes = 0;
         unsafe {
@@ -592,21 +667,54 @@ impl Stream {
                 ) {
                     return Err(err);
                 }
-                // Drain even if completion raced cancellation: Windows must
-                // stop using the stack-resident OVERLAPPED before we return.
-                CancelIoEx(handle, ov);
-                if GetOverlappedResult(handle, ov, &mut bytes, 1) == 0 {
-                    let err = io::Error::last_os_error();
+                return cancel_and_drain(handle, ov).map_err(|err| {
                     if err.raw_os_error()
                         == Some(windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED as i32)
                     {
-                        return Err(io::ErrorKind::TimedOut.into());
+                        io::ErrorKind::TimedOut.into()
+                    } else {
+                        err
                     }
-                    return Err(err);
-                }
+                });
             }
         }
         Ok(bytes as usize)
+    }
+}
+
+// The handle, event, OVERLAPPED and buffer must remain live until this returns.
+// Completion can race cancellation; preserve the byte count if it wins.
+unsafe fn cancel_and_drain(handle: HANDLE, ov: *mut OVERLAPPED) -> io::Result<usize> {
+    let mut bytes = 0;
+    unsafe {
+        CancelIoEx(handle, ov);
+        check(GetOverlappedResult(handle, ov, &mut bytes, 1))?;
+    }
+    Ok(bytes as usize)
+}
+
+/// A borrowed stream with a single time budget for all reads and writes.
+/// Obtain one from [`Stream::deadline`]; partial I/O never resets the clock.
+pub struct Deadline<'a> {
+    stream: &'a Stream,
+    end: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read_for(buf, remaining(self.end)?)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.send(buf, self.end)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // send waits for completion; no userspace buffer to flush.
+        Ok(())
     }
 }
 
@@ -716,10 +824,8 @@ fn open(name: &CStr, deadline: Instant) -> io::Result<Stream> {
             )
         };
         if handle != INVALID_HANDLE_VALUE {
-            return Ok(Stream {
-                file: unsafe { File::from_raw_handle(handle) },
-                read_ms: INFINITE,
-            });
+            // SAFETY: CreateFileA returned a new overlapped pipe end.
+            return Ok(unsafe { Stream::from_overlapped_pipe(File::from_raw_handle(handle)) });
         }
         let err = io::Error::last_os_error();
         if err.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
@@ -737,7 +843,7 @@ pub fn connect(service: &str) -> io::Result<Stream> {
     let pid = rendezvous.server_pid()?;
     let _peer = endpoint.identity.verify(pid, Peer::Service)?;
     let mut id = [0; 16];
-    rendezvous.receive(&mut id, deadline)?;
+    rendezvous.deadline(deadline).read_exact(&mut id)?;
     let stream = open(&data_name(id)?, deadline)?;
     require(stream.server_pid()? == pid, "unexpected data pipe server")?;
     Ok(stream)

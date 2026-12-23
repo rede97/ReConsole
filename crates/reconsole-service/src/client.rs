@@ -212,9 +212,14 @@ fn exchange(
     if mode == Mode::Call {
         return Ok(result);
     }
+    interactive(|| relay(reader, writer, false, size))?;
+    Ok(Value::Null)
+}
+
+pub(super) fn interactive(relay: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let _input = ConsoleMode::input()?;
     let output = ConsoleMode::output()?;
-    let result = relay(reader, writer, false, size);
+    let result = relay();
     // The application may remain in its alternate page after we detach.
     // Never append cleanup bytes to redirected output or the SSH bridge.
     if output.is_some() {
@@ -222,8 +227,7 @@ fn exchange(
         let _ = out.write_all(b"\x1b[?1049l\x1b[?1;1000;1002;1003;1004;1006;2004l\x1b[0m\x1b[?25h");
         let _ = out.flush();
     }
-    result?;
-    Ok(Value::Null)
+    result
 }
 
 fn system_ssh() -> io::Result<PathBuf> {
@@ -393,7 +397,7 @@ pub fn bridge(service: &str) -> io::Result<()> {
 }
 
 fn relay(
-    reader: impl Read + Send + 'static,
+    mut reader: impl Read + Send + 'static,
     writer: impl Write + Send + 'static,
     bridge: bool,
     mut size: Option<Size>,
@@ -407,7 +411,7 @@ fn relay(
     let (done, events) = mpsc::channel();
     let output_done = done.clone();
     thread::Builder::new().spawn(move || {
-        let _ = output_done.send(Event::Output(copy_output(reader)));
+        let _ = output_done.send(Event::Output(copy_output(|buf| reader.read(buf))));
     })?;
     let writer = Arc::new(Mutex::new(writer));
     let input = Arc::clone(&writer);
@@ -451,8 +455,8 @@ fn relay(
 }
 
 fn copy_input(bridge: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
     if bridge {
+        let mut input = io::stdin().lock();
         loop {
             let frame = read_frame(&mut input, MAX_REQUEST)?;
             if Input::decode(&frame)? == Input::Detach {
@@ -461,25 +465,39 @@ fn copy_input(bridge: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Resul
             send(&frame)?;
         }
     }
+    local_input(true, send)
+}
+
+// Only the service transport needs the leading zero input tag. A redirected
+// stream is binary: 0x1d is a detach hotkey only on an interactive console.
+pub(super) fn local_input(framed: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let prefix = usize::from(framed);
     if input.is_terminal() {
-        return console_input(input.as_raw_handle(), send);
+        return console_input(input.as_raw_handle(), prefix, send);
     }
-    // A redirected stream is binary. In particular, 0x1d is only a hotkey on a console.
     let mut frame = [0u8; 16384];
     loop {
-        let n = input.read(&mut frame[1..])?;
+        let n = input.read(&mut frame[prefix..])?;
         if n == 0 {
             return Ok(());
         }
-        send(&frame[..=n])?;
+        send(&frame[..prefix + n])?;
     }
 }
 
-fn console_input(handle: HANDLE, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<()> {
+fn console_input(
+    handle: HANDLE,
+    prefix: usize,
+    send: impl Fn(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     // ReadConsoleW preserves Ctrl+Z and avoids changing the shared console code page.
     let mut chars = [0u16; 2048];
     let mut pending = 0;
-    let mut frame = String::with_capacity(1 + 3 * chars.len());
+    let mut frame = String::with_capacity(prefix + 3 * chars.len());
+    if prefix != 0 {
+        frame.push('\0');
+    }
     loop {
         let mut count = 0;
         let buffer = &mut chars[pending..];
@@ -500,8 +518,7 @@ fn console_input(handle: HANDLE, send: impl Fn(&[u8]) -> io::Result<()>) -> io::
         }
         let n = pending + count as usize;
         pending = usize::from((0xd800..=0xdbff).contains(&chars[n - 1]));
-        frame.clear();
-        frame.push('\0');
+        frame.truncate(prefix);
         let mut detach = false;
         for ch in char::decode_utf16(chars[..n - pending].iter().copied()) {
             if ch == Ok('\x1d') {
@@ -510,7 +527,7 @@ fn console_input(handle: HANDLE, send: impl Fn(&[u8]) -> io::Result<()>) -> io::
             }
             frame.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
         }
-        if frame.len() > 1 {
+        if frame.len() > prefix {
             send(frame.as_bytes())?;
         }
         if detach {
@@ -522,13 +539,13 @@ fn console_input(handle: HANDLE, send: impl Fn(&[u8]) -> io::Result<()>) -> io::
     }
 }
 
-fn copy_output(mut reader: impl Read) -> io::Result<()> {
+pub(super) fn copy_output(mut read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
     let stdout = io::stdout();
     let console = stdout.is_terminal();
     let mut buffer = [0u8; 32768];
     let mut pending = 0;
     loop {
-        let count = reader.read(&mut buffer[pending..])?;
+        let count = read(&mut buffer[pending..])?;
         // An input error can restore console modes before this read completes.
         // Never hold the stdout lock while waiting for a remote peer.
         let mut out = stdout.lock();
@@ -563,7 +580,7 @@ fn copy_output(mut reader: impl Read) -> io::Result<()> {
     }
 }
 
-fn console_size() -> Option<Size> {
+pub(super) fn console_size() -> Option<Size> {
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     if unsafe { GetConsoleScreenBufferInfo(io::stdout().as_raw_handle(), &mut info) } == 0 {
         return None;

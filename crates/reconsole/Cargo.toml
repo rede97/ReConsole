@@ -21,7 +21,15 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-reconsole-tty-windows.workspace = true
+reconsole-platform-windows.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-reconsole-tty-unix.workspace = true
+reconsole-tty = { workspace = true, features = ["unix"] }
+libc = "0.2"
+zeroize = "1"

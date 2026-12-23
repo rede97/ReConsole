@@ -28,8 +28,8 @@ fn main() -> io::Result<()> {
 
 `Runtime::sessions()` 列举注册，`get()` 只查找；`get_or_start()` 只在未注册时创建。并发创建通过命名空间锁协调，已退出、缺密钥或不可用的注册不会被覆盖。`terminate()` 请求退出；确认 `Status::Exited` 后才能 `forget()`。名称不区分大小写，命名空间不是同一用户下的安全沙箱。应用升级应保留宿主路径、用户和运行目录，Windows 还需保留登录身份及完整性级别。
 
-- Windows：`reconsole-tty-windows` 连接相邻的 `OpenConsole.exe`；运行 `bash packaging/windows/host.sh x64` 或 `arm64` 单独制作 SDK 宿主包，无需安装程序编译器。包内为 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 原版宿主及许可，不替换系统文件。
-- Unix：`reconsole-tty-unix` 首版仅支持 Linux，使用 `cargo build --release --locked -p reconsole-tty-unix --features host --bin reconsole-pty` 构建相邻的 `reconsole-pty`。支持真实交互、分离、缩放和接回原进程。当前只提供实时流，不还原断开期间的屏幕；快照和非零历史预算返回 `Unsupported`。尚无 macOS 实现或 Linux 服务端。
+- Windows：`hosts/reconsole-tty-windows` 生成持久版 `OpenConsole.exe`，支持原生快照、历史分页和活动提示。不要使用仅支持无头 ConPTY 的同名程序，也不要替换系统文件。
+- Unix：`hosts/reconsole-tty-unix` 生成 `reconsole-pty`，首版仅支持 Linux。可交互、分离、缩放和接回原进程。当前只提供实时流，不还原断开期间的屏幕；快照和非零历史预算返回 `Unsupported`。尚无 macOS 实现或 Linux 服务端。
 - 编写新宿主请看 `cargo doc -p reconsole-tty --no-deps --open` 和[本机协议与权限边界](docs/architecture.md)。`reconsole-tty` 与客户端到服务的 `reconsole-protocol` 是两个不同协议。
 
 ### 图形前端和历史分页
@@ -38,7 +38,7 @@ fn main() -> io::Result<()> {
 
 - 只将 `Output::Bytes` 送给终端解析器。`Output::Commit(mark)` 标识已提交的历史边界。用 `view.history_page(mark.generation, mark.next, 128)` 读首个历史页，继续向前时传上一页第一行的 `line_id`。行内样式偏移按 UTF-8 字节计，不是终端列数。代次变化、淘汰和清屏后不可拼接失效页面。
 - `Output::Activity(state, initial)` 是应用报告的状态提示。`initial` 为真时只还原显示，不触发新通知。`capabilities()` 仅反映宿主明确同意的功能。
-- 当前固定的 v0.1.0 发布宿主和 Linux PTY 不提供上述扩展。客户端仍可通过同一个解码器读取原始 VT。彩色分页和活动需要支持扩展的持久宿主，且分页需要非零历史预算。`attach()`、`attach_sized()` 和服务的交互协议不插入新帧。
+- 历史兼容包 openconsole-rs v0.1.0 和 Linux PTY 不提供上述扩展。客户端仍可通过同一个解码器读取原始 VT。当前 Windows 宿主支持两项扩展，分页需要非零历史预算。`attach()`、`attach_sized()` 和服务的交互协议不插入新帧。
 
 ## 为什么让会话独立于窗口
 
@@ -46,11 +46,12 @@ fn main() -> io::Result<()> {
 
 ## 构建与部署
 
-[GitHub Releases](https://github.com/rede97/ReConsole/releases) 按架构提供安装程序、便携包和独立宿主包，用同一发布页的 `SHA256SUMS` 核对下载文件。三者都包含对应架构的 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 宿主和微软许可。该宿主没有活动指标，仪表盘显示 `n/a`；进度和速率需要支持 `telemetry` 的新版宿主。
+[GitHub Releases](https://github.com/rede97/ReConsole/releases) 的 Windows 安装程序、便携包和独立宿主包使用相同架构的持久版宿主及微软许可。使用同一发布页的 `SHA256SUMS` 核对下载文件。
 
 - `reconsole-setup-{x64,arm64}.exe`：仅安装给当前用户，默认目录为 `%LOCALAPPDATA%\Programs\ReConsole`。向导可选择添加到用户 PATH、登录自启动、立即启动和允许配对设备通过 SSH 访问。SSH 默认关闭。不启用自启动时注册禁用的任务，仍可手动启动。
 - `reconsole-windows-{x64,arm64}.zip`：解压到可信本地目录。直接执行 `reconsole service start` 即可，不会修改任务计划、PATH 或登录设置。
 - `reconsole-tty-windows-{x64,arm64}.zip`：仅含嵌入应用所需的宿主与许可，既不安装也不启动服务。
+- `reconsole-tty-unix-linux-x64.tar.gz`：Linux 独立宿主与许可。解压后保留 `reconsole-pty` 的可执行权限。
 
 安装程序只管理 `default` 实例。升级或完整卸载前，先结束仍在使用这个目录下 `OpenConsole.exe` 的会话（仅分离不够），关闭客户端并停止其他服务实例。在“已安装的应用”中卸载不会删除用户配置和凭据。**如果要保留运行中的会话，只移除登录任务，不要卸载程序文件。**
 
@@ -62,11 +63,38 @@ cargo build --release --locked
 
 `target\release\reconsole.exe` 包含用户级服务和客户端。登录管理工具 `reconsole-login.exe` 是独立的 Cargo 包。只构建运行时用 `cargo build --release --locked -p reconsole-service`，无需任务计划程序 COM 绑定。Cargo 构建不拉取 openconsole-rs、微软 Terminal 或任何子模块，也不下载可执行文件。
 
-**只有运行 Windows 会话的机器需要宿主。** 从 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 下载与系统匹配的 ZIP，按对应 `.sha256` 校验后，只需将 `OpenConsole.exe` 放到 `reconsole.exe` 同一可信目录。无需 `conpty.dll`、`openconsole-cli.exe` 或常驻终端。仅通过 SSH 连接其他机器的客户端只需 `reconsole.exe` 和系统 OpenSSH。
+**只有运行会话的机器需要宿主。** 将 Windows 独立宿主包中的 `OpenConsole.exe` 放到 `reconsole.exe` 或嵌入应用的同一可信目录。无需 `conpty.dll`、单独的直连 CLI 或常驻终端。仅通过 SSH 连接其他机器的客户端只需 `reconsole.exe` 和系统 OpenSSH。
+
+### 单独构建宿主
+
+`hosts/Cargo.toml` 是独立工作区，有自己的锁文件和 `hosts/target/`。根工作区的 SDK、服务、CLI 均不编译宿主，两个宿主也不需要安装服务。
+
+**Windows**：在独立的 [openconsole-rs](https://github.com/rede97/openconsole-rs) 工程运行 `bash tools/export-core.sh` 导出本机 Core 二进制 SDK。然后在 ReConsole 根目录用同一 Rust、架构和 MSVC 工具链执行（Git Bash，示例为相邻目录）：
+
+```bash
+export OPENCONSOLE_CORE_CONFIG="$(cygpath -am ../openconsole-rs/target/core-sdk/core.toml)"
+bash packaging/windows/host.sh x64
+cp hosts/target/release/OpenConsole.exe target/release/
+```
+
+ARM64 原生工具链使用 `arm64`。宿主工程只接收预编译的 Core、资源和清单，不下载或编译原生源码。标准版 `openconsole-rs` 仍只提供无头 ConPTY 入口。
+
+**Linux**：运行 `cargo build --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-unix`，将 `hosts/target/release/reconsole-pty` 与使用 `reconsole` SDK 的应用放在一起。
 
 ReConsole 使用[本机协议 v1](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md)，不是任意同名的 Windows 系统程序。请勿替换系统文件。升级时先在独立目录验证宿主兼容性；已有宿主在退出前仍需保留原安装路径。
 
-**从旧版本升级**：先用原 `rcs.exe service stop` 停止旧服务，保留宿主及注册目录，再换用 `reconsole.exe service start`。旧的直连命令 `reconsole.exe` 现称 `openconsole-cli.exe`，由 openconsole-rs 提供。旧的独立会话不会自动注册到服务。若需保留旧工具，请用独立部署目录，避免覆盖。
+**从旧版本升级**：先用原 `rcs.exe service stop` 停止旧服务，保留宿主及注册目录，再换用 `reconsole.exe service start`。历史组合包中的持久宿主仍可接入。原 `openconsole-cli` 的操作改用 `reconsole direct`，独立会话不会自动注册到服务。
+
+### 不经过服务直连 Windows 宿主
+
+```cmd
+reconsole direct start shell --namespace editor --history 1MiB --key-file shell.rckey -- cmd.exe /d /q
+reconsole direct attach shell --namespace editor --key-file shell.rckey
+reconsole direct history shell --namespace editor --key-file shell.rckey --format text
+reconsole direct kill shell --namespace editor --key-file shell.rckey
+```
+
+`direct` 只连接本机宿主，不经过管理器或 SSH。无密钥模式只检查 Windows 用户、登录和完整性级别；指定 `--key-file` 则额外检查会话密钥。启动时独占创建凭据文件，以后每次连接都要提供同一个文件。使用 `reconsole direct --help` 查看命令。
 
 ## Windows 用户登录自启动
 
@@ -216,7 +244,7 @@ cargo check --release -p reconsole-service -p reconsole-login
 cargo test --release -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-login -p reconsole-protocol
 ```
 
-设置 `RECONSOLE_TEST_HOST` 为平台宿主的绝对路径，再执行真实多进程重连测试。在 Linux 上另执行 `cargo test --release -p reconsole-tty-unix --features host --test pty`。
+设置 `RECONSOLE_TEST_HOST` 为平台宿主的绝对路径，再执行真实多进程重连测试。在 Linux 上另执行 `cargo test --manifest-path hosts/Cargo.toml --release --locked -p reconsole-tty-unix --test pty`。Windows 独立宿主测试需要把新构建的 `reconsole.exe` 复制到 `hosts/target/release/`，并执行 `cargo --config "$OPENCONSOLE_CORE_CONFIG" test --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-windows`。
 
 ```cmd
 cargo test --release -p reconsole --test smoke -- --ignored --nocapture
@@ -224,15 +252,15 @@ cargo test --release -p reconsole --test smoke -- --ignored --nocapture
 
 ### 制作 Windows 发布包
 
-先构建 Release，在 Git Bash 下运行 `bash packaging/windows/package.sh x64` 或 `bash packaging/windows/package.sh arm64`。需要 Inno Setup 6.5+、系统 `tar.exe`、`curl.exe`；可用 `ISCC` 指定编译器、`RELEASE_DIR` 指定对应架构的 Rust 产物目录。脚本校验固定版本宿主 ZIP 的 SHA-256、三个程序的 PE 架构和许可，输出到 `target/dist/`。
+先构建 Release 并配置 `OPENCONSOLE_CORE_CONFIG`，在 Git Bash 下运行 `bash packaging/windows/package.sh x64` 或 `bash packaging/windows/package.sh arm64`。需要 Inno Setup 6.5+ 和系统 `tar.exe`；可用 `ISCC` 指定编译器、`RELEASE_DIR` 指定对应架构的 Rust 产物目录。脚本校验三个程序的 PE 架构，输出到 `target/dist/`。
 
-[Windows 工作流](.github/workflows/windows.yml) 在两个原生 Windows 运行器上分别构建、测试和打包。推送匹配工作区版本的 `v<版本>` 标签后，只有两个任务均成功才创建同一个 Release，附带便携包、独立宿主包、安装程序和 `SHA256SUMS`。
+[Windows 工作流](.github/workflows/windows.yml) 使用变量 `OPENCONSOLE_CORE_SDK_RUN` 指定可信的 openconsole-rs Windows 构建运行编号，读取其中的 `core-sdk-x64`、`core-sdk-arm64`。SDK 过期或编译器变更时需重新导出。未设置时普通 CI 只验证客户端和旧版兼容性，发布标签则拒绝打包，不会把旧宿主冒充为当前版本。推送匹配工作区版本的 `v<版本>` 标签时同时验证 Linux 宿主，全部通过才发布二进制和 `SHA256SUMS`。
 
 ### Rust 库发布
 
-六个库的首版为 `0.1.0`，最低 Rust 1.89，使用 edition 2024。`reconsole-service` 和 `reconsole-login` 只作为应用分发，不发布到 crates.io。使用 Cargo 1.90 或更新的稳定版，运行 `bash packaging/crates.sh` 在不上传的情况下检查六个包。未提交的工作树可用 `bash packaging/crates.sh dry-run --allow-dirty` 演练，正式发布不接受此选项。
+发布 `reconsole`、`reconsole-tty`、`reconsole-platform-windows`、`reconsole-protocol` 四个库，首版 `0.1.0`，最低 Rust 1.89，edition 2024。两个宿主、服务和登录工具仅分发应用，不发布到 crates.io。使用 Cargo 1.90 或更新的稳定版，运行 `bash packaging/crates.sh` 在不上传的情况下检查四个包。未提交的工作树可用 `bash packaging/crates.sh dry-run --allow-dirty` 演练，正式发布不接受此选项。
 
-- 首次发布：先在干净的版本标签签出中完成演练，确认同版本持久宿主包已可下载。在可信本机用 `cargo login` 登录 crates.io，不要把令牌写入仓库。[新库限额](https://crates.io/docs/rate-limits)一次最多五个，之后每十分钟补一个。先用 `bash packaging/crates.sh publish-deps` 发布五个依赖，确认索引可用、额度恢复后再执行 `bash packaging/crates.sh publish-sdk` 发布 `reconsole`。已有版本不能覆盖；中途失败先核对已发布版本，不要盲目重发。
+- 首次发布：先在干净的版本标签签出中完成演练，确认同版本持久宿主包已可下载。在可信本机用 `cargo login` 登录 crates.io，不要把令牌写入仓库。执行 `bash packaging/crates.sh publish` 按依赖顺序发布四个库。已有版本不能覆盖；中途失败先核对已发布版本，不要盲目重发。
 - 后续版本：为每个库配置 [Trusted Publishing](https://crates.io/docs/trusted-publishing)，仓库 `rede97/ReConsole`，工作流 `crates.yml`，环境 `crates-io`。在 GitHub 为环境设置审批人和标签限制。选择匹配版本的 `vX.Y.Z` 标签手动运行 **Rust crates** 工作流并勾选发布；默认只演练。没有设置受信发布时不能通过该流程上传。
 - 升级工作区版本时同步调整各内部依赖的版本要求。Rust 包版本和宿主本机协议版本彼此独立；不要用标准无头 `OpenConsole.exe` 替代持久宿主。
 

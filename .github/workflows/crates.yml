@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish all six crates from the selected release tag using Trusted Publishing
+        description: Publish the four SDK and protocol crates from the selected release tag using Trusted Publishing
         type: boolean
         required: true
         default: false
@@ -42,14 +42,12 @@ jobs:
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           packages=(-p reconsole -p reconsole-tty -p reconsole-protocol)
           if [[ $RUNNER_OS == Windows ]]; then
-            packages+=(-p reconsole-tty-windows -p reconsole-platform-windows --features reconsole-platform-windows/service)
-          else
-            packages+=(-p reconsole-tty-unix --features reconsole-tty-unix/host)
+            packages+=(-p reconsole-platform-windows --features reconsole-platform-windows/service)
           fi
           cargo +1.89.0 check --locked --all-targets "${packages[@]}"
           cargo +stable doc --locked --no-deps --lib "${packages[@]}"
           cargo +stable test --locked --doc "${packages[@]}"
-      - name: Verify all six packaged crates without uploading
+      - name: Verify all four packaged crates without uploading
         env:
           RUSTUP_TOOLCHAIN: stable
         run: bash packaging/crates.sh

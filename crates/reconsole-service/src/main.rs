@@ -1,6 +1,7 @@
 mod cli;
 mod client;
 mod devices;
+mod direct;
 mod display;
 mod manage;
 mod server;
@@ -146,13 +147,14 @@ fn watch_request(scope: &Scope) -> Value {
 
 fn run(cli: &Cli) -> io::Result<()> {
     use Command::*;
-    let service = &cli.service;
+    let service = cli.service();
     let ssh = cli.ssh.as_deref();
     let remote = cli.remote.as_deref();
     let config = cli.ssh_config.as_deref();
     let device = cli.device.as_deref();
 
     let request = match &cli.command {
+        Direct(action) => return action.run(),
         Service(action) => return display::response(cli, &manage::run(service, action)?),
         Bridge { instance } => return client::bridge(instance),
         Dashboard(scope) => {

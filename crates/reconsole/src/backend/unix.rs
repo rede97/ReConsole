@@ -1,10 +1,6 @@
-//! Linux adapter for the ReConsole local TTY protocol. The adjacent
-//! `reconsole-pty` executable, not this library, owns the PTY and application.
-#![cfg(target_os = "linux")]
-
-mod local;
-
-use local::{Namespace, TIMEOUT, Timed, peer, timeout};
+//! Linux client for the v1 terminal protocol. The adjacent `reconsole-pty`
+//! executable owns the PTY and application independently of the SDK.
+use reconsole_tty::unix::{Channel, Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer};
 use reconsole_tty::{
     HostInfo, SessionBackend, Snapshot, Terminal, authenticate_client, read_reply, valid_grid,
     write_request,
@@ -24,8 +20,10 @@ use std::thread;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// A per-UID namespace. Keep `XDG_RUNTIME_DIR` stable across managers; when
-/// unset, rendezvous and records live in a private `/tmp/reconsole-UID`.
+/// Linux session client used by [`crate::Runtime::open`]. Ship `reconsole-pty`
+/// beside the application executable. Keep the UID and `XDG_RUNTIME_DIR`
+/// stable across restarts; when unset, rendezvous and records live under
+/// `/tmp/reconsole-UID`.
 pub struct LinuxBackend {
     scope: Arc<Namespace>,
 }
@@ -109,12 +107,12 @@ impl LinuxBackend {
 }
 
 impl Session {
-    fn connect(&self, channel: &str) -> io::Result<UnixStream> {
+    fn connect(&self, channel: Channel) -> io::Result<UnixStream> {
         let path = self.scope.socket(self.inode, channel);
         let stream = UnixStream::connect(&path)?;
         peer(&stream, Some(self.pid))?;
         authenticate_client(
-            &mut Timed::new(&stream, Duration::from_millis(1500)),
+            &mut Timed::new(&stream, PROOF_TIMEOUT),
             path.as_os_str().as_encoded_bytes(),
             self.pid,
             process::id(),
@@ -124,15 +122,15 @@ impl Session {
     }
 
     fn request(&self, method: &str, params: Value) -> io::Result<Value> {
-        let stream = self.connect("ctl")?;
+        let stream = self.connect(Channel::Control)?;
         let mut io = Timed::new(&stream, TIMEOUT);
         write_request(&mut io, method, &params)?;
         read_reply(
             &mut io,
             method,
             self.pid,
-            &self.scope.name,
-            &self.scope.owner,
+            self.scope.name(),
+            self.scope.owner(),
             &self.name,
         )
     }
@@ -142,7 +140,7 @@ impl SessionBackend for LinuxBackend {
     type Stream = LinuxTerminal;
 
     fn directory(&self) -> &Path {
-        &self.scope.directory
+        self.scope.directory()
     }
 
     fn has_credential(&self, name: &str) -> io::Result<bool> {
@@ -170,7 +168,7 @@ impl SessionBackend for LinuxBackend {
         let (startup, child_io) = UnixStream::pair()?;
         let mut command = Command::new(std::env::current_exe()?.with_file_name("reconsole-pty"));
         command
-            .args([self.scope.name.as_str(), name])
+            .args([self.scope.name(), name])
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::from(OwnedFd::from(child_io)))
@@ -204,8 +202,8 @@ impl SessionBackend for LinuxBackend {
                 &mut io,
                 "session.info",
                 pid,
-                &self.scope.name,
-                &self.scope.owner,
+                self.scope.name(),
+                self.scope.owner(),
                 name,
             )?;
             let session = self.session(name)?;
@@ -220,6 +218,7 @@ impl SessionBackend for LinuxBackend {
                     let _ = child.wait();
                 }
             })?;
+            io.begin_proof();
             authenticate_client(
                 &mut io,
                 key_path.as_os_str().as_encoded_bytes(),
@@ -271,7 +270,7 @@ impl SessionBackend for LinuxBackend {
         }
         // A killed host can leave socket nodes. Only remove this generation's
         // endpoints while holding its exclusive lock, never during start.
-        for channel in ["ctl", "vt"] {
+        for channel in [Channel::Control, Channel::Vt] {
             if let Err(e) = fs::remove_file(self.scope.socket(inode, channel))
                 && e.kind() != ErrorKind::NotFound
             {
@@ -309,7 +308,7 @@ impl SessionBackend for LinuxBackend {
             None => json!({}),
         };
         session.request("session.attach", params)?;
-        let vt = session.connect("vt")?;
+        let vt = session.connect(Channel::Vt)?;
         Ok(LinuxTerminal { session, vt })
     }
 }
@@ -322,9 +321,7 @@ pub struct LinuxTerminal {
 
 impl Terminal for LinuxTerminal {
     fn read(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
-        self.vt
-            .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1).into())))?;
-        (&self.vt).read(buf).map_err(timeout)
+        Timed::new(&self.vt, Duration::from_millis(timeout_ms.max(1).into())).read(buf)
     }
     fn input(&self, bytes: &[u8]) -> io::Result<()> {
         Timed::new(&self.vt, Duration::from_secs(3)).write_all(bytes)

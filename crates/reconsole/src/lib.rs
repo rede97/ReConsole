@@ -34,22 +34,20 @@
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("reconsole requires Windows or Linux");
 
-mod history;
+mod backend;
 mod registry;
 mod view;
 #[cfg(windows)]
 pub mod windows;
 
-pub use history::parse_history;
+use backend::Backend;
+#[cfg(target_os = "linux")]
+pub use backend::unix;
 pub use reconsole_tty::{
     Activity, ActivityKind, Boundary, Capabilities, HistoryLine, HistoryPage, HostInfo, Output,
-    OutputDecoder, Snapshot, StyleRun, valid_name,
+    OutputDecoder, Snapshot, StyleRun, parse_history, valid_name,
 };
 use reconsole_tty::{SessionBackend, Terminal as NativeTerminal};
-#[cfg(target_os = "linux")]
-use reconsole_tty_unix::LinuxBackend as Backend;
-#[cfg(windows)]
-use reconsole_tty_windows::WindowsBackend as Backend;
 use registry::{Name, Registry};
 pub use registry::{SessionInfo, Status};
 use std::collections::BTreeMap;

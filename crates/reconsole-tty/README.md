@@ -17,6 +17,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+The Windows and Unix implementations live in the separate [hosts workspace](https://github.com/rede97/ReConsole/tree/main/hosts). The SDK contains their clients. The optional `unix` feature exposes Linux address, peer-credential and I/O deadline helpers without building a PTY host.
+
 ## Channel contract
 
 1. Verify the OS identity and kernel-reported PIDs of both peers on every channel. In key mode, authenticate **every** connection with `authenticate_client` or `authenticate_server` within a total 1,500 ms proof deadline. `read_reply` requires key-mode identity. Only an explicitly selected, OS-verified user-scope connection may omit the proof and use `read_user_reply`. Never retry an authentication failure in another mode.

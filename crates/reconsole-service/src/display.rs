@@ -222,7 +222,7 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
     }
     let mut out = io::stdout().lock();
     if !cli.json && value.get("qr").is_some() {
-        return invite(&mut out, &cli.service, value);
+        return invite(&mut out, cli.service(), value);
     }
     if cli.json || !out.is_terminal() {
         return writeln!(out, "{value}");
@@ -254,15 +254,15 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
             ServiceAction::Stop => writeln!(
                 out,
                 "Service '{}' stopped. Hosted programs are unaffected.",
-                cli.service
+                cli.service()
             ),
             _ if value["running"] == false => {
-                writeln!(out, "Service '{}' is stopped.", cli.service)
+                writeln!(out, "Service '{}' is stopped.", cli.service())
             }
             _ => writeln!(
                 out,
                 "Service '{}' running   PID {}   SSH {}",
-                cli.service,
+                cli.service(),
                 value["pid"],
                 if value["allow_ssh"] == true {
                     "enabled"
@@ -288,6 +288,6 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         Devices {
             action: Some(DeviceAction::Revoke { name }),
         } => writeln!(out, "Revoked device '{name}'."),
-        Watch(_) | Dashboard(_) | Bridge { .. } | Attach(_) => Ok(()),
+        Watch(_) | Dashboard(_) | Bridge { .. } | Attach(_) | Direct(_) => Ok(()),
     }
 }

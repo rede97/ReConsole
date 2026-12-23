@@ -58,8 +58,9 @@ ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普
   SDK 内部的 `Registry` 负责会话名称、启动命令和目录的持久化、并发创建与退出清理。它只通过 `SessionBackend` 访问宿主，平台后端不依赖 SDK 或注册表。
 - `reconsole-protocol`：跨平台的服务帧格式，不是 Windows 宿主协议。一次请求使用小端 u32 长度和 UTF-8 JSON，请求最大 64 KiB，应答最大 16 MiB。成功 attach 后服务端输出原始 VT；客户端继续发送带长度的帧，空帧为分离，`00` 加字节流为输入，`01` 加两个小端 u16 为列、行。终端输入不得混入 JSON 回复。
 - `reconsole-tty`：定义 `SessionBackend`、双向 `Terminal`、`HostInfo` 和 `Snapshot`，提供兼容 [OpenConsole v0.1.0](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md) 的本机协议编解码与密钥证明，不依赖 Windows、平台实现或会话注册。
-- `reconsole-tty-windows` 和 `reconsole-tty-unix` 分别接入 Windows 控制台宿主和 Linux PTY。Windows 原生宿主由独立工程构建；ReConsole 只校验并分发原二进制与许可。
-- `reconsole-platform-windows`：提供 Windows 令牌、管道与凭据保护，供 Windows 终端后端、服务及登录工具共用。设备签名仅由服务启用。
+- `reconsole` 的 `backend/windows` 和 `backend/unix` 是宿主客户端，负责启动、连接、核验宿主以及在重连时读取凭据。客户端不链接宿主，构建 `reconsole` 不会构建终端进程。
+- `hosts/` 为独立 Cargo 工作区。`reconsole-tty-windows` 生成持久版 `OpenConsole.exe`，消费预编译的 Core SDK；`reconsole-tty-unix` 生成 `reconsole-pty`，直接持有 Linux PTY。两者都实现 `reconsole-tty` v1。Windows 原生源码及其构建保留在独立的 openconsole-rs 工程，服务和 SDK 的 Cargo 依赖图均不含它。
+- `reconsole-platform-windows`：提供 Windows 令牌、管道与凭据保护，供 Windows 客户端、宿主、服务及登录工具共用。设备签名仅由服务启用。Linux 客户端和宿主以 `reconsole-tty` 的可选 `unix` 功能共享本机地址、对端身份与超时处理。
 - Windows 用 `--persistent` 和一次性匿名管道 `--auth-handle` 启动同目录 `OpenConsole.exe`，只继承管道读端。启动前独占保存凭据，沿用用户 SID、登录 SID 和命名空间上下文，兼容旧的用户 DPAPI 文件。仅在用户 DPAPI 报拒绝访问时，用 `CryptProtectMemory(SAME_LOGON)` 将宿主能力绑定当前登录，再用机器 DPAPI 封装该密文；即使取得外层内容，另一登录也不能直接取得会话密钥。文件仍只授权当前用户。设备私钥始终只用用户 DPAPI，不能按此方式替代。
 - `.ctl` 传输 JSON-RPC 控制请求，`.vt` 传输交互字节，`.snap` 分块导出活动页。每条管道均核对服务端进程身份、映像路径和双方 HMAC-SHA256 证明；启动与数据连接另核对预期 PID。握手失败不降级，不回退到系统 ConPTY。宿主版本可独立更新，但必须保持命令行、命名管道、认证和帧格式兼容。
 - `reconsole-service`：Windows 用户级守护进程、命令行和 SSH 桥接。服务停止只释放管理连接；宿主自行维护屏幕和可选历史。服务重启通过注册信息和凭据重新查询宿主，不依赖旧 PID。

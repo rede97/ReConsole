@@ -21,9 +21,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Select a service instance
-    #[arg(long, global = true, value_name = "NAME", default_value = "default", value_parser = name, help_heading = "Connection")]
-    pub service: String,
+    /// Select a service instance (default: default)
+    #[arg(long, global = true, value_name = "NAME", value_parser = name, help_heading = "Connection")]
+    service: Option<String>,
 
     /// Connect via OpenSSH using a paired device
     #[arg(long, global = true, value_name = "USER@HOST", value_parser = NonEmptyStringValueParser::new(), help_heading = "Connection")]
@@ -94,6 +94,12 @@ pub enum Command {
     Stop(Session),
     /// Remove the record and key of an exited session
     Forget(Session),
+    /// Work directly with a local Windows host, without a service or registry
+    #[command(
+        subcommand,
+        after_help = "Examples:\n  reconsole direct start work --history 1MiB -- cmd.exe /d /q\n  reconsole direct list\n  reconsole direct attach work\n\nUse --namespace to select local hosts. Start, info and list print JSON records."
+    )]
+    Direct(crate::direct::Action),
     /// Start, stop or inspect the local session manager
     #[command(
         subcommand,
@@ -214,8 +220,29 @@ fn history(value: &str) -> std::io::Result<String> {
 }
 
 impl Cli {
+    pub fn service(&self) -> &str {
+        self.service.as_deref().unwrap_or("default")
+    }
+
     pub fn validate(&self) -> Result<(), clap::Error> {
         use Command::*;
+        if let Direct(action) = &self.command {
+            let error = if self.service.is_some()
+                || self.device.is_some()
+                || self.ssh.is_some()
+                || self.remote.is_some()
+                || self.ssh_config.is_some()
+            {
+                "direct operates on local hosts only; omit service and SSH options and use --namespace"
+            } else if self.json {
+                "direct prints host records as JSON; use --format json for snapshot or history"
+            } else if let Err(message) = action.validate() {
+                message
+            } else {
+                return Ok(());
+            };
+            return Err(Self::command().error(ErrorKind::ArgumentConflict, error));
+        }
         // clap checks `requires` within one command before merging global
         // arguments supplied at different levels of the command tree.
         let enrolling = matches!(&self.command, Pair(options) if matches!(options.action, Some(PairAction::Request { .. })));
@@ -286,7 +313,7 @@ mod tests {
             "--",
         ])
         .unwrap();
-        assert_eq!(cli.service, "dev");
+        assert_eq!(cli.service(), "dev");
         assert!(!cli.json);
         let Command::Start { command, .. } = cli.command else {
             panic!()
@@ -306,6 +333,140 @@ mod tests {
         );
         assert!(parse(&["start", "work", "tool.exe"]).is_err());
         assert!(parse(&["start", "work", "--"]).is_err());
+    }
+
+    #[test]
+    fn direct_rejects_manager_routes_and_inconsistent_options() {
+        for args in [
+            &["--service", "default", "direct", "list"][..],
+            &["direct", "info", "work", "--device", "phone"],
+            &["--ssh", "host", "direct", "list", "--device", "phone"],
+            &["direct", "list", "--ssh-config", "config"],
+            &["direct", "list", "--remote", "reconsole.exe"],
+            &["direct", "attach", "work", "--json"],
+            &["direct", "list", "--namespace", "bad.name"],
+            &["direct", "list", "--auth", "key"],
+            &[
+                "direct",
+                "info",
+                "work",
+                "--auth",
+                "user",
+                "--key-file",
+                "key",
+            ],
+            &["direct", "attach", "work", "--auth", "other"],
+            &["direct", "list", "--namespace", "one", "--namespace", "two"],
+            &["direct", "start", "work", "--cols", "80", "--", "cmd.exe"],
+            &[
+                "direct",
+                "start",
+                "work",
+                "--history",
+                "65MiB",
+                "--",
+                "cmd.exe",
+            ],
+            &["direct", "start", "work", "--", ""],
+            &["direct", "start", "work", "cmd.exe"],
+            &[
+                "direct",
+                "attach",
+                "work",
+                "--size-policy",
+                "preserve",
+                "--cols",
+                "80",
+                "--rows",
+                "25",
+            ],
+            &["direct", "attach", "work", "--size-policy", "unknown"],
+            &["direct", "resize", "work", "80", "301"],
+            &["direct", "history", "work", "--limit", "0"],
+            &["direct", "snapshot", "work", "--limit", "8KiB"],
+            &["direct", "history", "work", "--format", "lines"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn direct_accepts_local_commands_and_forwards_program_arguments() {
+        for args in [
+            &["direct", "list", "--namespace", "mine", "--key-file", "key"][..],
+            &["direct", "info", "work", "--auth", "user"],
+            &["direct", "attach", "work", "--size-policy", "preserve"],
+            &["direct", "attach", "work", "--rows", "24", "--cols", "80"],
+            &[
+                "direct",
+                "resize",
+                "work",
+                "--namespace",
+                "my",
+                "--key-file",
+                "file",
+                "80",
+                "24",
+            ],
+            &[
+                "direct", "history", "work", "--format", "json", "--limit", "1KiB",
+            ],
+            &["direct", "snapshot", "work", "--format", "text"],
+            &["direct", "detach", "work"],
+            &[
+                "direct",
+                "kill",
+                "work",
+                "--key-file",
+                "file",
+                "--auth",
+                "key",
+            ],
+        ] {
+            parse(args).unwrap();
+        }
+        let cli = parse(&[
+            "direct",
+            "start",
+            "work",
+            "--history",
+            "2KiB",
+            "--",
+            "tool.exe",
+            "--namespace",
+            "mine",
+            "--auth",
+            "user",
+            "--ssh",
+            "host",
+            "--json",
+            "",
+            "--",
+        ])
+        .unwrap();
+        let Command::Direct(crate::direct::Action::Start {
+            command, history, ..
+        }) = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(history, 2048);
+        assert_eq!(
+            command,
+            [
+                "tool.exe",
+                "--namespace",
+                "mine",
+                "--auth",
+                "user",
+                "--ssh",
+                "host",
+                "--json",
+                "",
+                "--"
+            ]
+            .map(std::ffi::OsString::from)
+        );
     }
 
     #[test]

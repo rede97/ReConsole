@@ -1,0 +1,21 @@
+[package]
+name = "reconsole-tty-unix"
+version.workspace = true
+edition.workspace = true
+description = "Standalone Linux PTY host for the ReConsole terminal protocol"
+publish = false
+
+[[bin]]
+name = "reconsole-pty"
+path = "src/main.rs"
+bench = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reconsole-tty = { workspace = true, features = ["unix"] }
+serde_json.workspace = true
+libc.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+reconsole.workspace = true

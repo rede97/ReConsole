@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+      SDK_RUN: ${{ vars.OPENCONSOLE_CORE_SDK_RUN }}
     defaults:
       run:
         shell: bash
@@ -38,18 +39,45 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update --force-non-host
           rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
           cargo fmt --check
+          cargo fmt --manifest-path hosts/Cargo.toml --all --check
           cargo check --release --locked -p reconsole-service -p reconsole-login
           cargo build --release --locked -p reconsole-service -p reconsole-login
       - name: Test SDK, service, login manager and protocols
         run: cargo test --release --locked -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-login -p reconsole-protocol
-      - name: Package portable ZIP and per-user installer
-        run: bash packaging/windows/package.sh ${{ matrix.arch }}
+      - name: Verify older v1 sessions against the pinned release
+        run: |
+          bash packaging/windows/legacy-host.sh ${{ matrix.arch }}
+          export RECONSOLE_TEST_HOST="$GITHUB_WORKSPACE/target/legacy-host/OpenConsole.exe"
+          cargo test --release --locked -p reconsole --test smoke -- --ignored --nocapture
+      - name: Require an explicit Core SDK for releases
+        if: startsWith(github.ref, 'refs/tags/v') && env.SDK_RUN == ''
+        run: |
+          echo 'Set OPENCONSOLE_CORE_SDK_RUN to a trusted openconsole-rs Windows workflow run' >&2
+          exit 1
+      - name: Download the pinned binary SDK for the host only
+        if: env.SDK_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: core-sdk-${{ matrix.arch }}
+          repository: rede97/openconsole-rs
+          run-id: ${{ env.SDK_RUN }}
+          github-token: ${{ github.token }}
+          path: target/core-sdk
+      - name: Package and test the current persistent host
+        if: env.SDK_RUN != ''
+        run: |
+          bash target/core-sdk/configure-core.sh
+          bash packaging/windows/package.sh ${{ matrix.arch }}
+          cp target/release/reconsole.exe hosts/target/release/
+          cargo --config target/core-sdk/core.toml test --manifest-path hosts/Cargo.toml --release --locked -p reconsole-tty-windows
       - name: Reattach to the packaged host from a new SDK process
+        if: env.SDK_RUN != ''
         run: |
           "${SYSTEMROOT:-$SystemRoot}/System32/tar.exe" -xf "target/dist/reconsole-tty-windows-${{ matrix.arch }}.zip" -C target/dist OpenConsole.exe
           export RECONSOLE_TEST_HOST="$GITHUB_WORKSPACE/target/dist/OpenConsole.exe"
           cargo test --release --locked -p reconsole --test smoke -- --ignored --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.SDK_RUN != ''
         with:
           name: windows-${{ matrix.arch }}
           path: |
@@ -59,25 +87,28 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  linux:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/linux.yml
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: windows-*
           merge-multiple: true
       - name: Publish both architectures and their checksums
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(reconsole-windows-{x64,arm64}.zip reconsole-tty-windows-{x64,arm64}.zip reconsole-setup-{x64,arm64}.exe)
+          files=(reconsole-windows-{x64,arm64}.zip reconsole-tty-windows-{x64,arm64}.zip reconsole-setup-{x64,arm64}.exe reconsole-tty-unix-linux-x64.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ReConsole $GITHUB_REF_NAME" --generate-notes \
-            --notes 'Choose the per-user installer, portable ZIP, or standalone reconsole-tty-windows host for an embedded SDK application. Each includes OpenConsole.exe from openconsole-rs v0.1.0.' \
+            --notes 'Windows: per-user installer, portable ZIP or standalone persistent OpenConsole.exe. Linux x64: extract the standalone reconsole-pty host next to your app. Do not replace system files.' \
             "${files[@]}" SHA256SUMS

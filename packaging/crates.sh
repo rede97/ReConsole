@@ -3,15 +3,14 @@
 # the same batch, then upload dependencies before their consumers.
 set -euo pipefail
 
-deps=(reconsole-tty reconsole-protocol reconsole-platform-windows reconsole-tty-windows reconsole-tty-unix)
+deps=(reconsole-tty reconsole-protocol reconsole-platform-windows)
 crates=("${deps[@]}" reconsole)
 args=(--registry crates-io --locked)
 case "$*" in
     ''|dry-run) args+=(--dry-run) ;;
     'dry-run --allow-dirty') args+=(--dry-run --allow-dirty) ;;
     publish-deps|publish-sdk|publish)
-        # crates.io allows a burst of five new names. First releases are
-        # deliberately two separate operations; subsequent versions fit one batch.
+        # Maintainers can also publish dependencies and SDK separately.
         case "$1" in
             publish-deps) crates=("${deps[@]}") ;;
             publish-sdk) crates=(reconsole) ;;

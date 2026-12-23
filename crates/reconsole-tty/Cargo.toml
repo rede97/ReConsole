@@ -12,6 +12,12 @@ documentation = "https://docs.rs/reconsole-tty"
 keywords = ["terminal", "pty", "ipc", "protocol", "openconsole"]
 categories = ["command-line-interface", "encoding"]
 
+[features]
+unix = ["dep:rustix"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["net", "process"], optional = true }
+
 [dependencies]
 getrandom = "0.4"
 hmac = "0.13"

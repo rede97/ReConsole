@@ -1,4 +1,5 @@
 /artifacts/
 /obj/
 /target/
+/hosts/target/
 *.rckey

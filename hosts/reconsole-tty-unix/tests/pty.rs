@@ -1,7 +1,8 @@
 #![cfg(target_os = "linux")]
 
+use reconsole::unix::LinuxBackend;
+use reconsole_tty::unix::{Channel, Namespace};
 use reconsole_tty::{SessionBackend, Terminal};
-use reconsole_tty_unix::LinuxBackend;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
@@ -128,6 +129,20 @@ fn manager(stage: &str) -> io::Result<()> {
         backend.info(SESSION).unwrap_err().kind(),
         ErrorKind::NotFound
     );
+
+    // Reuse the forgotten name. A natural shell exit must also close both
+    // listeners and unlock the credential without a terminate request.
+    start("/bin/sh", 0)?;
+    let scope = Namespace::new("smoke")?;
+    let inode = fs::metadata(&key)?.ino();
+    let terminal = backend.attach(SESSION, None)?;
+    terminal.input(b"exit\n")?;
+    until(|| matches!(backend.info(SESSION), Ok(None)));
+    for channel in [Channel::Control, Channel::Vt] {
+        assert!(!scope.socket(inode, channel).try_exists()?);
+    }
+    backend.forget(SESSION)?;
+    assert!(!backend.has_credential(SESSION)?);
     Ok(())
 }
 

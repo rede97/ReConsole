@@ -3,13 +3,12 @@ resolver = "3"
 members = [
     "crates/reconsole",
     "crates/reconsole-tty",
-    "crates/reconsole-tty-windows",
-    "crates/reconsole-tty-unix",
     "crates/reconsole-protocol",
     "crates/reconsole-platform-windows",
     "crates/reconsole-service",
     "crates/reconsole-login",
 ]
+exclude = ["hosts"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,8 +21,6 @@ include = ["Cargo.toml", "README.md", "src/**", "tests/**"]
 [workspace.dependencies]
 reconsole = { path = "crates/reconsole", version = "0.1.0" }
 reconsole-tty = { path = "crates/reconsole-tty", version = "0.1.0" }
-reconsole-tty-windows = { path = "crates/reconsole-tty-windows", version = "0.1.0" }
-reconsole-tty-unix = { path = "crates/reconsole-tty-unix", version = "0.1.0" }
 reconsole-protocol = { path = "crates/reconsole-protocol", version = "0.1.0" }
 reconsole-platform-windows = { path = "crates/reconsole-platform-windows", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }

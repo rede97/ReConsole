@@ -50,7 +50,7 @@ Cargo builds the library, not the adjacent host. Install the host in a trusted d
 | Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT and native screen snapshot. Paged history and activity require negotiated extensions. |
 | Linux (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
 
-Use the Windows `reconsole-tty-windows-{x64,arm64}.zip` from [ReConsole Releases](https://github.com/rede97/ReConsole/releases). The persistent host from [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) is also compatible. The standard headless ConPTY host is not. Never replace a system executable. On Linux see [host installation](https://docs.rs/reconsole-tty-unix).
+Use `reconsole-tty-windows-{x64,arm64}.zip` or `reconsole-tty-unix-linux-x64.tar.gz` from [ReConsole Releases](https://github.com/rede97/ReConsole/releases). For source builds see the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) and [Linux](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) hosts. These names denote executables, not SDK dependencies. The persistent host from [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
 
 The original v0.1.0 host does not advertise paged history or activity. Build the current persistent extension to use those features. An enabled history budget alone does not imply that paging is available.
 

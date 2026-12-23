@@ -1,6 +1,6 @@
-use crate::local::{Namespace, TIMEOUT, Timed, peer};
 use crate::pty::Pty;
-use reconsole_tty::{CHUNK_LIMIT, authenticate_server, read_request, write_reply};
+use reconsole_tty::unix::{Channel, Namespace, TIMEOUT, Timed, peer};
+use reconsole_tty::{CHUNK_LIMIT, authenticate_server, read_server_request, write_reply};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -114,8 +114,8 @@ impl Host {
         let name = args.next().ok_or(ErrorKind::InvalidInput)?;
         let reg = Registration::create(scope.key_path(&name)?)?;
         let inode = reg.file.metadata()?.ino();
-        let ctl = Listener::bind(scope.socket(inode, "ctl"))?;
-        let vt = Listener::bind(scope.socket(inode, "vt"))?;
+        let ctl = Listener::bind(scope.socket(inode, Channel::Control))?;
+        let vt = Listener::bind(scope.socket(inode, Channel::Vt))?;
         let pty = Pty::spawn(args)?;
         Ok(Self {
             scope,
@@ -133,8 +133,8 @@ impl Host {
 
     fn info(&self) -> Value {
         json!({
-            "pid":process::id(), "owner":self.scope.owner, "auth":"key",
-            "name":self.name, "namespace":self.scope.name,
+            "pid":process::id(), "owner":self.scope.owner(), "auth":"key",
+            "name":self.name, "namespace":self.scope.name(),
             "attached":self.active.is_some(),
             "cols":self.pty.cols, "rows":self.pty.rows
         })
@@ -149,12 +149,9 @@ impl Host {
     fn control(&mut self) -> io::Result<()> {
         let (stream, pid) = self.ctl.accept(None, &self.reg.key)?;
         let mut io = Timed::new(&stream, Duration::from_secs(1));
-        let mut req = match read_request(&mut io) {
+        let mut req = match read_server_request(&mut io) {
             Ok(req) => req,
-            Err(e) if e.kind() == ErrorKind::InvalidInput => {
-                return write_reply(&mut io, &Value::Null, Err((-32602, "invalid parameters")));
-            }
-            Err(e) => return Err(e),
+            Err((id, code, message)) => return write_reply(&mut io, &id, Err((code, message))),
         };
         let id = &req["id"];
         let params = &req["params"];
@@ -358,6 +355,7 @@ pub fn run() -> io::Result<()> {
         }
     };
     write_reply(&mut io, &id, Ok(&host.info()))?;
+    io.begin_proof();
     authenticate_server(
         &mut io,
         host.reg.path.as_os_str().as_encoded_bytes(),

@@ -1,0 +1,28 @@
+[package]
+name = "reconsole-tty-windows"
+description = "Persistent OpenConsole.exe implementing the ReConsole terminal protocol"
+publish = false
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "OpenConsole"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+reconsole-tty.workspace = true
+reconsole-platform-windows.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
+getrandom.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
