@@ -12,7 +12,7 @@ const STYLES: Styles = Styles::styled()
 #[derive(Parser)]
 #[command(name = "reconsole", version, styles = STYLES,
     about = "Run interactive programs in the background and reconnect to the same session.",
-    after_help = "Quick start:\n  reconsole service start\n  reconsole start work -- cmd.exe /d /q\n  reconsole attach work\n  reconsole dashboard\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.")]
+    after_help = "Quick start:\n  reconsole service start\n  reconsole run -it --name work -- cmd.exe /d /q\n  reconsole ps\n  reconsole attach work\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -44,13 +44,22 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Start a program in a new background session
+    /// Create a session in the background (-d) or attach immediately (-it)
     #[command(
-        after_help = "Examples:\n  reconsole start work -- cmd.exe /d /q\n  reconsole start agent --history 1MiB -- omp.exe\n\nEverything after -- goes to the program. Arguments are recorded; do not put secrets there."
+        after_help = "Examples:\n  reconsole run -it --name work -- cmd.exe /d /q\n  reconsole run -d --name agent --history 1MiB -- omp.exe\n\nEverything after -- goes to the program. Arguments are recorded; do not put secrets there."
     )]
-    Start {
+    Run {
+        /// Run in the background without attaching
+        #[arg(short, long, required_unless_present = "interactive", conflicts_with_all = ["interactive", "tty"])]
+        detach: bool,
+        /// Forward interactive input (use with -t)
+        #[arg(short, long, requires = "tty")]
+        interactive: bool,
+        /// Connect the terminal to this window (use with -i)
+        #[arg(short, long, requires = "interactive")]
+        tty: bool,
         /// Session name (1-64 letters, digits, '-' or '_')
-        #[arg(value_parser = name)]
+        #[arg(long, value_parser = name)]
         name: String,
         /// Working directory (use an absolute path on remote hosts)
         #[arg(long, value_name = "DIR")]
@@ -62,17 +71,35 @@ pub enum Command {
         #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
         command: Vec<String>,
     },
-    /// List sessions and their connection state
-    List,
-    /// Browse live sessions and press Enter to attach
+    /// Start an exited session from its saved settings without attaching
     #[command(
-        after_help = "Up/Down  Select     Enter  Attach     Ctrl+]  Return     F  Alerts     Q  Quit"
+        name = "start",
+        visible_alias = "restart",
+        after_help = "Never stops a running program. Use 'run' to create a new session, or 'open' to restart and attach. Paired devices need manage access."
     )]
-    Dashboard(Scope),
-    /// Connect to a session; Ctrl+] detaches without stopping it
+    Restart(Session),
+    /// List running sessions, or all registrations with -a
+    Ps {
+        /// Include exited and unavailable sessions
+        #[arg(short, long)]
+        all: bool,
+        /// Print only session names, one per line
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// List all sessions, including exited and unavailable ones
+    List,
+    /// Connect to a running session; Ctrl+] detaches without stopping it
     Attach(Session),
+    /// Attach to a running session or restart an exited one and attach
+    #[command(
+        after_help = "Uses the saved launch settings. Ctrl+] detaches without stopping the program. Paired devices need manage access, even for a running session; use 'attach' with control access."
+    )]
+    Open(Session),
     /// Show the program, host and recent activity
     Info(Session),
+    /// Show a session's full metadata as JSON
+    Inspect(Session),
     /// Read the current screen without taking control
     Snapshot(Session),
     /// Stream status changes as JSON Lines; Ctrl+C stops watching
@@ -93,6 +120,7 @@ pub enum Command {
     /// Terminate a session and its programs
     Stop(Session),
     /// Remove the record and key of an exited session
+    #[command(visible_alias = "rm")]
     Forget(Session),
     /// Work directly with a local Windows host, without a service or registry
     #[command(
@@ -103,7 +131,7 @@ pub enum Command {
     /// Start, stop or inspect the local session manager
     #[command(
         subcommand,
-        after_help = "For Windows sign-in and automatic recovery, use reconsole-login."
+        after_help = "For Windows sign-in and automatic recovery, use the adjacent luncher.exe."
     )]
     Service(Service),
     /// Invite a device or request pairing
@@ -132,7 +160,7 @@ pub struct Session {
 
 #[derive(Args)]
 pub struct Scope {
-    /// Limit the view to one session (required for scoped devices)
+    /// Watch one session (required for scoped devices)
     #[arg(value_parser = name)]
     pub name: Option<String>,
 }
@@ -165,10 +193,10 @@ pub struct Pair {
     /// Restrict the invitation to a single session
     #[arg(long, value_name = "NAME", value_parser = name)]
     pub session: Option<String>,
-    /// Allow interaction and resizing in addition to viewing
+    /// Allow attaching, detaching and resizing running sessions
     #[arg(long, conflicts_with = "manage")]
     pub control: bool,
-    /// Also allow creating, stopping and forgetting sessions
+    /// Also allow start, restart, open, stop and forget
     #[arg(long)]
     pub manage: bool,
 }
@@ -224,6 +252,18 @@ impl Cli {
         self.service.as_deref().unwrap_or("default")
     }
 
+    pub fn connection_args(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("--service", self.service.as_deref()),
+            ("--ssh", self.ssh.as_deref()),
+            ("--remote", self.remote.as_deref()),
+            ("--ssh-config", self.ssh_config.as_deref()),
+            ("--device", self.device.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(flag, value)| value.map(|v| (flag, v)))
+    }
+
     pub fn validate(&self) -> Result<(), clap::Error> {
         use Command::*;
         if let Direct(action) = &self.command {
@@ -271,10 +311,11 @@ impl Cli {
             Pair(_) if self.device.is_some() && !enrolling => {
                 "only 'pair request' takes --device; create or cancel invitations locally"
             }
-            Attach(_) | Dashboard(_) | Bridge { .. } if self.json => {
+            Ps { quiet: true, .. } if self.json => "--quiet prints names only; omit --json",
+            Attach(_) | Open(_) | Bridge { .. } | Run { detach: false, .. } if self.json => {
                 "--json cannot be used with an interactive or binary stream"
             }
-            Start { command, .. } if command[0].is_empty() => {
+            Run { command, .. } if command[0].is_empty() => {
                 "provide a non-empty program name after --"
             }
             _ => return Ok(()),
@@ -294,11 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn start_preserves_application_flags_and_empty_arguments() {
+    fn run_preserves_application_flags_and_empty_arguments() {
         let cli = parse(&[
             "--service",
             "Dev",
-            "start",
+            "run",
+            "-d",
+            "--name",
             "work",
             "--history",
             "1MiB",
@@ -315,7 +358,7 @@ mod tests {
         .unwrap();
         assert_eq!(cli.service(), "dev");
         assert!(!cli.json);
-        let Command::Start { command, .. } = cli.command else {
+        let Command::Run { command, .. } = cli.command else {
             panic!()
         };
         assert_eq!(
@@ -331,8 +374,39 @@ mod tests {
                 "--"
             ]
         );
-        assert!(parse(&["start", "work", "tool.exe"]).is_err());
-        assert!(parse(&["start", "work", "--"]).is_err());
+        assert!(parse(&["run", "-d", "--name", "work", "tool.exe"]).is_err());
+        assert!(parse(&["run", "-d", "--name", "work", "--"]).is_err());
+    }
+
+    #[test]
+    fn run_requires_one_mode_and_never_mixes_json_with_terminal_bytes() {
+        for mode in ["-d", "-it", "-ti", "-i", "-t", "-dit"] {
+            let args = ["run", mode, "--name", "work", "--", "cmd.exe"];
+            assert_eq!(parse(&args).is_ok(), matches!(mode, "-d" | "-it" | "-ti"));
+        }
+        for args in [
+            &["run", "--name", "work", "--", "cmd.exe"][..],
+            &["run", "-d", "--", "cmd.exe"],
+            &["--json", "run", "-it", "--name", "work", "--", "cmd.exe"],
+            &["run", "-it", "--name", "work", "--json", "--", "cmd.exe"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        parse(&["--json", "run", "-d", "--name", "work", "--", "cmd.exe"]).unwrap();
+    }
+
+    #[test]
+    fn reopening_uses_only_the_registered_name_and_open_owns_stdout() {
+        for op in ["start", "restart", "open"] {
+            assert!(parse(&[op, "work", "--", "other.exe"]).is_err());
+            assert!(parse(&[op, "work", "--cwd", "D:/"]).is_err());
+            assert!(parse(&[op, "bad.name"]).is_err());
+            assert!(parse(&["--ssh", "host", op, "work"]).is_err());
+            parse(&["--ssh", "host", "--device", "key", op, "work"]).unwrap();
+        }
+        assert!(parse(&["open", "work", "--json"]).is_err());
+        let cli = parse(&["--json", "restart", "Work"]).unwrap();
+        assert!(matches!(cli.command, Command::Restart(s) if s.name == "work"));
     }
 
     #[test]
@@ -479,7 +553,8 @@ mod tests {
             &["--ssh", "host", "list"],
             &["list", "--remote", "C:/reconsole.exe"],
             &["--device", "key", "bridge", "dev"],
-            &["dashboard", "--json"],
+            &["ps", "-q", "--json"],
+            &["--json", "ps", "-aq"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
@@ -530,7 +605,17 @@ mod tests {
             ("4MB", false),
         ] {
             assert_eq!(
-                parse(&["start", "a", "--history", budget, "--", "cmd.exe"]).is_ok(),
+                parse(&[
+                    "run",
+                    "-d",
+                    "--name",
+                    "a",
+                    "--history",
+                    budget,
+                    "--",
+                    "cmd.exe"
+                ])
+                .is_ok(),
                 ok
             );
         }

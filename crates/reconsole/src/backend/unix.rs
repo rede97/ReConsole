@@ -94,6 +94,7 @@ impl UnixBackend {
             || meta.uid() != unsafe { libc::geteuid() }
             || meta.nlink() != 1
             || meta.mode() & 0o777 != 0o600
+            || meta.len() != 4 + 32
         {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -127,6 +128,55 @@ impl UnixBackend {
     fn session(&self, name: &str) -> io::Result<Session> {
         self.live(name)?
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "session exited"))
+    }
+
+    // Keep the exclusive lock until the old inode has been unlinked or
+    // retired. A killed host may have left this generation's sockets behind.
+    fn retired(&self, name: &str) -> io::Result<File> {
+        let (file, inode) = self.credential(name)?;
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "session is still running",
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+            Ok(()) => {}
+        }
+        if file.metadata()?.nlink() != 1 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        for channel in [Channel::Control, Channel::Vt] {
+            if let Err(e) = fs::remove_file(self.scope.socket(inode, channel))
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn restart(
+        &self,
+        name: &str,
+        cwd: &Path,
+        args: &[&str],
+        history: usize,
+    ) -> io::Result<()> {
+        let path = self.scope.key_path(name)?;
+        let previous = path.with_extension("rckey.previous");
+        let _retired = self.retired(name)?;
+        // The Unix host exclusively creates and locks a fresh inode. Keep
+        // the old one for rollback until the startup handshake completes.
+        fs::rename(&path, &previous)?;
+        let result = self.start(name, cwd, args, history);
+        if result.is_err() && !self.has_credential(name)? {
+            fs::rename(previous, path)?;
+        } else {
+            fs::remove_file(previous)?;
+        }
+        result
     }
 }
 
@@ -271,29 +321,7 @@ impl SessionBackend for UnixBackend {
     }
 
     fn forget(&self, name: &str) -> io::Result<()> {
-        let (file, inode) = self.credential(name)?;
-        match file.try_lock() {
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    ErrorKind::WouldBlock,
-                    "session is still running",
-                ));
-            }
-            Err(TryLockError::Error(e)) => return Err(e),
-            Ok(()) => {}
-        }
-        if file.metadata()?.nlink() != 1 {
-            return Err(ErrorKind::NotFound.into());
-        }
-        // A killed host can leave socket nodes. Only remove this generation's
-        // endpoints while holding its exclusive lock, never during start.
-        for channel in [Channel::Control, Channel::Vt] {
-            if let Err(e) = fs::remove_file(self.scope.socket(inode, channel))
-                && e.kind() != ErrorKind::NotFound
-            {
-                return Err(e);
-            }
-        }
+        let _retired = self.retired(name)?;
         fs::remove_file(self.scope.key_path(name)?)
     }
 

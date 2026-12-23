@@ -1,5 +1,5 @@
 ﻿#define SetupKey "Software\ReConsole\Installer"
-#define LoginHash GetSHA256OfFile(SourceDir + "\reconsole-login.exe")
+#define LauncherHash GetSHA256OfFile(SourceDir + "\luncher.exe")
 #if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
   #define Chinese
 #endif
@@ -8,6 +8,8 @@
 AppId=ReConsole
 AppName=ReConsole
 AppVersion={#Version}
+SetupIconFile=..\..\assets\reconsole.ico
+UninstallDisplayIcon={app}\reconsole.exe
 DefaultDirName={localappdata}\Programs\ReConsole
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -42,10 +44,10 @@ StartNow=Start the manager now
 AllowSSH=Allow paired devices to connect over SSH
 EmptyDir=Choose an empty folder. Setup cannot take over an existing deployment.
 WrongDir=Upgrade ReConsole in its installed folder. Uninstall it first to change folders.
-BadLogin=Cannot verify reconsole-login.exe. Restore it from the matching release and retry.
+BadLauncher=Cannot verify the installed launcher. Restore it from the matching release and retry.
 HostBusy=OpenConsole.exe is in use or cannot be updated. Finish your sessions before retrying. Detaching does not end a session.
 ClientBusy=Close ReConsole clients and stop other instances using this installation, then retry.
-LoginError=reconsole-login.exe %1 failed (code %2).
+LauncherError=ReConsole launcher %1 failed (code %2).
 PathError=Could not safely update your PATH. Check the user environment settings and installation path.
 SetupError=ReConsole configuration incomplete
 #ifdef Chinese
@@ -55,10 +57,10 @@ chinesesimplified.StartNow=安装完成后立即启动管理服务
 chinesesimplified.AllowSSH=允许已配对的设备通过 SSH 访问
 chinesesimplified.EmptyDir=请选择空目录。安装程序不会接管现有部署。
 chinesesimplified.WrongDir=请在原安装目录升级 ReConsole。如需更换目录，请先卸载。
-chinesesimplified.BadLogin=无法验证 reconsole-login.exe。请从对应版本的发布包恢复该文件后重试。
+chinesesimplified.BadLauncher=无法验证已安装的启动器。请从对应版本的发布包恢复该文件后重试。
 chinesesimplified.HostBusy=OpenConsole.exe 正在使用中或无法更新。请在会话结束后重试。分离不会结束会话。
 chinesesimplified.ClientBusy=请关闭 ReConsole 客户端，并停止使用此安装目录的其他服务实例后重试。
-chinesesimplified.LoginError=reconsole-login.exe %1 失败（错误码 %2）。
+chinesesimplified.LauncherError=ReConsole 启动器 %1 失败（错误码 %2）。
 chinesesimplified.PathError=无法安全更新当前用户的 PATH。请检查用户环境变量和安装路径。
 chinesesimplified.SetupError=ReConsole 配置未完成
 #endif
@@ -71,21 +73,24 @@ Name: "allowssh"; Description: "{cm:AllowSSH}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\reconsole.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\reconsole-login.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\luncher.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\assets\banner.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE-Microsoft-Terminal"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
 Root: HKCU; Subkey: "Software\ReConsole"; Flags: uninsdeletekeyifempty
 Root: HKCU; Subkey: "{#SetupKey}"; ValueName: "Directory"; ValueType: string; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "{#SetupKey}"; ValueName: "LoginHash"; ValueType: string; ValueData: "{#LoginHash}"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "{#SetupKey}"; ValueName: "LauncherHash"; ValueType: string; ValueData: "{#LauncherHash}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "{#SetupKey}"; ValueName: "Configured"; ValueType: dword; ValueData: "0"; Flags: createvalueifdoesntexist uninsdeletevalue
 Root: HKCU; Subkey: "{#SetupKey}"; ValueName: "PathOwnership"; ValueType: dword; ValueData: "0"; Flags: createvalueifdoesntexist uninsdeletevalue
 
 [Code]
 const
   InstallerKey = '{#SetupKey}';
+  Launcher = 'luncher.exe';
+  LegacyLogin = 'reconsole-login.exe';
   PathAppended = 1;
   PathCreated = 2;
   RegString = 1;
@@ -96,6 +101,8 @@ const
 
 var
   ConfigurationError: String;
+  LegacyHash: String;
+  LegacyDisabled: Boolean;
 
 function RegGetValueType(Key: Integer; Subkey, Name: String; Flags: Cardinal;
   var ValueType: Cardinal; Data, Size: Integer): Integer;
@@ -161,22 +168,36 @@ begin
     RaiseException(CustomMessage('PathError'));
 end;
 
-procedure Login(const Arguments: String);
+procedure RunLauncher(const FileName, Arguments: String);
 var
   ExitCode: Integer;
 begin
-  Log('Running reconsole-login.exe ' + Arguments);
-  if not Exec(ExpandConstant('{app}\reconsole-login.exe'), Arguments,
+  Log('Running ' + FileName + ' ' + Arguments);
+  if not Exec(ExpandConstant('{app}\') + FileName, Arguments,
               ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
     RaiseException(SysErrorMessage(ExitCode));
   if ExitCode <> 0 then
-    RaiseException(FmtMessage(CustomMessage('LoginError'), [Arguments, IntToStr(ExitCode)]));
+    RaiseException(FmtMessage(CustomMessage('LauncherError'), [Arguments, IntToStr(ExitCode)]));
 end;
 
-procedure VerifyLogin(const ExpectedHash: String);
+procedure VerifyLauncher(const FileName, ExpectedHash: String);
 begin
-  if not SameText(GetSHA256OfFile(ExpandConstant('{app}\reconsole-login.exe')), ExpectedHash) then
-    RaiseException(CustomMessage('BadLogin'));
+  if not SameText(GetSHA256OfFile(ExpandConstant('{app}\') + FileName), ExpectedHash) then
+    RaiseException(CustomMessage('BadLauncher'));
+end;
+
+{ Only the verified old helper knows which scheduled task belongs to this installation. }
+function OldStartupDisabled: Boolean;
+var
+  Output: TExecOutput;
+  Code: Integer;
+begin
+  if not ExecAndCaptureOutput(ExpandConstant('{app}\') + LegacyLogin, 'status',
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then
+    RaiseException(SysErrorMessage(Code));
+  if (Code <> 0) or Output.Error or (GetArrayLength(Output.StdOut) <> 1) then
+    RaiseException(CustomMessage('BadLauncher'));
+  Result := Pos('"enabled":true', Output.StdOut[0]) = 0;
 end;
 
 procedure CheckIdle(const Name, MessageId: String);
@@ -205,21 +226,33 @@ begin
      not SameText(Directory, ExpandConstant('{app}')) then
     RaiseException(CustomMessage('WrongDir'));
   if not RegQueryDWordValue(HKCU, InstallerKey, 'Configured', Configured) then
-    RaiseException(CustomMessage('BadLogin'));
+    RaiseException(CustomMessage('BadLauncher'));
 
   { Refuse a busy host before disturbing the manager, then check again after stop. }
   CheckIdle('OpenConsole.exe', 'HostBusy');
+  LegacyHash := '';
+  if RegQueryStringValue(HKCU, InstallerKey, 'LoginHash', LegacyHash) then begin
+    VerifyLauncher(LegacyLogin, LegacyHash);
+    if Configured <> 0 then begin
+      LegacyDisabled := OldStartupDisabled;
+      RunLauncher(LegacyLogin, 'stop');
+    end;
+    CheckIdle(LegacyLogin, 'ClientBusy');
+  end;
   if Configured <> 0 then begin
-    if not RegQueryStringValue(HKCU, InstallerKey, 'LoginHash', Hash) then
-      RaiseException(CustomMessage('BadLogin'));
-    VerifyLogin(Hash);
-    Login('stop');
+    if RegQueryStringValue(HKCU, InstallerKey, 'LauncherHash', Hash) then begin
+      VerifyLauncher(Launcher, Hash);
+      RunLauncher(Launcher, 'stop');
+    end else if LegacyHash = '' then
+      RaiseException(CustomMessage('BadLauncher'));
     CheckIdle('OpenConsole.exe', 'HostBusy');
   end;
   CheckIdle('reconsole.exe', 'ClientBusy');
-  CheckIdle('reconsole-login.exe', 'ClientBusy');
-  { A failed first registration must not remove another deployment's task. }
-  if Removing and (Configured <> 0) then Login('uninstall');
+  CheckIdle(Launcher, 'ClientBusy');
+  if Removing and (Configured <> 0) then begin
+    RunLauncher(Launcher, 'uninstall');
+    RunLauncher(Launcher, 'ssh-disable');
+  end;
 end;
 
 procedure RequireEmptyDirectory;
@@ -259,15 +292,22 @@ var
 begin
   if CurStep <> ssPostInstall then exit;
   try
-    VerifyLogin('{#LoginHash}');
+    VerifyLauncher(Launcher, '{#LauncherHash}');
     Arguments := 'install';
     if WizardIsTaskSelected('allowssh') then Arguments := Arguments + ' --allow-ssh';
-    if not WizardIsTaskSelected('autostart') then Arguments := Arguments + ' --disabled';
-    Login(Arguments);
+    if LegacyDisabled or not WizardIsTaskSelected('autostart') then Arguments := Arguments + ' --disabled';
+    RunLauncher(Launcher, Arguments);
     if not RegWriteDWordValue(HKCU, InstallerKey, 'Configured', 1) then
       RaiseException(CustomMessage('SetupError'));
+    if LegacyHash <> '' then begin
+      VerifyLauncher(LegacyLogin, LegacyHash);
+      RunLauncher(LegacyLogin, 'uninstall');
+      if not DeleteFile(ExpandConstant('{app}\') + LegacyLogin) then
+        RaiseException(CustomMessage('ClientBusy'));
+      RegDeleteValue(HKCU, InstallerKey, 'LoginHash');
+    end;
     UpdatePath(WizardIsTaskSelected('addpath'));
-    if WizardIsTaskSelected('startnow') then Login('start');
+    if WizardIsTaskSelected('startnow') then RunLauncher(Launcher, 'start');
   except
     { Files and the uninstaller are committed at this point. Report partial failure. }
     ConfigurationError := GetExceptionMessage;

@@ -1,19 +1,22 @@
 [package]
-name = "reconsole-login"
+name = "reconsole-launcher"
 version.workspace = true
 edition.workspace = true
 publish = false
+build = "../../packaging/windows/resources.rs"
+
+[build-dependencies]
+winresource.workspace = true
+
+[[bin]]
+name = "luncher"
+path = "src/main.rs"
 
 [dependencies]
 reconsole-protocol.workspace = true
 reconsole-platform-windows.workspace = true
 serde_json.workspace = true
-windows = { version = "0.62.2", features = [
-    "Win32_System_Com",
-    "Win32_System_Ole",
-    "Win32_System_TaskScheduler",
-    "Win32_System_Variant",
-] }
+winreg = "0.56"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Console",

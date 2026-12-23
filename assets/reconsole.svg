@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ReConsole">
+  <defs>
+    <linearGradient id="tile" x2="0.35" y2="1">
+      <stop stop-color="#203960"/>
+      <stop offset="1" stop-color="#081329"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0.35" y2="1">
+      <stop stop-color="#54729b"/>
+      <stop offset="1" stop-color="#1e3656"/>
+    </linearGradient>
+    <linearGradient id="loop" x1="0.85" y1="0" x2="0.2" y2="1">
+      <stop stop-color="#a2ffd9"/>
+      <stop offset="0.5" stop-color="#47f6c6"/>
+      <stop offset="1" stop-color="#1ad1e8"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="29" fill="url(#tile)" stroke="url(#edge)" stroke-width="2"/>
+  <path fill="url(#loop)" d="M109 82a6 6 0 0 0-11.1-4.6 37 37 0 1 1-8.5-40.1l-9.8 8.4c-1.6 1.4-1 4 1.1 4.4l28.2 5.4c1.7.3 3.1-.9 3-2.6l-1.4-28.8c-.1-2.1-2.6-3.1-4.2-1.7l-7.8 6.7A49 49 0 1 0 109 82Z"/>
+  <path d="m46 50 15 14-15 14" fill="none" stroke="#f4fcff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="65" y="73" width="21" height="10" rx="4" fill="#a2ffda"/>
+</svg>

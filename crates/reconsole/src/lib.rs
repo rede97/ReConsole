@@ -25,8 +25,10 @@
 //! }
 //! ```
 //!
-//! [`Session::terminate`] requests exit; once [`Status::Exited`] is observed,
-//! [`Session::forget`] removes the registration and makes the name reusable.
+//! [`Session::open`] attaches to a live host or starts a fresh process from
+//! an exited registration. [`Session::attach`] never launches a program.
+//! After exit, [`Session::restart`] relaunches without attaching and
+//! [`Session::forget`] deletes the registration.
 //!
 //! Use [`Session::attach_view`] for a renderer that also understands scrollback
 //! and application activity. [`Session::attach`] always returns unframed VT.
@@ -45,7 +47,7 @@ use backend::Backend;
 pub use backend::unix;
 pub use reconsole_tty::{
     Activity, ActivityKind, Boundary, Capabilities, HistoryLine, HistoryPage, HostInfo, Output,
-    OutputDecoder, Snapshot, StyleRun, parse_history, valid_name,
+    OutputDecoder, Snapshot, StyleRun, parse_history, valid_grid, valid_name,
 };
 use reconsole_tty::{SessionBackend, Terminal as NativeTerminal};
 use registry::{Name, Registry};
@@ -96,7 +98,7 @@ impl Runtime {
     }
 
     /// Look up a registration without starting or attaching. Exited sessions are
-    /// still registered and may be inspected and explicitly forgotten.
+    /// still registered and may be inspected, restarted or forgotten.
     pub fn get(&self, name: &str) -> io::Result<Session> {
         let name = Name::new(name)?;
         self.registry.lookup(&name)?;
@@ -181,6 +183,25 @@ impl SessionBuilder<'_> {
     }
 }
 
+#[derive(Debug)]
+struct SessionExited(String);
+
+impl std::fmt::Display for SessionExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session '{}' has exited", self.0)
+    }
+}
+
+impl std::error::Error for SessionExited {}
+
+/// True only when a registered session operation confirmed that its host
+/// exited. A missing credential or a transport error is not proof of exit.
+pub fn is_session_exited(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<SessionExited>())
+}
+
 /// A handle to a registered name, not a lock on a particular host process.
 /// Do not reuse a handle after forgetting the registration.
 pub struct Session {
@@ -209,9 +230,52 @@ impl Session {
         self.backend().snapshot(self.name())
     }
 
-    /// Acquire the interactive seat at the current size.
+    /// Start a fresh process from the saved program, arguments, working
+    /// directory and history budget. Never stops or attaches to a live host.
+    pub fn restart(&self) -> io::Result<()> {
+        self.runtime.registry.restart(&self.name)
+    }
+
+    /// Attach to this registration, restarting only a confirmed exited host.
+    /// An occupied seat is never taken over. No previous shell state is restored.
+    pub fn open(&self) -> io::Result<Terminal> {
+        self.runtime.registry.open(&self.name, || self.attach())
+    }
+
+    /// Like [`Self::open`], setting the initial terminal grid.
+    pub fn open_sized(&self, cols: u16, rows: u16) -> io::Result<Terminal> {
+        self.runtime
+            .registry
+            .open(&self.name, || self.attach_sized(cols, rows))
+    }
+
+    /// Like [`Self::open`], negotiating display extensions as in [`Self::attach_view`].
+    pub fn open_view(&self, cols: u16, rows: u16) -> io::Result<View> {
+        self.runtime
+            .registry
+            .open(&self.name, || self.attach_view(cols, rows))
+    }
+
+    // A missing endpoint can also mean a missing credential. Probe only on
+    // connection failure, not on the normal attach path.
+    fn connection_error(&self, error: io::Error) -> io::Error {
+        if matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::NotConnected | ErrorKind::BrokenPipe
+        ) && matches!(self.backend().info(self.name()), Ok(None))
+        {
+            io::Error::new(ErrorKind::NotConnected, SessionExited(self.name().into()))
+        } else {
+            error
+        }
+    }
+
+    /// Acquire the interactive seat at the current size. Never restarts a host.
     pub fn attach(&self) -> io::Result<Terminal> {
-        self.backend().attach(self.name(), None).map(Terminal)
+        self.backend()
+            .attach(self.name(), None)
+            .map(Terminal)
+            .map_err(|e| self.connection_error(e))
     }
 
     /// Acquire the interactive seat and set the initial grid in character cells.
@@ -220,6 +284,7 @@ impl Session {
         self.backend()
             .attach(self.name(), Some((cols, rows)))
             .map(Terminal)
+            .map_err(|e| self.connection_error(e))
     }
 
     /// Acquire the interactive seat and request typed display events.
@@ -232,6 +297,7 @@ impl Session {
         self.backend()
             .attach_view(self.name(), cols, rows)
             .map(View::new)
+            .map_err(|e| self.connection_error(e))
     }
 
     /// Set the grid (2–500 columns, 2–300 rows) even when detached.
@@ -242,7 +308,9 @@ impl Session {
 
     /// Disconnect the current interactive client, which may be another process.
     pub fn detach(&self) -> io::Result<()> {
-        self.backend().detach(self.name())
+        self.backend()
+            .detach(self.name())
+            .map_err(|e| self.connection_error(e))
     }
 
     /// Request host termination. This does not forget the registration.

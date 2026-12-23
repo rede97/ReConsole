@@ -13,6 +13,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 pub mod device;
+pub mod watch;
 
 use std::io::{self, Read, Write};
 

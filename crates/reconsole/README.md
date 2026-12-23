@@ -2,6 +2,8 @@
 
 Embed a persistent terminal in a Rust application without running a management service. A separate native host owns each session. Closing the editor drops the interactive stream; reopening the same namespace can reconnect to the original process.
 
+[Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · The SDK uses `reconsole-tty` on every target, enabling its `unix` feature on Linux and macOS. On Windows it also uses `reconsole-platform-windows`. Neither the service nor the host is linked into your application.
+
 ```toml
 [dependencies]
 reconsole = "0.1"
@@ -27,7 +29,11 @@ fn main() -> io::Result<()> {
 }
 ```
 
-An interactive application should keep reading VT bytes, render them, and forward input and resize events. `get_or_start` starts only unregistered names. Inspect `runtime.sessions()` and `session.info()` for existing registrations. To reuse an exited name, call `forget()` after confirming `Status::Exited`. `terminate()` requests shutdown, not deletion.
+An interactive application should keep reading VT bytes, render them, and forward input and resize events. `get_or_start` starts only unregistered names. Inspect `runtime.sessions()` and `session.info()` for existing registrations. `terminate()` requests shutdown, not deletion.
+
+For a known registration, `runtime.get("build")?.open()?` connects to the running host or, after a confirmed exit, launches a new process and connects. `open_sized(cols, rows)` and `open_view(cols, rows)` apply the same policy to sized terminals and display views. They never steal an occupied seat. Use `restart()` to relaunch in the background without attaching; it refuses to stop a live program.
+
+Restart replays the saved program, arguments, original working directory and history budget (zero for older registrations), not shell state or previous scrollback. Only replay commands you intend to execute again. `attach()` and `detach()` never relaunch; `reconsole::is_session_exited(&error)` distinguishes a confirmed exit from a connection or credential failure. Use `forget()` after exit to discard the settings and free the name.
 
 ## Rendering and scrollback
 
@@ -50,7 +56,7 @@ Cargo builds the library, not the adjacent host. Install the host in a trusted d
 | Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT and native screen snapshot. Paged history and activity require negotiated extensions. |
 | Linux and macOS (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
 
-Choose `reconsole-tty-windows-{x64,arm64}.zip` or `reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz` from [ReConsole Releases](https://github.com/rede97/ReConsole/releases). For source builds see the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) and [Unix](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) hosts. These names denote executables, not SDK dependencies. The persistent host from [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
+[ReConsole Releases](https://github.com/rede97/ReConsole/releases) provides `reconsole-windows-{x64,arm64}.zip` for portable Windows deployments and `reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz` for Unix. On Windows deploy `OpenConsole.exe` from the matching ZIP or installation with `LICENSE-Microsoft-Terminal`. For source builds see the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) and [Unix](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) hosts. The older persistent v0.1.0 host is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
 
 Linux releases target glibc 2.17 (CentOS 7 user space). To keep that baseline, link your final application and its native dependencies for the same target, e.g. `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17` or `aarch64-unknown-linux-gnu.2.17`. The SDK alone cannot set your executable's minimum glibc version.
 

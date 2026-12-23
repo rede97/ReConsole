@@ -2,6 +2,8 @@
 
 Windows support for [ReConsole](https://github.com/rede97/ReConsole). This is a low-level library, not a terminal, service installer or remote transport. Application developers normally depend on [reconsole](https://docs.rs/reconsole).
 
+[Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · This crate depends on `reconsole-tty` for the host protocol. Only the `service` feature adds `reconsole-protocol`; the SDK and Windows host do not require that feature.
+
 - `ipc` checks Windows access tokens and executable identity, and provides local overlapped named pipes. A connection from another logon is not an owner request.
 - `host` resolves Windows v1 session names and accepts local terminal connections. A key-protected session authenticates every channel separately.
 - `account` resolves the user's profile, per-instance policy and manager lease. Account settings may cross logons; host capabilities may not.

@@ -6,7 +6,7 @@ The executable owns a single native console. `--persistent NAME` enables local r
 
 ## Build
 
-Most applications need only the [reconsole SDK](../../crates/reconsole/README.md) and a matching host ZIP. Cargo never builds this host for SDK users. To build it separately, export a trusted precompiled Core SDK with `bash tools/export-core.sh` in the external openconsole-rs project. Use the exact same Rust compiler, target and MSVC toolset. No Microsoft Terminal checkout is needed in ReConsole.
+Most applications need only the [reconsole SDK](../../crates/reconsole/README.md) and the persistent `OpenConsole.exe` with its Microsoft license from the matching Windows installation. Cargo never builds this host for SDK users. To build it separately, export a trusted precompiled Core SDK with `bash tools/export-core.sh` in the external openconsole-rs project. Use the exact same Rust compiler, target and MSVC toolset. No Microsoft Terminal checkout is needed in ReConsole.
 
 From the ReConsole root in Git Bash:
 
@@ -18,7 +18,7 @@ cp target/release/reconsole.exe hosts/target/release/
 cargo --config "$OPENCONSOLE_CORE_CONFIG" test --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-windows
 ```
 
-Use `arm64` with the native ARM64 toolchain. The host ZIP includes the Microsoft Terminal license. The Core SDK is a compiler-specific build input, not an application runtime dependency.
+Use `arm64` with the native ARM64 toolchain. The local host ZIP includes the Microsoft Terminal license. Windows releases contain the installer and complete portable ZIP, not a separate host archive. The Core SDK is a compiler-specific build input, not an application runtime dependency.
 
 ## Run
 

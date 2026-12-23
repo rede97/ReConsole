@@ -3,6 +3,10 @@ name = "reconsole-service"
 version.workspace = true
 edition.workspace = true
 publish = false
+build = "../../packaging/windows/resources.rs"
+
+[build-dependencies]
+winresource.workspace = true
 
 [[bin]]
 name = "reconsole"

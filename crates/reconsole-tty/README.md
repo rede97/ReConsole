@@ -2,6 +2,8 @@
 
 Platform-neutral Rust interfaces and codecs for the **local terminal host protocol v1**. Use [reconsole](https://docs.rs/reconsole) to manage sessions in an application. Use this crate when building a terminal adapter or a compatible host.
 
+[Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · This crate has no internal dependencies. The SDK and both native hosts use it. Service clients use `reconsole-protocol` instead.
+
 `SessionBackend` exposes native operations and returns typed `HostInfo` and `Snapshot` values. `Terminal` provides wire reads, input, resize and optional scrollback paging. The application owns registration and lifecycle policy. This crate does not create processes, open endpoints or emulate a screen.
 
 ```rust

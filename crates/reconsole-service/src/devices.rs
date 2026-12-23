@@ -51,18 +51,20 @@ impl Grant {
 
     pub fn authorize(&self, req: &Value) -> io::Result<()> {
         let op = req["op"].as_str().ok_or_else(denied)?;
+        let name = req["name"].as_str().filter(|name| valid_name(name));
         if let Some(scope) = &self.device.session
-            && !req["name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(scope))
+            && !name.is_some_and(|name| name.eq_ignore_ascii_case(scope))
         {
             return Err(denied());
         }
         let ok = match op {
             "list" => self.device.session.is_none(),
-            "info" | "snapshot" | "watch" => true,
-            "attach" | "detach" | "resize" => self.device.role != Role::Observe,
-            "start" | "kill" | "forget" => self.device.role == Role::Manage,
+            "watch" => req.get("name").is_none() || name.is_some(),
+            "info" | "snapshot" => name.is_some(),
+            "attach" | "detach" | "resize" => name.is_some() && self.device.role != Role::Observe,
+            "start" | "run" | "restart" | "open" | "kill" | "forget" => {
+                name.is_some() && self.device.role == Role::Manage
+            }
             _ => false,
         };
         if ok && !self.revoked() {
@@ -308,6 +310,39 @@ mod tests {
         }
         grant.revoked.store(true, Ordering::Release);
         assert!(grant.authorize(&watch).is_err());
+    }
+
+    #[test]
+    fn launch_operations_require_manage_and_a_valid_in_scope_name() {
+        let mut grant = Grant {
+            device: Device {
+                name: "phone".into(),
+                key: [1; 32],
+                role: Role::Control,
+                session: Some("work".into()),
+            },
+            revoked: AtomicBool::new(false),
+        };
+        grant
+            .authorize(&json!({"op":"attach","name":"WORK"}))
+            .unwrap();
+        for op in ["start", "run", "restart", "open"] {
+            let req = json!({"op":op,"name":"WORK","cols":80,"rows":24});
+            for role in [Role::Observe, Role::Control, Role::Manage] {
+                grant.device.role = role;
+                assert_eq!(grant.authorize(&req).is_ok(), role == Role::Manage);
+            }
+            assert!(grant.authorize(&json!({"op":op,"name":"other"})).is_err());
+            grant.device.session = None;
+            grant.authorize(&req).unwrap();
+            for invalid in [json!({"op":op}), json!({"op":op,"name":"../work"})] {
+                assert!(grant.authorize(&invalid).is_err());
+            }
+            grant.device.session = Some("work".into());
+        }
+        grant.revoked.store(true, Ordering::Release);
+        let open = json!({"op":"open","name":"work"});
+        assert!(grant.authorize(&open).is_err());
     }
 
     #[test]

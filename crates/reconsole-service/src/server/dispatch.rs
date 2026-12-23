@@ -31,13 +31,16 @@ fn string<'a>(req: &'a Value, field: &str) -> io::Result<&'a str> {
 
 fn grid(req: &Value) -> io::Result<(u16, u16)> {
     let dimension = |field: &str| req[field].as_u64().and_then(|n| u16::try_from(n).ok());
-    Ok((
-        dimension("cols").ok_or_else(|| invalid("invalid cols"))?,
-        dimension("rows").ok_or_else(|| invalid("invalid rows"))?,
-    ))
+    let cols = dimension("cols").ok_or_else(|| invalid("invalid cols"))?;
+    let rows = dimension("rows").ok_or_else(|| invalid("invalid rows"))?;
+    // Validate before an interactive create can leave a registered program.
+    if !reconsole::valid_grid(cols, rows) {
+        return Err(invalid("invalid terminal grid"));
+    }
+    Ok((cols, rows))
 }
 
-fn start(runtime: &Runtime, name: &str, req: &Value) -> io::Result<Reply> {
+fn start(runtime: &Runtime, name: &str, req: &Value) -> io::Result<reconsole::Session> {
     let command = req["command"]
         .as_array()
         .ok_or_else(|| invalid("expected command array"))?;
@@ -54,7 +57,7 @@ fn start(runtime: &Runtime, name: &str, req: &Value) -> io::Result<Reply> {
     if !req["cwd"].is_null() {
         builder = builder.cwd(string(req, "cwd")?);
     }
-    Reply::data(builder.start(program, &args)?.info()?)
+    builder.start(program, &args)
 }
 
 pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
@@ -74,10 +77,30 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         return Ok(Reply::Watch(Some(name.to_ascii_lowercase())));
     }
     if op == "start" {
-        return start(runtime, name, req);
+        return Reply::data(start(runtime, name, req)?.info()?);
+    }
+    if matches!(op, "run" | "attach" | "open") {
+        let sized = req.get("cols").is_some() || req.get("rows").is_some();
+        let size = sized.then(|| grid(req)).transpose()?;
+        let session = if op == "run" {
+            start(runtime, name, req)?
+        } else {
+            runtime.get(name)?
+        };
+        let terminal = match (op, size) {
+            ("open", Some((cols, rows))) => session.open_sized(cols, rows)?,
+            ("open", None) => session.open()?,
+            (_, Some((cols, rows))) => session.attach_sized(cols, rows)?,
+            (_, None) => session.attach()?,
+        };
+        return Ok(Reply::Attached(terminal));
     }
     let session = runtime.get(name)?;
     match op {
+        "restart" => {
+            session.restart()?;
+            return Reply::data(session.info()?);
+        }
         "info" => return Reply::data(session.info()?),
         "snapshot" => return Reply::data(session.snapshot()?),
         "forget" => session.forget()?,
@@ -86,15 +109,6 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         "resize" => {
             let (cols, rows) = grid(req)?;
             session.resize(cols, rows)?;
-        }
-        "attach" => {
-            let terminal = if req.get("cols").is_some() || req.get("rows").is_some() {
-                let (cols, rows) = grid(req)?;
-                session.attach_sized(cols, rows)?
-            } else {
-                session.attach()?
-            };
-            return Ok(Reply::Attached(terminal));
         }
         _ => return Err(invalid("unknown operation")),
     }
@@ -110,5 +124,7 @@ mod tests {
     fn rejects_overflowing_or_incomplete_dimensions() {
         assert!(grid(&json!({"cols":65616, "rows":24})).is_err());
         assert!(grid(&json!({"cols":80})).is_err());
+        assert!(grid(&json!({"cols":1,"rows":24})).is_err());
+        assert!(grid(&json!({"cols":80,"rows":301})).is_err());
     }
 }

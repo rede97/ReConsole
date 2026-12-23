@@ -17,7 +17,7 @@ pub enum Status {
     Attached,
     /// The host is alive, with no interactive client.
     Detached,
-    /// The host is gone. The registration remains until explicitly forgotten.
+    /// The host is gone. Its saved launch can be restarted or forgotten.
     Exited,
     /// The registration or host could not be queried; this is not proof of exit.
     Unavailable,
@@ -78,6 +78,9 @@ struct Record {
     name: String,
     cwd: PathBuf,
     command: Vec<String>,
+    // Registrations created before restart support did not store this budget.
+    #[serde(default)]
+    history: usize,
 }
 
 #[derive(Serialize)]
@@ -85,6 +88,27 @@ struct NewRecord<'a> {
     name: &'a str,
     cwd: &'a Path,
     command: &'a [&'a str],
+    history: usize,
+}
+
+impl NewRecord<'_> {
+    fn validate(&self) -> io::Result<()> {
+        if self.command.first().is_none_or(|arg| arg.is_empty()) {
+            return Err(invalid("missing program"));
+        }
+        if self.command.iter().any(|arg| arg.contains('\0')) {
+            return Err(invalid("invalid argument"));
+        }
+        if self.history > MAX_HISTORY_BYTES {
+            return Err(invalid("expected a history budget from 0 to 64MiB"));
+        }
+        if !self.cwd.is_absolute() || !self.cwd.is_dir() {
+            return Err(invalid(
+                "expected existing absolute working directory on server",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Registry {
@@ -98,7 +122,7 @@ fn invalid(message: &'static str) -> io::Error {
 fn registered() -> io::Error {
     io::Error::new(
         ErrorKind::AlreadyExists,
-        "name already registered; forget exited session first",
+        "name already registered; use open to reconnect or restart an exited session",
     )
 }
 
@@ -129,7 +153,17 @@ impl Registry {
     }
 
     pub fn lookup(&self, name: &Name) -> io::Result<()> {
-        if !fs::symlink_metadata(self.path(name))?.is_file() {
+        let metadata = fs::symlink_metadata(self.path(name)).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                io::Error::new(
+                    err.kind(),
+                    format!("session '{}' is not registered", name.as_str()),
+                )
+            } else {
+                err
+            }
+        })?;
+        if !metadata.is_file() {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(())
@@ -169,15 +203,6 @@ impl Registry {
                 Err(e) => return Err(e),
             }
         }
-        if program.is_empty() {
-            return Err(invalid("missing program"));
-        }
-        if program.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
-            return Err(invalid("invalid argument"));
-        }
-        if history > MAX_HISTORY_BYTES {
-            return Err(invalid("expected a history budget from 0 to 64MiB"));
-        }
         let current;
         let cwd = match cwd {
             Some(path) => path,
@@ -186,26 +211,21 @@ impl Registry {
                 &current
             }
         };
-        if !cwd.is_absolute() || !cwd.is_dir() {
-            return Err(invalid(
-                "expected existing absolute working directory on server",
-            ));
-        }
         let name_str = name.as_str();
-        if self.backend.has_credential(name_str)? {
-            return Err(io::Error::new(
-                ErrorKind::AlreadyExists,
-                "credential already exists; forget exited session first",
-            ));
-        }
         let mut command = Vec::with_capacity(args.len() + 1);
         command.push(program);
         command.extend_from_slice(args);
-        let data = serde_json::to_vec(&NewRecord {
+        let launch = NewRecord {
             name: name_str,
             cwd,
             command: &command,
-        })?;
+            history,
+        };
+        launch.validate()?;
+        if self.backend.has_credential(name_str)? {
+            return Err(registered());
+        }
+        let data = serde_json::to_vec(&launch)?;
         let record = self.path(name);
         let mut file = File::create_new(&record).map_err(|e| {
             if e.kind() == ErrorKind::AlreadyExists {
@@ -225,6 +245,50 @@ impl Registry {
             return Err(e);
         }
         Ok(())
+    }
+
+    // Serialize the exit check, relaunch and seat acquisition with start and
+    // forget, even when different SDK processes race to open the same name.
+    pub fn open<T>(&self, name: &Name, attach: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        let _guard = self.mutation()?;
+        match attach() {
+            Err(e) if crate::is_session_exited(&e) => {
+                self.relaunch(name)?;
+                attach()
+            }
+            result => result,
+        }
+    }
+
+    pub fn restart(&self, name: &Name) -> io::Result<()> {
+        let _guard = self.mutation()?;
+        if self.backend.info(name.as_str())?.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "session '{}' is still running; restart only works after exit",
+                    name.as_str()
+                ),
+            ));
+        }
+        self.relaunch(name)
+    }
+
+    // Called only with the mutation lock held and a confirmed exit. The
+    // original registration stays in place even if the program cannot start.
+    fn relaunch(&self, name: &Name) -> io::Result<()> {
+        self.lookup(name)?;
+        let record = self.record(name)?;
+        let command: Vec<_> = record.command.iter().map(String::as_str).collect();
+        let launch = NewRecord {
+            name: name.as_str(),
+            cwd: &record.cwd,
+            command: &command,
+            history: record.history,
+        };
+        launch.validate()?;
+        self.backend
+            .restart(launch.name, launch.cwd, launch.command, launch.history)
     }
 
     pub fn forget(&self, name: &Name) -> io::Result<()> {

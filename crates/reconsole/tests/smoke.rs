@@ -166,6 +166,12 @@ fn persistent_shell() -> io::Result<()> {
     const WORKER: &str = "RECONSOLE_SDK_SMOKE_NAMESPACE";
     if let Ok(namespace) = std::env::var(WORKER) {
         let runtime = Runtime::open(&namespace)?;
+        if std::env::var_os("RECONSOLE_TEST_MISSING_HOST").is_some() {
+            let session = runtime.get("work")?;
+            assert!(session.restart().is_err());
+            assert_eq!(session.info()?.status, Status::Exited);
+            return Ok(());
+        }
         let builder = runtime.session("Work").cwd(std::env::current_dir()?);
         #[cfg(windows)]
         let builder = builder.history(256 * 1024);
@@ -234,8 +240,14 @@ fn persistent_shell() -> io::Result<()> {
         session.attach_sized(501, 30).err().unwrap().kind(),
         ErrorKind::InvalidInput
     );
-    let mut terminal = session.attach_sized(96, 30)?;
+    let mut terminal = session.open_sized(96, 30)?;
     wait_for(&session, Status::Attached)?;
+    assert!(session.open().is_err());
+    assert_eq!(
+        session.restart().unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(session.info()?.host.unwrap().pid, pid);
     assert_eq!(
         terminal.resize(80, 1).unwrap_err().kind(),
         ErrorKind::InvalidInput
@@ -272,10 +284,23 @@ fn persistent_shell() -> io::Result<()> {
     wait_for(&session, Status::Detached)?;
     #[cfg(windows)]
     windows::exercise_views(&same, &runtime, &namespace).expect("Windows host integration");
-    interact(&mut same.attach()?)?;
-    wait_for(&session, Status::Detached)?;
-    session.terminate()?;
+    let mut terminal = same.attach()?;
+    interact(&mut terminal)?;
+    terminal.write_all(b"exit\r")?;
     wait_for(&session, Status::Exited)?;
+    drop(terminal);
+    for error in [
+        session.attach().err().unwrap(),
+        session.attach_view(80, 24).err().unwrap(),
+        session.detach().unwrap_err(),
+    ] {
+        assert!(reconsole::is_session_exited(&error), "{error}");
+        assert_eq!(error.kind(), ErrorKind::NotConnected);
+    }
+    assert_eq!(
+        session.open_sized(80, 0).err().unwrap().kind(),
+        ErrorKind::InvalidInput
+    );
     assert_eq!(
         runtime
             .session("work")
@@ -285,7 +310,69 @@ fn persistent_shell() -> io::Result<()> {
             .kind(),
         ErrorKind::AlreadyExists
     );
-    assert_eq!(session.info()?.status, Status::Exited);
+    let saved = session.info()?;
+    assert_eq!(saved.status, Status::Exited);
+
+    // Run a real SDK client with no adjacent host. The failed restart must
+    // leave a valid exited registration that a correct deployment can retry.
+    let isolated = runtime
+        .directory()
+        .join(format!("no-host{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(std::env::current_exe()?, &isolated)?;
+    let failed_launch = Command::new(&isolated)
+        .args(["--exact", "persistent_shell", "--ignored"])
+        .env(WORKER, &namespace)
+        .env("RECONSOLE_TEST_MISSING_HOST", "1")
+        .status();
+    std::fs::remove_file(isolated)?;
+    assert!(failed_launch?.success());
+
+    let session = Runtime::open(&namespace)?.get("work")?;
+    session.restart()?;
+    let fresh = session.info()?;
+    assert_eq!(fresh.status, Status::Detached);
+    assert_eq!(fresh.command, saved.command);
+    assert_eq!(fresh.cwd, saved.cwd);
+    let fresh_host = fresh.host.unwrap();
+    assert_ne!(fresh_host.pid, pid);
+    assert_eq!(
+        session.restart().unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    let view = session.open_view(88, 26)?;
+    if fresh_host.extra.contains_key("telemetry") {
+        assert!(
+            view.capabilities().session_id().is_some(),
+            "lost history budget"
+        );
+    }
+    assert_eq!(session.info()?.host.unwrap().pid, fresh_host.pid);
+    drop(view);
+    wait_for(&session, Status::Detached)?;
+    session.terminate()?;
+    wait_for(&session, Status::Exited)?;
+
+    // Legacy records have no history field. Two contenders must share one
+    // new process and only one may acquire the seat.
+    let path = runtime.directory().join("session-work.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record.as_object_mut().unwrap().remove("history");
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let mut terminal = std::thread::scope(|scope| {
+        let other = scope.spawn(|| session.open());
+        let first = session.open();
+        match (first, other.join().unwrap()) {
+            (Ok(terminal), Err(e)) | (Err(e), Ok(terminal)) => {
+                assert_eq!(e.kind(), ErrorKind::ResourceBusy, "{e}");
+                terminal
+            }
+            _ => panic!("expected exactly one active seat"),
+        }
+    });
+    interact(&mut terminal)?;
+    session.terminate()?;
+    wait_for(&session, Status::Exited)?;
+    drop(terminal);
     session.forget()?;
     assert_eq!(
         runtime.get("work").err().unwrap().kind(),

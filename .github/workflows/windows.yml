@@ -40,10 +40,10 @@ jobs:
           rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
           cargo fmt --check
           cargo fmt --manifest-path hosts/Cargo.toml --all --check
-          cargo check --release --locked -p reconsole-service -p reconsole-login
-          cargo build --release --locked -p reconsole-service -p reconsole-login
-      - name: Test SDK, service, login manager and protocols
-        run: cargo test --release --locked -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-login -p reconsole-protocol
+          cargo check --release --locked -p reconsole-service -p reconsole-launcher
+          cargo build --release --locked -p reconsole-service -p reconsole-launcher
+      - name: Test SDK, service, launcher and protocols
+        run: cargo test --release --locked -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-launcher -p reconsole-protocol
       - name: Verify older v1 sessions against the pinned release
         run: |
           bash packaging/windows/legacy-host.sh ${{ matrix.arch }}
@@ -81,9 +81,8 @@ jobs:
         with:
           name: windows-${{ matrix.arch }}
           path: |
-            target/dist/reconsole-windows-${{ matrix.arch }}.zip
-            target/dist/reconsole-tty-windows-${{ matrix.arch }}.zip
             target/dist/reconsole-setup-${{ matrix.arch }}.exe
+            target/dist/reconsole-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
           compression-level: 0
 
@@ -106,10 +105,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(reconsole-windows-{x64,arm64}.zip reconsole-tty-windows-{x64,arm64}.zip reconsole-setup-{x64,arm64}.exe
+          files=(reconsole-setup-{x64,arm64}.exe reconsole-windows-{x64,arm64}.zip
                  reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ReConsole $GITHUB_REF_NAME" --generate-notes \
-            --notes 'Windows: per-user installer, portable ZIP or standalone persistent OpenConsole.exe. Linux (glibc 2.17+) and macOS: extract the matching x64 or arm64 reconsole-pty host next to your app. Do not replace system files.' \
+            --notes 'Windows: choose the per-user installer or the complete portable ZIP for x64 or ARM64. Linux (glibc 2.17+) and macOS: extract the matching reconsole-pty host next to your app. Do not replace system files.' \
             "${files[@]}" SHA256SUMS

@@ -76,7 +76,15 @@ fn missing_credentials_and_corrupt_metadata_are_not_vacant_names() -> io::Result
     fs::write(&missing, &original)?;
     for name in ["Broken", "MISSING"] {
         assert!(runtime.session(name).get_or_start("new", &[]).is_err());
-        assert!(runtime.get(name)?.forget().is_err());
+        let session = runtime.get(name)?;
+        assert!(session.restart().is_err());
+        assert!(!reconsole::is_session_exited(
+            &session.open().err().unwrap()
+        ));
+        assert!(!reconsole::is_session_exited(
+            &session.detach().unwrap_err()
+        ));
+        assert!(session.forget().is_err());
     }
     assert_eq!(fs::read(&broken)?, b"{");
     assert_eq!(fs::read(&missing)?, original);

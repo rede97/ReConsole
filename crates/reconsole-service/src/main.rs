@@ -76,7 +76,7 @@ fn wake(service: &str) -> io::Result<reconsole_platform_windows::ipc::Stream> {
     // Win32-OpenSSH permits a child to opt out of its connection job.
     // If local policy forbids this, fail rather than claim persistence.
     let (_launcher, _) = detached(
-        "reconsole-login.exe",
+        "luncher.exe",
         service,
         "supervise-ssh",
         CREATE_BREAKAWAY_FROM_JOB,
@@ -157,23 +157,15 @@ fn run(cli: &Cli) -> io::Result<()> {
         Direct(action) => return action.run(),
         Service(action) => return display::response(cli, &manage::run(service, action)?),
         Bridge { instance } => return client::bridge(instance),
-        Dashboard(scope) => {
-            return client::dashboard::run(
-                service,
-                ssh,
-                remote,
-                config,
-                device,
-                watch_request(scope),
-            );
-        }
         Watch(scope) => watch_request(scope),
-        List => json!({"op":"list"}),
-        Start {
+        List | Ps { .. } => json!({"op":"list"}),
+        Run {
             name,
             cwd,
             history,
             command,
+            detach,
+            ..
         } => {
             let cwd = if ssh.is_some() {
                 cwd.as_deref().map(std::borrow::Cow::Borrowed)
@@ -182,10 +174,14 @@ fn run(cli: &Cli) -> io::Result<()> {
                     cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
                 )?))
             };
-            json!({"op":"start","name":name,"cwd":cwd,"history":history,"command":command})
+            // Service v1's start operation already means detached creation.
+            let op = if *detach { "start" } else { "run" };
+            json!({"op":op,"name":name,"cwd":cwd,"history":history,"command":command})
         }
-        Info(s) => json!({"op":"info","name":s.name}),
+        Restart(s) => json!({"op":"restart","name":s.name}),
+        Info(s) | Inspect(s) => json!({"op":"info","name":s.name}),
         Attach(s) => json!({"op":"attach","name":s.name}),
+        Open(s) => json!({"op":"open","name":s.name}),
         Snapshot(s) => json!({"op":"snapshot","name":s.name}),
         Detach(s) => json!({"op":"detach","name":s.name}),
         Stop(s) => json!({"op":"kill","name":s.name}),
@@ -219,7 +215,14 @@ fn run(cli: &Cli) -> io::Result<()> {
             json!({"op":"devices.revoke","name":name})
         }
     };
-    let result = client::call(service, ssh, remote, config, device, request)?;
+    let mut result = client::call(service, ssh, remote, config, device, request)
+        .map_err(|error| display::request_error(cli, error))?;
+    if let Ps { all: false, .. } = cli.command {
+        result
+            .as_array_mut()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .retain(|s| matches!(s["status"].as_str(), Some("attached" | "detached")));
+    }
     display::response(cli, &result)
 }
 

@@ -59,7 +59,7 @@ impl<'a> Runtime<'a> {
 
     pub fn stop(&self, startup: &Startup) -> io::Result<()> {
         // A manager may be between crash recovery attempts. Give its launcher
-        // time to exit normally; never terminate the scheduler's whole job.
+        // time to exit normally without terminating any session hosts.
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             if self.status()?["running"] == true {
@@ -71,38 +71,50 @@ impl<'a> Runtime<'a> {
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "logon task did not stop",
+                    "desktop supervisor did not stop",
                 ));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
 
-    pub fn start(&self, task: &Registration<'_>) -> io::Result<()> {
+    pub fn start(&self, registration: &Registration) -> io::Result<()> {
         if self.status()?["running"] == true {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "service already running",
             ));
         }
-        if !task.enabled {
-            self.call("start", task.allow_ssh)?;
+        if !registration.enabled {
+            self.call("start", registration.allow_ssh)?;
             return Ok(());
         }
-        task.start()?;
+        let mut supervisor = Command::new(std::env::current_exe()?)
+            .args(["--service", self.name, "supervise"])
+            .current_dir(self.exe.parent().unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let info = self.status()?;
             if info["running"] == true {
-                if info["allow_ssh"] != task.allow_ssh {
+                if info["allow_ssh"] != registration.allow_ssh {
                     return Err(io::Error::other("unexpected service configuration"));
                 }
                 return Ok(());
             }
+            if let Some(exit) = supervisor.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "desktop supervisor exited: {exit}"
+                )));
+            }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "logon task did not start the service; check Task Scheduler history",
+                    "desktop supervisor did not start the service",
                 ));
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -114,10 +126,10 @@ impl<'a> Runtime<'a> {
         loop {
             let mut command = if let Some(startup) = startup {
                 // A queued trigger may arrive after uninstall or reconfiguration.
-                let Some(task) = startup.registration()?.filter(|r| r.enabled) else {
+                let Some(registration) = startup.registration()?.filter(|r| r.enabled) else {
                     return Ok(());
                 };
-                self.command("run", task.allow_ssh)
+                self.command("run", registration.allow_ssh)
             } else {
                 // Keep the original SSH logon alive across a manager crash.
                 // The opt-in controls new launches, not recovery of a live host.

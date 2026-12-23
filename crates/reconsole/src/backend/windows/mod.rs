@@ -48,6 +48,50 @@ impl WindowsBackend {
     fn key(&self, name: &str) -> io::Result<Secret> {
         credential::load_host(&self.key_path(name)?, self.scope.prefix().as_bytes())
     }
+
+    fn launch(
+        &self,
+        name: &str,
+        cwd: &Path,
+        args: &[&str],
+        history: usize,
+        key: &Secret,
+    ) -> io::Result<()> {
+        let session = Session::new(&self.scope, name, Some(key));
+        launch::Launch {
+            host: DirectHost::Adjacent,
+            cwd: Some(cwd),
+            size: None,
+            pending: None,
+        }
+        .start(&session, args, history, |pid, deadline| {
+            session.info(Some(pid), deadline).map(drop)
+        })
+    }
+
+    // The registry holds the mutation lock and has authenticated the old
+    // credential. Replace it atomically before spawning, so even a failed
+    // launch leaves an inspectable, restartable registration.
+    pub(crate) fn restart(
+        &self,
+        name: &str,
+        cwd: &Path,
+        args: &[&str],
+        history: usize,
+    ) -> io::Result<()> {
+        let path = self.key_path(name)?;
+        let next = path.with_extension("rckey.next");
+        if next.try_exists()? {
+            fs::remove_file(&next)?;
+        }
+        let key = credential::generate_key()?;
+        credential::save_host(&next, &key, self.scope.prefix().as_bytes())?;
+        if let Err(err) = fs::rename(&next, path) {
+            fs::remove_file(next)?;
+            return Err(err);
+        }
+        self.launch(name, cwd, args, history, &key)
+    }
 }
 
 impl SessionBackend for WindowsBackend {
@@ -65,16 +109,7 @@ impl SessionBackend for WindowsBackend {
         // after CreateProcess must not leave a running, unreachable session.
         let key = credential::generate_key()?;
         credential::save_host(&key_path, &key, self.scope.prefix().as_bytes())?;
-        let session = Session::new(&self.scope, name, Some(&key));
-        let result = launch::Launch {
-            host: DirectHost::Adjacent,
-            cwd: Some(cwd),
-            size: None,
-            pending: None,
-        }
-        .start(&session, args, history, |pid, deadline| {
-            session.info(Some(pid), deadline).map(drop)
-        });
+        let result = self.launch(name, cwd, args, history, &key);
         if result.is_err() {
             fs::remove_file(key_path)?;
         }

@@ -1,5 +1,3 @@
-pub(crate) mod dashboard;
-
 use crate::invalid;
 use reconsole_platform_windows::device::Identity;
 use reconsole_platform_windows::ipc;
@@ -30,7 +28,7 @@ enum Mode {
 impl Mode {
     fn for_request(request: &Value) -> Self {
         match request["op"].as_str() {
-            Some("attach") => Self::Attach,
+            Some("attach" | "open" | "run") => Self::Attach,
             Some("watch") => Self::Watch,
             _ => Self::Call,
         }
@@ -129,6 +127,19 @@ fn device_challenge(frame: &[u8]) -> io::Result<&[u8; 32]> {
         .map_err(|_| invalid("device handshake rejected; check --allow-ssh"))
 }
 
+// Only an explicit service response, never a disconnected transport, signals
+// that it is safe to suggest launching the program again.
+#[derive(Debug)]
+pub(super) struct SessionExited(String);
+
+impl std::fmt::Display for SessionExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SessionExited {}
+
 fn begin(
     mut reader: impl Read,
     mut writer: impl Write,
@@ -162,6 +173,12 @@ fn begin(
     }
     let mut response: Value = serde_json::from_slice(&read_frame(&mut reader, MAX_REPLY)?)?;
     if let Some(message) = response["error"].as_str() {
+        if response["code"] == "session_exited" {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                SessionExited(message.to_owned()),
+            ));
+        }
         return Err(io::Error::other(message.to_owned()));
     }
     let Some(result) = response.get_mut("ok") else {
@@ -179,20 +196,6 @@ fn begin(
     Ok(result.take())
 }
 
-fn next_event(mut reader: impl Read) -> io::Result<Value> {
-    loop {
-        let frame = read_frame(&mut reader, MAX_REPLY)?;
-        if frame.is_empty() {
-            continue;
-        }
-        let event: Value = serde_json::from_slice(&frame)?;
-        if let Some(message) = event["error"].as_str() {
-            return Err(io::Error::other(message.to_owned()));
-        }
-        return Ok(event);
-    }
-}
-
 fn exchange(
     mut reader: impl Read + Send + 'static,
     mut writer: impl Write + Send + 'static,
@@ -205,7 +208,11 @@ fn exchange(
     if mode == Mode::Watch {
         let mut output = io::stdout().lock();
         loop {
-            writeln!(output, "{}", next_event(&mut reader)?)?;
+            writeln!(
+                output,
+                "{}",
+                reconsole_protocol::watch::read_event(&mut reader)?
+            )?;
             output.flush()?;
         }
     }
@@ -635,6 +642,50 @@ impl Drop for ConsoleMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_exits_offer_a_scoped_recovery_command() {
+        use clap::Parser;
+        let error = |response: &[u8]| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, response).unwrap();
+            begin(&bytes[..], io::sink(), b"{}", None).unwrap_err()
+        };
+        let exited = br#"{"error":"session 'work' has exited","code":"session_exited"}"#;
+        let cli = crate::Cli::try_parse_from(["reconsole", "attach", "work"]).unwrap();
+        let hint = crate::display::request_error(&cli, error(exited)).to_string();
+        assert!(hint.contains("has exited") && hint.contains("reconsole open work"));
+        for other in [
+            error(br#"{"error":"host exited unexpectedly"}"#),
+            io::ErrorKind::NotConnected.into(),
+        ] {
+            let message = crate::display::request_error(&cli, other).to_string();
+            assert!(!message.contains("open work"));
+        }
+        let cli = crate::Cli::try_parse_from([
+            "reconsole",
+            "--service",
+            "dev",
+            "--ssh",
+            "me@host",
+            "--remote",
+            "D:/reconsole.exe",
+            "--ssh-config",
+            "my config",
+            "--device",
+            "phone.key",
+            "detach",
+            "work",
+        ])
+        .unwrap();
+        let hint = crate::display::request_error(&cli, error(exited)).to_string();
+        assert!(hint.contains("Nothing to detach") && hint.contains("manage"));
+        assert!(
+            hint.contains(
+                r#"reconsole --service dev --ssh me@host --remote D:/reconsole.exe --ssh-config "my config" --device phone.key start work"#
+            )
+        );
+    }
 
     #[test]
     fn denial_the_size_of_a_nonce_is_not_signed() {

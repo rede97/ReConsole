@@ -97,6 +97,9 @@ impl Service {
                 Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
             },
             Ok(Reply::Data(data)) => data,
+            Err(e) if reconsole::is_session_exited(&e) => {
+                serde_json::to_vec(&json!({"error":e.to_string(),"code":"session_exited"}))?
+            }
             Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
         };
         if bytes.len() > MAX_REPLY {

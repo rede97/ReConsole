@@ -1,4 +1,4 @@
-//! Current-user Windows deployment tool, also invoked by Task Scheduler.
+//! Current-user startup settings and windowless desktop / SSH supervision.
 #![windows_subsystem = "windows"]
 
 mod runtime;
@@ -13,8 +13,8 @@ use std::os::windows::io::AsRawHandle;
 use std::process::ExitCode;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
-const HELP: &str = "reconsole-login [--service NAME] COMMAND
-  install [--allow-ssh] [--disabled]  Register a user logon task; do not start it
+const HELP: &str = "luncher [--service NAME] COMMAND
+  install [--allow-ssh] [--disabled]  Register a startup app; do not start it
   enable | disable                    Change logon startup only
   ssh-enable | ssh-disable            Allow or prevent future SSH cold starts
   ssh-status                          Show SSH cold-start policy for this directory
@@ -43,8 +43,7 @@ fn parse(args: &[&str]) -> io::Result<(String, Action)> {
         _ => ("default", args),
     };
     let action = match command {
-        // Retain the existing scheduled action: --service NAME, no verb.
-        [] if !args.is_empty() => Action::Supervise,
+        ["supervise"] if args.len() == 3 => Action::Supervise,
         ["supervise-ssh"] if args.len() == 3 => Action::SuperviseSsh,
         ["ssh-enable"] => Action::Ssh(Some(true)),
         ["ssh-disable"] => Action::Ssh(Some(false)),
@@ -75,7 +74,7 @@ fn parse(args: &[&str]) -> io::Result<(String, Action)> {
 fn execute(name: &str, action: Action) -> io::Result<Value> {
     use reconsole_platform_windows::account;
     let runtime = Runtime::new(name)?;
-    // SSH-only installations do not need Task Scheduler or a desktop logon.
+    // SSH cold starts do not require a desktop registration or a sign-in.
     match action {
         Action::Ssh(change) => {
             if let Some(enable) = change {
@@ -92,33 +91,40 @@ fn execute(name: &str, action: Action) -> io::Result<Value> {
     let startup = Startup::open(name)?;
     match action {
         Action::Ssh(_) | Action::SuperviseSsh => unreachable!(),
-        Action::Supervise => runtime.supervise(Some(&startup))?,
+        Action::Supervise => {
+            let _lease = startup.lease()?;
+            runtime.supervise(Some(&startup))?;
+        }
         Action::Install { ssh, enabled } => {
-            runtime.status()?; // Verify the adjacent CLI before changing the task.
+            runtime.status()?; // Verify the adjacent CLI before changing registration.
             startup.install(ssh, enabled)?;
         }
         Action::Enable(enabled) => startup.set_enabled(enabled)?,
         Action::Uninstall => startup.uninstall()?,
         Action::Stop => runtime.stop(&startup)?,
         Action::Start | Action::Restart => {
-            let task = startup.registration()?.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "run reconsole-login install first")
+            let registration = startup.registration()?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "run luncher install first")
             })?;
             if action == Action::Restart {
                 runtime.stop(&startup)?;
             }
-            runtime.start(&task)?;
+            runtime.start(&registration)?;
         }
         Action::Status => {
             let mut info = runtime.status()?;
             let registration = startup.registration()?;
-            let task = registration.as_ref();
-            info["installed"] = json!(task.is_some());
+            info["installed"] = json!(registration.is_some());
             info["config"] = json!(startup.config_path());
-            info["enabled"] = json!(task.is_some_and(|t| t.enabled));
-            info["startup_allow_ssh"] = json!(task.map(|t| t.allow_ssh));
-            info["task"] = json!(task.map(|_| startup.name()));
-            info["task_running"] = json!(task.map(|t| t.running()).transpose()?.unwrap_or(false));
+            info["startup_entry"] = json!(
+                registration
+                    .as_ref()
+                    .filter(|r| r.enabled)
+                    .map(|_| startup.name())
+            );
+            info["startup_allow_ssh"] = json!(registration.map(|r| r.allow_ssh));
+            info["supervisor_running"] = json!(startup.running()?);
+            info["ssh_on_demand"] = json!(account::on_demand(name)?);
             return Ok(info);
         }
     }
@@ -132,7 +138,7 @@ fn run() -> io::Result<()> {
     if let Ok((name, action @ (Action::Supervise | Action::SuperviseSsh))) = parsed {
         return execute(&name, action).map(drop);
     }
-    // The scheduled task must never allocate a console. CLI calls can borrow
+    // The supervisor must never allocate a console. CLI calls can borrow
     // the parent's console, but must not replace redirected output handles.
     if io::stdout().as_raw_handle().is_null() && io::stderr().as_raw_handle().is_null() {
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -149,7 +155,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "reconsole-login: {e}");
+            let _ = writeln!(io::stderr(), "luncher: {e}");
             ExitCode::FAILURE
         }
     }
@@ -160,14 +166,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_existing_task_arguments_enter_supervision() {
+    fn only_explicit_instance_commands_enter_supervision() {
         assert_eq!(
-            parse(&["--service", "Work"]).unwrap(),
+            parse(&["--service", "Work", "supervise"]).unwrap(),
             ("work".into(), Action::Supervise)
+        );
+        assert_eq!(
+            parse(&["--service", "Work", "supervise-ssh"]).unwrap(),
+            ("work".into(), Action::SuperviseSsh)
         );
         for args in [
             &[][..],
             &["--service"],
+            &["--service", "work"],
+            &["supervise"],
+            &["supervise-ssh"],
             &["--service", "../work"],
             &["--service", "work", "--allow-ssh"],
             &["--device", "key", "install"],

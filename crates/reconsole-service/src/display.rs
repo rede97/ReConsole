@@ -14,7 +14,7 @@ fn text(value: &Value) -> Cow<'_, str> {
     }
 }
 
-pub(crate) fn bytes(n: u64) -> String {
+fn bytes(n: u64) -> String {
     for (unit, shift) in [
         ("EiB", 60),
         ("PiB", 50),
@@ -30,7 +30,7 @@ pub(crate) fn bytes(n: u64) -> String {
     format!("{n}B")
 }
 
-pub(crate) fn activity(host: &Value) -> (&'static str, Option<u64>) {
+fn activity(host: &Value) -> (&'static str, Option<u64>) {
     let hint = &host["telemetry"]["activity"];
     let kind = match hint["kind"].as_str() {
         Some("idle") => "idle",
@@ -61,7 +61,7 @@ fn list(out: &mut impl Write, result: &Value) -> io::Result<()> {
     if sessions.is_empty() {
         return writeln!(
             out,
-            "No sessions. Start one with: reconsole start work -- cmd.exe /d /q"
+            "No sessions. Create one with: reconsole run -it --name work -- cmd.exe /d /q"
         );
     }
     let width = sessions
@@ -215,6 +215,56 @@ fn invite(out: &mut impl Write, service: &str, result: &Value) -> io::Result<()>
     )
 }
 
+pub fn request_error(cli: &Cli, error: io::Error) -> io::Error {
+    if !error
+        .get_ref()
+        .is_some_and(|e| e.is::<crate::client::SessionExited>())
+    {
+        return error;
+    }
+    let (op, name, action) = match &cli.command {
+        Command::Attach(s) => ("open", &s.name, "To start a new process and attach"),
+        Command::Detach(s) => (
+            "start",
+            &s.name,
+            "Nothing to detach. To restart in the background",
+        ),
+        _ => return error,
+    };
+    let access = if cli.device.is_some() {
+        " (requires manage access)"
+    } else {
+        ""
+    };
+    let mut command = String::from("reconsole");
+    for (flag, value) in cli.connection_args() {
+        // Don't suggest pasting control characters or cmd.exe expansions.
+        if value.contains(char::is_control) || value.contains(['"', '%', '!']) {
+            return io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}. {action}, use '{op} {name}' with the same connection options{access}."
+                ),
+            );
+        }
+        command.push(' ');
+        command.push_str(flag);
+        command.push(if value.starts_with('-') { '=' } else { ' ' });
+        if value.contains([' ', '&', '|', '<', '>', '^', '(', ')']) {
+            command.push('"');
+            command.push_str(value);
+            command.push('"');
+        } else {
+            command.push_str(value);
+        }
+    }
+    let separator = if name.starts_with('-') { "-- " } else { "" };
+    io::Error::new(
+        error.kind(),
+        format!("{error}. {action}{access}:\n  {command} {op} {separator}{name}"),
+    )
+}
+
 pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
     use Command::*;
     if value.is_null() {
@@ -224,15 +274,38 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
     if !cli.json && value.get("qr").is_some() {
         return invite(&mut out, cli.service(), value);
     }
+    if let Ps { quiet: true, .. } = cli.command {
+        for row in value.as_array().ok_or(io::ErrorKind::InvalidData)? {
+            let name = row["name"]
+                .as_str()
+                .filter(|s| reconsole_protocol::valid_name(s))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            writeln!(out, "{name}")?;
+        }
+        return Ok(());
+    }
     if cli.json || !out.is_terminal() {
         return writeln!(out, "{value}");
     }
     match &cli.command {
-        List => list(&mut out, value),
+        Ps { all: false, .. } if value.as_array().is_some_and(Vec::is_empty) => {
+            writeln!(
+                out,
+                "No running sessions. Use 'reconsole ps -a' to see all registrations."
+            )
+        }
+        List | Ps { .. } => list(&mut out, value),
         Info(_) => info(&mut out, value),
-        Start { name, .. } => writeln!(
+        Inspect(_) => writeln!(out, "{value:#}"),
+        Run { name, .. } => writeln!(
             out,
             "Session '{name}' started ({}).",
+            text(&value["status"])
+        ),
+        Restart(s) => writeln!(
+            out,
+            "Session '{}' started ({}).",
+            s.name,
             text(&value["status"])
         ),
         Snapshot(_) => {
@@ -288,6 +361,6 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         Devices {
             action: Some(DeviceAction::Revoke { name }),
         } => writeln!(out, "Revoked device '{name}'."),
-        Watch(_) | Dashboard(_) | Bridge { .. } | Attach(_) | Direct(_) => Ok(()),
+        Watch(_) | Bridge { .. } | Attach(_) | Open(_) | Direct(_) => Ok(()),
     }
 }

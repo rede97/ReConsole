@@ -51,11 +51,12 @@ mkdir -p target/dist
 work=$(mktemp -d "target/package-$arch.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 src=$work/payload
-mkdir "$src"
+mkdir -p "$src/assets"
+cp assets/banner.png "$src/assets/"
 release=${RELEASE_DIR:-target/release}
-cp "$release/reconsole.exe" "$release/reconsole-login.exe" README.md "$src/"
+cp "$release/reconsole.exe" "$release/luncher.exe" README.md "$src/"
 check_pe "$src/reconsole.exe" "$machine"
-check_pe "$src/reconsole-login.exe" "$machine"
+check_pe "$src/luncher.exe" "$machine"
 
 bash packaging/windows/host.sh "$arch"
 bsdtar="${SYSTEMROOT:-$SystemRoot}/System32/tar.exe"
@@ -65,7 +66,7 @@ check_pe "$src/OpenConsole.exe" "$machine"
 zip=reconsole-windows-$arch.zip
 setup=reconsole-setup-$arch.exe
 "$bsdtar" -a -cf "$work/$zip" -C "$src" \
-    reconsole.exe reconsole-login.exe OpenConsole.exe README.md LICENSE-Microsoft-Terminal
+    reconsole.exe luncher.exe OpenConsole.exe README.md assets/banner.png LICENSE-Microsoft-Terminal
 MSYS2_ARG_CONV_EXCL='*' "$ISCC" \
     "/DArch=$arch" "/DVersion=$version" "/DSourceDir=$(cygpath -aw "$src")" \
     "/O$(cygpath -aw "$work")" packaging/windows/setup.iss

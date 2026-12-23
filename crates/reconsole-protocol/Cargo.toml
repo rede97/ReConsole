@@ -13,6 +13,7 @@ keywords = ["reconsole", "terminal", "ipc", "protocol", "ssh"]
 categories = ["encoding", "authentication"]
 
 [dependencies]
+serde_json.workspace = true
 base64 = "0.22"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"] }
 sha2 = "0.11"
