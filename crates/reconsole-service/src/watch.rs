@@ -1,0 +1,242 @@
+//! One metadata sampler per active service, not one VT reader per session.
+use crate::devices::Grant;
+use reconsole_core::{Registry, SessionBackend};
+use reconsole_protocol::{MAX_REPLY, write_frame};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const PERIOD: Duration = Duration::from_secs(1);
+const HEARTBEAT: Duration = Duration::from_secs(2);
+const CHECK_ACCESS: Duration = Duration::from_millis(200);
+
+type Rows = BTreeMap<String, Value>;
+type Sample = Arc<io::Result<Rows>>;
+
+struct Subscriber {
+    name: Option<Arc<str>>,
+    tx: mpsc::SyncSender<Sample>,
+}
+
+#[derive(Default)]
+pub(super) struct Hub {
+    subscribers: Mutex<Vec<Subscriber>>,
+}
+
+impl Hub {
+    pub(super) fn subscribe<B: SessionBackend + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        registry: &Arc<Registry<B>>,
+        name: Option<String>,
+    ) -> io::Result<Subscription> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let name = name.map(Arc::<str>::from);
+        let mut subscribers = self.subscribers.lock().unwrap();
+        if subscribers.len() >= 64 {
+            return Err(io::Error::other("too many watchers"));
+        }
+        if subscribers.is_empty() {
+            let hub = self.clone();
+            let registry = registry.clone();
+            thread::Builder::new()
+                .name("session-watch".into())
+                .spawn(move || hub.sample(&registry))?;
+        }
+        subscribers.push(Subscriber {
+            name: name.clone(),
+            tx,
+        });
+        Ok(Subscription { name, rx })
+    }
+
+    fn sample<B: SessionBackend>(&self, registry: &Registry<B>) {
+        loop {
+            let start = Instant::now();
+            // Do not touch credentials outside the union of requested scopes.
+            // Subscribers arriving during I/O join the next complete sample.
+            let (count, names) = {
+                let subs = self.subscribers.lock().unwrap();
+                let names: Option<BTreeSet<_>> = subs.iter().map(|s| s.name.clone()).collect();
+                (subs.len(), names)
+            };
+            let rows = Arc::new(
+                registry.statuses(|name| names.as_ref().is_none_or(|set| set.contains(name))),
+            );
+            let mut subs = self.subscribers.lock().unwrap();
+            let mut index = 0;
+            subs.retain(|sub| {
+                index += 1;
+                // Never wait for a reader. Each holds at most one queued sample;
+                // its next delta is computed against its own last delivered state.
+                index > count
+                    || !matches!(
+                        sub.tx.try_send(rows.clone()),
+                        Err(TrySendError::Disconnected(_))
+                    )
+            });
+            if subs.is_empty() {
+                return;
+            }
+            drop(subs);
+            thread::sleep(PERIOD.saturating_sub(start.elapsed()));
+        }
+    }
+}
+
+pub(super) struct Subscription {
+    name: Option<Arc<str>>,
+    rx: mpsc::Receiver<Sample>,
+}
+
+impl Subscription {
+    pub(super) fn stream(self, out: &mut impl Write, grant: Option<&Grant>) -> io::Result<()> {
+        let mut previous: Option<Sample> = None;
+        let mut sent = Instant::now();
+        loop {
+            let sample = self.rx.recv_timeout(CHECK_ACCESS);
+            if grant.is_some_and(Grant::revoked) {
+                return write_frame(out, br#"{"error":"device access revoked"}"#);
+            }
+            match sample {
+                Ok(sample) => {
+                    let Ok(current) = &*sample else {
+                        return write_frame(out, br#"{"error":"cannot query session registry"}"#);
+                    };
+                    let last = previous.as_deref().and_then(|r| r.as_ref().ok());
+                    if let Some(event) = changes(last, current, self.name.as_deref()) {
+                        let bytes = serde_json::to_vec(&event)?;
+                        if bytes.len() > MAX_REPLY {
+                            return write_frame(out, br#"{"error":"watch event exceeds 16 MiB"}"#);
+                        }
+                        write_frame(out, &bytes)?;
+                        sent = Instant::now();
+                    }
+                    previous = Some(sample);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
+            // An idle receiver may disappear without sending a final request.
+            if sent.elapsed() >= HEARTBEAT {
+                write_frame(out, &[])?;
+                sent = Instant::now();
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Event<'a> {
+    event: &'static str,
+    sessions: Vec<&'a Value>,
+    removed: Vec<&'a str>,
+}
+
+fn changes<'a>(
+    previous: Option<&'a Rows>,
+    current: &'a Rows,
+    scope: Option<&str>,
+) -> Option<Event<'a>> {
+    let visible = |name: &str| scope.is_none_or(|s| s == name);
+    let mut sessions = Vec::new();
+    let mut removed = Vec::new();
+    for (name, row) in current {
+        if visible(name)
+            && !previous
+                .and_then(|p| p.get(name))
+                .is_some_and(|old| same(old, row))
+        {
+            sessions.push(row);
+        }
+    }
+    if let Some(previous) = previous {
+        for name in previous.keys() {
+            if visible(name) && !current.contains_key(name) {
+                removed.push(name.as_str());
+            }
+        }
+        if sessions.is_empty() && removed.is_empty() {
+            return None;
+        }
+    }
+    Some(Event {
+        event: if previous.is_none() {
+            "initial"
+        } else {
+            "change"
+        },
+        sessions,
+        removed,
+    })
+}
+
+// Age advances on every query, including while completely quiet. Only a new
+// output count, rate change, application hint or lifecycle change matters.
+fn same(a: &Value, b: &Value) -> bool {
+    if a["status"] != b["status"] {
+        return false;
+    }
+    let (a, b) = (&a["host"], &b["host"]);
+    if a["pid"] != b["pid"] || a["cols"] != b["cols"] || a["rows"] != b["rows"] {
+        return false;
+    }
+    let (a, b) = (&a["telemetry"], &b["telemetry"]);
+    a["activity"] == b["activity"]
+        && a["command"] == b["command"]
+        && a["vt"]["bytes_total"] == b["vt"]["bytes_total"]
+        && a["vt"]["bytes_per_second"] == b["vt"]["bytes_per_second"]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quiet_age_is_not_a_change_but_rate_decay_and_exit_are() {
+        let mut rows = Rows::from([(
+            "build".into(),
+            json!({"name":"build","status":"detached","host":{"pid":7,"telemetry":{"vt":{"bytes_total":20,"bytes_per_second":20,"last_output_ms_ago":4}}}}),
+        )]);
+        let before = rows.clone();
+        rows.get_mut("build").unwrap()["host"]["telemetry"]["vt"]["last_output_ms_ago"] =
+            json!(801);
+        assert!(changes(Some(&before), &rows, None).is_none());
+        rows.get_mut("build").unwrap()["host"]["telemetry"]["vt"]["bytes_per_second"] = json!(0);
+        let delta = changes(Some(&before), &rows, None).unwrap();
+        assert_eq!(
+            delta.sessions[0]["host"]["telemetry"]["vt"]["bytes_per_second"],
+            0
+        );
+        let exited = Rows::from([("build".into(), json!({"name":"build","status":"exited"}))]);
+        assert_eq!(
+            changes(Some(&rows), &exited, None).unwrap().sessions[0]["status"],
+            "exited"
+        );
+    }
+
+    #[test]
+    fn scope_applies_to_new_changed_and_forgotten_names() {
+        let mut rows = Rows::from([
+            ("public".into(), json!({"name":"public"})),
+            ("private".into(), json!({"name":"private"})),
+        ]);
+        let scope = Some("public");
+        let first = changes(None, &rows, scope).unwrap();
+        assert_eq!(first.sessions, [&json!({"name":"public"})]);
+        let previous = rows.clone();
+        rows.remove("private");
+        assert!(changes(Some(&previous), &rows, scope).is_none());
+        rows.clear();
+        assert_eq!(
+            changes(Some(&previous), &rows, scope).unwrap().removed,
+            ["public"]
+        );
+        assert!(changes(None, &rows, scope).unwrap().sessions.is_empty());
+    }
+}

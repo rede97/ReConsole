@@ -89,6 +89,20 @@ flowchart LR
 
 SSH 客户端打开无 PTY 的固定 `reconsole.exe bridge SERVICE` 命令。每个字段沿用上文的小端 u32 帧长。第一帧是 ASCII `ReConsole/device/v1`，服务回复 32 字节随机挑战。客户端下一帧为 `32 字节公钥 || 64 字节 Ed25519 签名 || 原始 UTF-8 JSON 请求`。签名消息为 `ReConsole/device/v1 || NUL || 小写服务名 || NUL || 挑战 || 原始请求`。不重编码 JSON。单个连接只接受一次签名请求；认证通过后回复普通应答，交互流沿用原有输入帧和 VT 输出格式。
 
+### 状态订阅（已实现）
+
+本机管理通道或签名设备请求 `{"op":"watch"}`，可带 `"name":"work"`；按名称授权的设备必须明确指定匹配的会话。服务先返回普通 `{"ok":true}`，然后只向客户端发送小端 u32 长度的 UTF-8 JSON 帧，不切换到 VT 模式。单帧上限 16 MiB。空帧是空闲心跳，不是状态事件，CLI 不输出它。错误帧 `{"error":"…"}` 或 EOF 结束本次订阅。撤销授权会终止已有订阅。
+
+```json
+{"event":"initial","sessions":[{"name":"work","status":"detached","host":{"pid":123,"cols":120,"rows":30}}],"removed":[]}
+{"event":"change","sessions":[{"name":"work","status":"exited"}],"removed":[]}
+{"event":"change","sessions":[],"removed":["work"]}
+```
+
+`initial` 是全量基线，之后按名称替换 `sessions` 中的整条记录，并删除 `removed` 中的名称。`host.telemetry` 在支持它的宿主上额外携带活动提示、命令结果和 VT 统计；老宿主省略。`last_output_ms_ago` 为采样当时的值，单纯的时间流逝不触发事件。收不到更新不代表任务结束。客户端重连后丢弃旧基线。
+
+每个服务实例仅在有订阅时运行一个采样线程，约每秒对关注范围的并集查询一次 `session.info`。不建立 VT 连接，不导出屏幕、历史、命令行或工作目录。每个订阅者最多排队一份共享样本，差异相对该连接自己的上次状态计算，慢读者可跳过中间状态，不拖慢其他人。最多 64 个订阅，预留管理连接。空闲约两秒发送心跳以发现断线，最后一个订阅退出后采样线程自动结束。服务或客户端重启不保留事件日志。
+
 ## 4. 移动端与多观察者提案（未实现）
 
 ### 应用接口与传输

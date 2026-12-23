@@ -18,6 +18,23 @@ use windows_sys::Win32::System::{Console::*, SystemInformation::GetSystemDirecto
 
 type Size = (u16, u16);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Call,
+    Attach,
+    Watch,
+}
+
+impl Mode {
+    fn for_request(request: &Value) -> Self {
+        match request["op"].as_str() {
+            Some("attach") => Self::Attach,
+            Some("watch") => Self::Watch,
+            _ => Self::Call,
+        }
+    }
+}
+
 fn check_service(service: &str) -> io::Result<()> {
     if !valid_name(service) {
         return Err(invalid("invalid service name"));
@@ -37,8 +54,8 @@ pub fn call(
     if ssh.is_none() && (remote.is_some() || config.is_some()) {
         return Err(invalid("--remote and --ssh-config require --ssh"));
     }
-    let attach = request["op"] == "attach";
-    let size = if attach && io::stdin().is_terminal() && io::stdout().is_terminal() {
+    let mode = Mode::for_request(&request);
+    let size = if mode == Mode::Attach && io::stdin().is_terminal() && io::stdout().is_terminal() {
         console_size()
     } else {
         None
@@ -66,7 +83,7 @@ pub fn call(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
             &bytes,
-            attach,
+            mode,
             size,
             auth,
         );
@@ -82,7 +99,7 @@ pub fn call(
         value
     } else {
         let pipe = ipc::connect(service)?;
-        exchange(pipe.try_clone()?, pipe, &bytes, attach, size, auth)?
+        exchange(pipe.try_clone()?, pipe, &bytes, mode, size, auth)?
     };
     if let Some(key) = identity {
         key.persist()?;
@@ -94,7 +111,7 @@ fn exchange(
     mut reader: impl Read + Send + 'static,
     mut writer: impl Write + Send + 'static,
     request: &[u8],
-    attach: bool,
+    mode: Mode,
     size: Option<Size>,
     auth: Option<(&str, &Identity)>,
 ) -> io::Result<Value> {
@@ -120,7 +137,22 @@ fn exchange(
             "invalid service reply",
         ));
     };
-    if !attach {
+    if mode == Mode::Watch {
+        let mut output = io::stdout().lock();
+        loop {
+            let frame = read_frame(&mut reader, MAX_REPLY)?;
+            if frame.is_empty() {
+                continue;
+            }
+            let event: Value = serde_json::from_slice(&frame)?;
+            if let Some(message) = event["error"].as_str() {
+                return Err(io::Error::other(message.to_owned()));
+            }
+            writeln!(output, "{event}")?;
+            output.flush()?;
+        }
+    }
+    if mode == Mode::Call {
         if result.get("pending").is_some()
             && let Some(check) = confirmation
         {
@@ -254,12 +286,12 @@ pub fn bridge(service: &str) -> io::Result<()> {
         let request = packet
             .get(device::HEADER..)
             .ok_or_else(|| invalid("invalid proof"))?;
-        let attach = serde_json::from_slice::<Value>(request)?["op"] == "attach";
+        let mode = Mode::for_request(&serde_json::from_slice(request)?);
         write_frame(&mut pipe, &packet)?;
         let response = read_frame(&mut pipe, MAX_REPLY)?;
-        Ok((pipe, response, attach))
+        Ok((pipe, response, mode))
     })();
-    let (pipe, response, attach) = match upstream {
+    let (mut pipe, response, mode) = match upstream {
         Ok(pair) => pair,
         Err(error) => {
             return write_frame(
@@ -269,14 +301,21 @@ pub fn bridge(service: &str) -> io::Result<()> {
         }
     };
     write_frame(&mut out, &response)?;
-    if attach
-        && serde_json::from_slice::<Value>(&response)?
-            .get("ok")
-            .is_some()
+    if serde_json::from_slice::<Value>(&response)?
+        .get("ok")
+        .is_none()
     {
-        relay(pipe.try_clone()?, pipe, true, None)?;
+        return Ok(());
     }
-    Ok(())
+    match mode {
+        Mode::Call => Ok(()),
+        Mode::Attach => relay(pipe.try_clone()?, pipe, true, None),
+        Mode::Watch => loop {
+            // Preserve length framing and idle heartbeats across the SSH channel.
+            let event = read_frame(&mut pipe, MAX_REPLY)?;
+            write_frame(&mut out, &event)?;
+        },
+    }
 }
 
 fn relay(

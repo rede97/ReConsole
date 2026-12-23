@@ -2,6 +2,7 @@
 //! credential storage, and the terminal stream; the registry never owns a PTY.
 use reconsole_protocol::valid_name;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub trait SessionBackend {
 pub enum Reply<T> {
     Data(Value),
     Attached(T),
+    /// Subscribe to one normalized session name or the complete registry.
+    Watch(Option<String>),
 }
 
 pub struct Registry<B> {
@@ -151,8 +154,7 @@ impl<B: SessionBackend> Registry<B> {
         Ok(record)
     }
 
-    fn list(&self) -> io::Result<Value> {
-        let mut entries = Vec::new();
+    fn visit_names(&self, mut visit: impl FnMut(&str)) -> io::Result<()> {
         for entry in fs::read_dir(self.backend.directory())? {
             let file = entry?.file_name();
             if let Some(name) = file
@@ -161,11 +163,51 @@ impl<B: SessionBackend> Registry<B> {
                 .and_then(|s| s.strip_suffix(".json"))
                 && valid_name(name)
             {
-                entries.push(self.info(name).unwrap_or_else(
-                    |e| json!({"name":name,"status":"unavailable","error":e.to_string()}),
-                ));
+                visit(name);
             }
         }
+        Ok(())
+    }
+
+    /// Sample only registered, requested hosts. Never load command lines or
+    /// working directories, acquire the interactive seat, or read screen text.
+    pub fn statuses(&self, selected: impl Fn(&str) -> bool) -> io::Result<BTreeMap<String, Value>> {
+        let mut rows = BTreeMap::new();
+        self.visit_names(|name| {
+            if !selected(name) {
+                return;
+            }
+            let row = match self.backend.info(name) {
+                Ok(Some(mut host)) => {
+                    let status = if host["attached"] == true {
+                        "attached"
+                    } else {
+                        "detached"
+                    };
+                    if let Some(fields) = host.as_object_mut() {
+                        fields.retain(|key, _| {
+                            matches!(key.as_str(), "pid" | "cols" | "rows" | "telemetry")
+                        });
+                    }
+                    let mut row = json!({"name":name, "status":status});
+                    row["host"] = host;
+                    row
+                }
+                Ok(None) => json!({"name":name, "status":"exited"}),
+                Err(_) => json!({"name":name, "status":"unavailable"}),
+            };
+            rows.insert(name.to_owned(), row);
+        })?;
+        Ok(rows)
+    }
+
+    fn list(&self) -> io::Result<Value> {
+        let mut entries = Vec::new();
+        self.visit_names(|name| {
+            entries.push(self.info(name).unwrap_or_else(
+                |e| json!({"name":name,"status":"unavailable","error":e.to_string()}),
+            ));
+        })?;
         entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         Ok(Value::Array(entries))
     }
@@ -175,9 +217,15 @@ impl<B: SessionBackend> Registry<B> {
         if op == "list" {
             return self.list().map(Reply::Data);
         }
+        if op == "watch" && req.get("name").is_none() {
+            return Ok(Reply::Watch(None));
+        }
         let name = string(req, "name")?.to_ascii_lowercase();
         if !valid_name(&name) {
             return Err(invalid("invalid session name"));
+        }
+        if op == "watch" {
+            return Ok(Reply::Watch(Some(name)));
         }
         let name = name.as_str();
         match op {

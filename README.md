@@ -48,6 +48,18 @@ reconsole attach work
 
 `status` 表示会话连接状态，与命令是否成功、是否仍有输出相互独立。进度和命令结果来自应用主动发送的 OSC 标记，不是进程诊断；计算中也可能没有输出。按会话授权的设备使用 `info NAME`。
 
+### 订阅状态变化
+
+```cmd
+reconsole watch
+reconsole watch work
+reconsole --ssh user@server --device phone.rckey watch work
+```
+
+`watch` 输出 JSON Lines。首条 `initial` 包含当前授权范围内的会话；之后 `change` 只包含新增或变化的 `sessions` 和已清理的名称 `removed`。客户端按 `name` 替换整条记录，收到 `initial` 时重建列表。`exited` 表示已退出但尚未 `forget`。指定名称时可在会话创建前开始等待。
+
+多个订阅共享服务端约每秒一次的状态采样，不占交互席位，不读取屏幕或历史。只有“距最后输出多久”随时间增加时不会重复推送。短于采样间隔的变化可能合并；这是当前状态，不是任务审计日志。按 **Ctrl+C** 停止订阅，不影响后台程序。连接断开后重新运行命令即可重新同步。
+
 ## 配对设备和 SSH
 
 本机同登录、同权限的管理命令无需配对。跨登录或 SSH 访问要求相同 Windows 用户、预先验证 SSH 主机密钥、配置 SSH 非交互登录，并通过设备配对。先在宿主机执行（已经启动的服务需先 `reconsole service stop`）：
@@ -78,7 +90,7 @@ reconsole --ssh user@server --device phone.rckey snapshot work
 reconsole --ssh user@server --device phone.rckey attach work
 ```
 
-- 默认仅观察（`list`、`info`、`snapshot`）；`--control` 增加交互、分离和缩放；`--manage` 再增加创建、停止和清理会话。按名称限定 `--session work` 后不允许枚举其他会话，直接用 `info work`。同名重建仍在授权范围内。输入权等同于以会话用户身份执行命令。
+- 默认仅观察（`list`、`watch`、`info`、`snapshot`）；`--control` 增加交互、分离和缩放；`--manage` 再增加创建、停止和清理会话。按名称限定 `--session work` 后不允许枚举其他会话，只能显式订阅 `watch work`。同名重建仍在授权范围内。输入权等同于以会话用户身份执行命令。
 - 宿主机执行 `reconsole devices revoke phone` 撤销设备并断开其交互流，不停止 Agent。设备密钥由客户端 Windows DPAPI 保护。丢失文件需撤销、重新配对。设备授权不限制已经拥有同账号 Shell 的人；如需限制 SSH 登录本身，应在 SSH 服务端单独限制权限。
 - 省略 `--ssh`、保留 `--device` 可在本机走相同签名流程。`--service NAME` 必须在两端相同。`--remote D:/Tools/reconsole.exe` 指定与远端服务相同的程序路径，不允许空格或 shell 表达式；`--ssh-config FILE` 选择本地 OpenSSH 配置。
 - SSH 仅运行 `reconsole.exe bridge SERVICE`，不分配 PTY、不监听网络端口或转发端口。未配对的旧版桥接客户端不能接入。移动 App 与 WebSocket 尚未提供，[协议和权限说明](docs/architecture.md)。

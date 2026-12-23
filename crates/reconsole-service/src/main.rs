@@ -1,6 +1,7 @@
 mod client;
 mod devices;
 mod server;
+mod watch;
 
 use reconsole_protocol::valid_name;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ const HELP: &str = "reconsole [--service NAME] [--ssh USER@HOST [--remote DRIVE:
   service status | service stop  Stop leaves hosted programs alive
   start NAME [--cwd DIR] [--history SIZE] -- PROGRAM [ARG ...]
   list | info NAME | snapshot NAME | attach NAME | detach NAME
+  watch [NAME]                   Stream status changes as JSON lines; Ctrl+C stops watching
   resize NAME COLS ROWS | stop NAME | forget NAME
   pair [--session NAME] [--control | --manage] [--json]   Show QR and 8-digit code
   pair cancel | devices | devices approve NAME CHECK | devices revoke NAME
@@ -98,6 +100,8 @@ fn request(args: &[&str], remote: bool) -> io::Result<Value> {
     Ok(match args {
         ["service", op @ ("status" | "stop")] => json!({"op":op}),
         ["list"] => json!({"op":"list"}),
+        ["watch"] => json!({"op":"watch"}),
+        ["watch", name] if valid_name(name) => json!({"op":"watch","name":name}),
         ["pair", "cancel"] => json!({"op":"pair.cancel"}),
         ["pair", "request", name] if valid_name(name) => {
             if io::stdin().is_terminal() {

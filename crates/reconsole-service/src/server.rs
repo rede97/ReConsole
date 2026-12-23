@@ -1,4 +1,5 @@
 use crate::devices::{self, Devices, Grant};
+use crate::watch::Hub;
 use reconsole_core::{Registry, Reply, SessionBackend, Terminal};
 use reconsole_protocol::device;
 use reconsole_protocol::{Input as InputFrame, MAX_REPLY, MAX_REQUEST, read_frame, write_frame};
@@ -13,12 +14,13 @@ use std::thread;
 struct Service<B> {
     name: String,
     allow_ssh: bool,
-    registry: Registry<B>,
+    registry: Arc<Registry<B>>,
+    watches: Arc<Hub>,
     devices: Mutex<Devices>,
     workers: AtomicUsize,
 }
 
-impl<B: SessionBackend> Service<B> {
+impl<B: SessionBackend + Send + Sync + 'static> Service<B> {
     fn device_request(
         &self,
         stream: &mut ipc::Stream,
@@ -84,6 +86,13 @@ impl<B: SessionBackend> Service<B> {
                 write_frame(&mut stream, br#"{"ok":true}"#)?;
                 return relay(&mut stream, terminal, access.as_deref());
             }
+            Ok(Reply::Watch(name)) => match self.watches.subscribe(&self.registry, name) {
+                Ok(subscription) => {
+                    write_frame(&mut stream, br#"{"ok":true}"#)?;
+                    return subscription.stream(&mut stream, access.as_deref());
+                }
+                Err(e) => json!({"error":e.to_string()}),
+            },
             Ok(Reply::Data(data)) => json!({"ok":data}),
             Err(e) => json!({"error":e.to_string()}),
         };
@@ -174,7 +183,8 @@ pub fn serve(name: &str, allow_ssh: bool) -> io::Result<()> {
         name: name.to_owned(),
         allow_ssh,
         devices: Mutex::new(Devices::load(backend.directory())?),
-        registry: Registry::new(backend)?,
+        registry: Arc::new(Registry::new(backend)?),
+        watches: Arc::default(),
         workers: AtomicUsize::new(0),
     });
     loop {

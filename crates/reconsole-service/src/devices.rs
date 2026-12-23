@@ -60,7 +60,7 @@ impl Grant {
         }
         let ok = match op {
             "list" => self.device.session.is_none(),
-            "info" | "snapshot" => true,
+            "info" | "snapshot" | "watch" => true,
             "attach" | "detach" | "resize" => self.device.role != Role::Observe,
             "start" | "kill" | "forget" => self.device.role == Role::Manage,
             _ => false,
@@ -274,6 +274,31 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_observer_can_only_watch_its_own_name() {
+        let grant = Grant {
+            device: Device {
+                name: "phone".into(),
+                key: [1; 32],
+                role: Role::Observe,
+                session: Some("work".into()),
+            },
+            revoked: AtomicBool::new(false),
+        };
+        let watch = json!({"op":"watch","name":"WORK"});
+        grant.authorize(&watch).unwrap();
+        for denied in [
+            json!({"op":"watch"}),
+            json!({"op":"watch","name":null}),
+            json!({"op":"watch","name":"other"}),
+            json!({"op":"attach","name":"work"}),
+        ] {
+            assert!(grant.authorize(&denied).is_err());
+        }
+        grant.revoked.store(true, Ordering::Release);
+        assert!(grant.authorize(&watch).is_err());
+    }
 
     #[test]
     fn expiration_and_attempt_limit_apply_to_both_invitation_formats() {
