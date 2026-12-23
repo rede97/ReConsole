@@ -16,7 +16,7 @@ fn main() -> io::Result<()> {
     let builder = runtime.session("build");
     #[cfg(windows)]
     let session = builder.get_or_start("cmd.exe", &["/d", "/q"])?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let session = builder.get_or_start("/bin/sh", &[])?;
     let mut tty = session.attach_sized(100, 30)?;
     tty.write_all(b"echo hello\r")?;
@@ -48,9 +48,11 @@ Cargo builds the library, not the adjacent host. Install the host in a trusted d
 | SDK 0.1 | Local host | Capabilities |
 | --- | --- | --- |
 | Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT and native screen snapshot. Paged history and activity require negotiated extensions. |
-| Linux (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
+| Linux and macOS (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
 
-Use `reconsole-tty-windows-{x64,arm64}.zip` or `reconsole-tty-unix-linux-x64.tar.gz` from [ReConsole Releases](https://github.com/rede97/ReConsole/releases). For source builds see the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) and [Linux](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) hosts. These names denote executables, not SDK dependencies. The persistent host from [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
+Choose `reconsole-tty-windows-{x64,arm64}.zip` or `reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz` from [ReConsole Releases](https://github.com/rede97/ReConsole/releases). For source builds see the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) and [Unix](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) hosts. These names denote executables, not SDK dependencies. The persistent host from [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
+
+Linux releases target glibc 2.17 (CentOS 7 user space). To keep that baseline, link your final application and its native dependencies for the same target, e.g. `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17` or `aarch64-unknown-linux-gnu.2.17`. The SDK alone cannot set your executable's minimum glibc version.
 
 The original v0.1.0 host does not advertise paged history or activity. Build the current persistent extension to use those features. An enabled history budget alone does not imply that paging is available.
 

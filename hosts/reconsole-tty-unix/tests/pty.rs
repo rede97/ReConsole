@@ -1,10 +1,11 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use reconsole::unix::LinuxBackend;
+use reconsole::unix::UnixBackend;
 use reconsole_tty::unix::{Channel, Namespace};
 use reconsole_tty::{SessionBackend, Terminal};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -42,7 +43,7 @@ fn expect(term: &impl Terminal, marker: &str) -> io::Result<()> {
 
 fn manager(stage: &str) -> io::Result<()> {
     let cwd = std::env::current_dir()?;
-    let backend = LinuxBackend::new("smoke")?;
+    let backend = UnixBackend::new("smoke")?;
     let start = |program, history| backend.start(SESSION, &cwd, &[program, "-i"], history);
     if stage == "cleanup" {
         let _ = backend.terminate(SESSION);
@@ -59,7 +60,17 @@ fn manager(stage: &str) -> io::Result<()> {
             backend.info(SESSION).unwrap_err().kind(),
             ErrorKind::NotFound
         );
+        // A non-CLOEXEC lock from the embedding application must not survive
+        // in the persistent host or its shell.
+        let lock = File::create("editor.lock")?;
+        lock.lock()?;
+        assert_eq!(
+            unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
         start("/bin/sh", 0)?;
+        drop(lock);
+        File::open("editor.lock")?.try_lock()?;
         let info = backend.info(SESSION)?.unwrap();
         assert!(!info.attached);
         fs::write("host.pid", info.pid.to_string())?;
@@ -118,7 +129,8 @@ fn manager(stage: &str) -> io::Result<()> {
     expect(&again, &format!("again:{shell}:28 91\r\n"))?;
     backend.terminate(SESSION)?;
     until(|| backend.info(SESSION).unwrap().is_none());
-    assert!(!Path::new(&format!("/proc/{shell}")).exists());
+    assert_eq!(unsafe { libc::kill(shell as libc::pid_t, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     assert_eq!(
         start("/bin/sh", 0).unwrap_err().kind(),
         ErrorKind::AlreadyExists
@@ -155,7 +167,9 @@ fn native_session() -> io::Result<()> {
     // Deploy an actual adjacent pair without modifying the build directory or
     // the parent test process's environment, even under concurrent test runs.
     let suffix = getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?;
-    let root = PathBuf::from(format!("/tmp/reconsole-smoke-{suffix:x}"));
+    let root = PathBuf::from("/tmp")
+        .canonicalize()?
+        .join(format!("reconsole-smoke-{suffix:x}"));
     DirBuilder::new().mode(0o700).create(&root)?;
     let exe = root.join("manager");
     let run = |stage: &str| {

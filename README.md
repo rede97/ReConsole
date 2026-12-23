@@ -15,7 +15,7 @@ fn main() -> io::Result<()> {
     let builder = runtime.session("project-a");
     #[cfg(windows)]
     let session = builder.history(256 * 1024).get_or_start("cmd.exe", &["/d", "/q"])?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let session = builder.get_or_start("/bin/sh", &[])?;
     let mut tty = session.attach_sized(100, 30)?;
     tty.write_all(b"echo hello\r")?;
@@ -29,7 +29,7 @@ fn main() -> io::Result<()> {
 `Runtime::sessions()` 列举注册，`get()` 只查找；`get_or_start()` 只在未注册时创建。并发创建通过命名空间锁协调，已退出、缺密钥或不可用的注册不会被覆盖。`terminate()` 请求退出；确认 `Status::Exited` 后才能 `forget()`。名称不区分大小写，命名空间不是同一用户下的安全沙箱。应用升级应保留宿主路径、用户和运行目录，Windows 还需保留登录身份及完整性级别。
 
 - Windows：`hosts/reconsole-tty-windows` 生成持久版 `OpenConsole.exe`，支持原生快照、历史分页和活动提示。不要使用仅支持无头 ConPTY 的同名程序，也不要替换系统文件。
-- Unix：`hosts/reconsole-tty-unix` 生成 `reconsole-pty`，首版仅支持 Linux。可交互、分离、缩放和接回原进程。当前只提供实时流，不还原断开期间的屏幕；快照和非零历史预算返回 `Unsupported`。尚无 macOS 实现或 Linux 服务端。
+- Unix：`hosts/reconsole-tty-unix` 为 Linux 和 macOS 分别生成 `reconsole-pty`。可交互、分离、缩放和接回原进程。当前只提供实时流，不还原断开期间的屏幕；快照和非零历史预算返回 `Unsupported`。这两个平台目前提供 SDK 和宿主，没有独立的服务或 CLI。
 - 编写新宿主请看 `cargo doc -p reconsole-tty --no-deps --open` 和[本机协议与权限边界](docs/architecture.md)。`reconsole-tty` 与客户端到服务的 `reconsole-protocol` 是两个不同协议。
 
 ### 图形前端和历史分页
@@ -38,11 +38,13 @@ fn main() -> io::Result<()> {
 
 - 只将 `Output::Bytes` 送给终端解析器。`Output::Commit(mark)` 标识已提交的历史边界。用 `view.history_page(mark.generation, mark.next, 128)` 读首个历史页，继续向前时传上一页第一行的 `line_id`。行内样式偏移按 UTF-8 字节计，不是终端列数。代次变化、淘汰和清屏后不可拼接失效页面。
 - `Output::Activity(state, initial)` 是应用报告的状态提示。`initial` 为真时只还原显示，不触发新通知。`capabilities()` 仅反映宿主明确同意的功能。
-- 历史兼容包 openconsole-rs v0.1.0 和 Linux PTY 不提供上述扩展。客户端仍可通过同一个解码器读取原始 VT。当前 Windows 宿主支持两项扩展，分页需要非零历史预算。`attach()`、`attach_sized()` 和服务的交互协议不插入新帧。
+- 历史兼容包 openconsole-rs v0.1.0 和 Unix PTY 不提供上述扩展。客户端仍可通过同一个解码器读取原始 VT。当前 Windows 宿主支持两项扩展，分页需要非零历史预算。`attach()`、`attach_sized()` 和服务的交互协议不插入新帧。
 
 ## 为什么让会话独立于窗口
 
 和 Agent 一起编程时，人可以守着一个终端反复输入、查看结果。让多个 Agent 在后台连续工作几小时后，人的问题变成了：**哪些会话需要我，现在从哪里接手，处理完能否直接离开？** 启动命令只是第一步。我们希望人离开时，Agent 能继续运行，图形界面和渲染缓存则可以全部释放，把内存留给任务本身。
+
+**下一代终端应该把更多内存留给 Agent。** 在 Windows 上，[openconsole-rs](https://github.com/rede97/openconsole-rs) 已经维护了原生屏幕和光标。ReConsole 的持久版宿主可以在重连时直接读回屏幕，服务不必为每个后台会话再解析一遍 VT、维护另一份网格。需要回滚时再按会话分配有上限的历史缓冲。
 
 ## 构建与部署
 
@@ -51,7 +53,8 @@ fn main() -> io::Result<()> {
 - `reconsole-setup-{x64,arm64}.exe`：仅安装给当前用户，默认目录为 `%LOCALAPPDATA%\Programs\ReConsole`。向导可选择添加到用户 PATH、登录自启动、立即启动和允许配对设备通过 SSH 访问。SSH 默认关闭。不启用自启动时注册禁用的任务，仍可手动启动。
 - `reconsole-windows-{x64,arm64}.zip`：解压到可信本地目录。直接执行 `reconsole service start` 即可，不会修改任务计划、PATH 或登录设置。
 - `reconsole-tty-windows-{x64,arm64}.zip`：仅含嵌入应用所需的宿主与许可，既不安装也不启动服务。
-- `reconsole-tty-unix-linux-x64.tar.gz`：Linux 独立宿主与许可。解压后保留 `reconsole-pty` 的可执行权限。
+- `reconsole-tty-unix-linux-{x64,arm64}.tar.gz`：Linux 独立宿主，glibc 2.17 起（CentOS 7 用户态）。
+- `reconsole-tty-unix-macos-{x64,arm64}.tar.gz`：macOS 独立宿主。Intel 选 x64，Apple Silicon 选 arm64。两个系统解压后都要保留 `reconsole-pty` 的可执行权限。
 
 安装程序只管理 `default` 实例。升级或完整卸载前，先结束仍在使用这个目录下 `OpenConsole.exe` 的会话（仅分离不够），关闭客户端并停止其他服务实例。在“已安装的应用”中卸载不会删除用户配置和凭据。**如果要保留运行中的会话，只移除登录任务，不要卸载程序文件。**
 
@@ -79,7 +82,9 @@ cp hosts/target/release/OpenConsole.exe target/release/
 
 ARM64 原生工具链使用 `arm64`。宿主工程只接收预编译的 Core、资源和清单，不下载或编译原生源码。标准版 `openconsole-rs` 仍只提供无头 ConPTY 入口。
 
-**Linux**：运行 `cargo build --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-unix`，将 `hosts/target/release/reconsole-pty` 与使用 `reconsole` SDK 的应用放在一起。
+**Linux 和 macOS**：原生开发构建运行 `cargo build --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-unix`，将 `hosts/target/release/reconsole-pty` 与使用 `reconsole` SDK 的应用放在一起。
+
+所有 ReConsole Linux 发布程序（含宿主和链接 SDK 的客户端）以 glibc 2.17 为基线。仅 Linux 使用 Zig 和 `cargo-zigbuild`，目标为 `x86_64-unknown-linux-gnu.2.17` 或 `aarch64-unknown-linux-gnu.2.17`。第三方应用也需按此基线链接最终可执行文件；依赖 SDK 不会自动降低系统库版本。见 [Unix 构建与验证](hosts/reconsole-tty-unix/README.md)。
 
 ReConsole 使用[本机协议 v1](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md)，不是任意同名的 Windows 系统程序。请勿替换系统文件。升级时先在独立目录验证宿主兼容性；已有宿主在退出前仍需保留原安装路径。
 
@@ -244,7 +249,7 @@ cargo check --release -p reconsole-service -p reconsole-login
 cargo test --release -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-login -p reconsole-protocol
 ```
 
-设置 `RECONSOLE_TEST_HOST` 为平台宿主的绝对路径，再执行真实多进程重连测试。在 Linux 上另执行 `cargo test --manifest-path hosts/Cargo.toml --release --locked -p reconsole-tty-unix --test pty`。Windows 独立宿主测试需要把新构建的 `reconsole.exe` 复制到 `hosts/target/release/`，并执行 `cargo --config "$OPENCONSOLE_CORE_CONFIG" test --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-windows`。
+设置 `RECONSOLE_TEST_HOST` 为平台宿主的绝对路径，再执行真实多进程重连测试。在 Linux 和 macOS 上另执行 `cargo test --manifest-path hosts/Cargo.toml --release --locked -p reconsole-tty-unix --test pty`。Windows 独立宿主测试需要把新构建的 `reconsole.exe` 复制到 `hosts/target/release/`，并执行 `cargo --config "$OPENCONSOLE_CORE_CONFIG" test --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-windows`。
 
 ```cmd
 cargo test --release -p reconsole --test smoke -- --ignored --nocapture
@@ -254,7 +259,7 @@ cargo test --release -p reconsole --test smoke -- --ignored --nocapture
 
 先构建 Release 并配置 `OPENCONSOLE_CORE_CONFIG`，在 Git Bash 下运行 `bash packaging/windows/package.sh x64` 或 `bash packaging/windows/package.sh arm64`。需要 Inno Setup 6.5+ 和系统 `tar.exe`；可用 `ISCC` 指定编译器、`RELEASE_DIR` 指定对应架构的 Rust 产物目录。脚本校验三个程序的 PE 架构，输出到 `target/dist/`。
 
-[Windows 工作流](.github/workflows/windows.yml) 使用变量 `OPENCONSOLE_CORE_SDK_RUN` 指定可信的 openconsole-rs Windows 构建运行编号，读取其中的 `core-sdk-x64`、`core-sdk-arm64`。SDK 过期或编译器变更时需重新导出。未设置时普通 CI 只验证客户端和旧版兼容性，发布标签则拒绝打包，不会把旧宿主冒充为当前版本。推送匹配工作区版本的 `v<版本>` 标签时同时验证 Linux 宿主，全部通过才发布二进制和 `SHA256SUMS`。
+[Windows 工作流](.github/workflows/windows.yml) 使用变量 `OPENCONSOLE_CORE_SDK_RUN` 指定可信的 openconsole-rs Windows 构建运行编号，读取其中的 `core-sdk-x64`、`core-sdk-arm64`。SDK 过期或编译器变更时需重新导出。未设置时普通 CI 只验证客户端和旧版兼容性，发布标签则拒绝打包，不会把旧宿主冒充为当前版本。推送匹配工作区版本的 `v<版本>` 标签时同时运行 [Unix 工作流](.github/workflows/unix.yml)，Linux 和 macOS 各自的 x86_64、ARM64 构建和测试全部通过后才发布二进制和 `SHA256SUMS`。
 
 ### Rust 库发布
 

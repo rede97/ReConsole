@@ -10,7 +10,7 @@ mod windows;
 
 #[cfg(windows)]
 const SHELL: (&str, &[&str]) = ("cmd.exe", &["/d", "/q"]);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const SHELL: (&str, &[&str]) = ("/bin/sh", &[]);
 
 fn wait_for(session: &Session, status: Status) -> io::Result<()> {
@@ -34,7 +34,7 @@ fn interact(terminal: &mut Terminal) -> io::Result<()> {
     // Neither command contains the expected output as a literal substring.
     #[cfg(windows)]
     terminal.write_all(b"echo sdk-^o^k\r")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     terminal.write_all(b"printf 'sdk-%s\\n' ok\r")?;
     let mut output = Vec::new();
     let mut buf = [0; 4096];
@@ -64,7 +64,7 @@ fn display_stream(session: &Session) -> io::Result<()> {
     assert_eq!((host.cols, host.rows), (99, 29));
     #[cfg(windows)]
     view.input(b"echo view-^o^k\r")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     view.input(b"printf 'view-%s\\n' ok\r")?;
     let mut output = Vec::new();
     let mut buf = [0; 113];
@@ -182,7 +182,7 @@ fn persistent_shell() -> io::Result<()> {
         .as_nanos();
     let namespace = format!("smoke-{}-{nonce:x}", std::process::id());
     let _cleanup = Cleanup(Runtime::open(&namespace)?);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let runtime = &_cleanup.0;
         assert_eq!(
@@ -244,7 +244,7 @@ fn persistent_shell() -> io::Result<()> {
     interact(&mut terminal)?;
     #[cfg(windows)]
     assert!(session.snapshot()?.text.contains("sdk-ok"));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     assert_eq!(
         session.snapshot().unwrap_err().kind(),
         ErrorKind::Unsupported

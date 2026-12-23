@@ -1,4 +1,4 @@
-//! Linux client for the v1 terminal protocol. The adjacent `reconsole-pty`
+//! Unix client for the v1 terminal protocol. The adjacent `reconsole-pty`
 //! executable owns the PTY and application independently of the SDK.
 use reconsole_tty::unix::{Channel, Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer};
 use reconsole_tty::{
@@ -20,11 +20,11 @@ use std::thread;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Linux session client used by [`crate::Runtime::open`]. Ship `reconsole-pty`
+/// Unix session client used by [`crate::Runtime::open`]. Ship `reconsole-pty`
 /// beside the application executable. Keep the UID and `XDG_RUNTIME_DIR`
 /// stable across restarts; when unset, rendezvous and records live under
-/// `/tmp/reconsole-UID`.
-pub struct LinuxBackend {
+/// `/tmp/reconsole-UID` on Linux or `/private/tmp/reconsole-UID` on macOS.
+pub struct UnixBackend {
     scope: Arc<Namespace>,
 }
 
@@ -45,6 +45,30 @@ fn locked_by_host(file: &File) -> io::Result<bool> {
     }
 }
 
+// Called in the single-threaded child after fork. Do not close Command's
+// exec-error pipe early: mark it and all non-stdio FDs close-on-exec.
+fn isolate_descriptors() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    // macOS, kernels without CLOSE_RANGE_CLOEXEC, or a blocked syscall.
+    for fd in close_fds::iter_open_fds(3) {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn grid(cols: u16, rows: u16) -> io::Result<Value> {
     if !valid_grid(cols, rows) {
         return Err(ErrorKind::InvalidInput.into());
@@ -52,7 +76,7 @@ fn grid(cols: u16, rows: u16) -> io::Result<Value> {
     Ok(json!({"cols":cols,"rows":rows}))
 }
 
-impl LinuxBackend {
+impl UnixBackend {
     /// Open a private namespace without creating a host or listening socket.
     pub fn new(service: &str) -> io::Result<Self> {
         Ok(Self {
@@ -136,8 +160,8 @@ impl Session {
     }
 }
 
-impl SessionBackend for LinuxBackend {
-    type Stream = LinuxTerminal;
+impl SessionBackend for UnixBackend {
+    type Stream = UnixTerminal;
 
     fn directory(&self) -> &Path {
         self.scope.directory()
@@ -155,7 +179,7 @@ impl SessionBackend for LinuxBackend {
         if history != 0 {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
-                "Linux PTY history is not supported",
+                "Unix PTY history is not supported",
             ));
         }
         if args.first().is_none_or(|arg| arg.is_empty()) || !cwd.is_absolute() {
@@ -178,17 +202,10 @@ impl SessionBackend for LinuxBackend {
         // from the caller's terminal and don't inherit any SDK user's open FDs.
         unsafe {
             command.pre_exec(|| {
-                if libc::setsid() < 0
-                    || libc::syscall(
-                        libc::SYS_close_range,
-                        3u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) < 0
-                {
+                if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(())
+                isolate_descriptors()
             });
         }
         let mut child = command.spawn()?;
@@ -309,17 +326,17 @@ impl SessionBackend for LinuxBackend {
         };
         session.request("session.attach", params)?;
         let vt = session.connect(Channel::Vt)?;
-        Ok(LinuxTerminal { session, vt })
+        Ok(UnixTerminal { session, vt })
     }
 }
 
 /// The single interactive seat. Dropping it closes only the VT connection.
-pub struct LinuxTerminal {
+pub struct UnixTerminal {
     session: Session,
     vt: UnixStream,
 }
 
-impl Terminal for LinuxTerminal {
+impl Terminal for UnixTerminal {
     fn read(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
         Timed::new(&self.vt, Duration::from_millis(timeout_ms.max(1).into())).read(buf)
     }

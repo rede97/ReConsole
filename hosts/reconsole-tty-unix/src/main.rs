@@ -1,13 +1,13 @@
-//! One detached Linux PTY owner per session, launched by the `reconsole` SDK.
-#[cfg(not(target_os = "linux"))]
-compile_error!("reconsole-pty requires Linux");
+//! One detached Unix PTY owner per session, launched by the `reconsole` SDK.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("reconsole-pty requires Linux or macOS");
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod host;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pty;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> std::io::Result<()> {
     host::run()
 }

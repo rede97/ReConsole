@@ -37,7 +37,7 @@ mod model;
 mod output;
 #[cfg(test)]
 mod tests;
-#[cfg(all(target_os = "linux", feature = "unix"))]
+#[cfg(all(feature = "unix", any(target_os = "linux", target_os = "macos")))]
 pub mod unix;
 
 pub use auth::{authenticate_client, authenticate_server};

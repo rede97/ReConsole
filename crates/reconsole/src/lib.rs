@@ -1,7 +1,7 @@
 //! Persistent native terminal sessions, without a management service.
 //!
 //! Ship the per-session host next to your executable: `OpenConsole.exe` on
-//! Windows or `reconsole-pty` on Linux. Use the same user and namespace on
+//! Windows or `reconsole-pty` on Linux and macOS. Use the same user and namespace on
 //! subsequent launches. Dropping SDK handles never terminates the program.
 //!
 //! ```no_run
@@ -13,7 +13,7 @@
 //!     let builder = runtime.session("build").cwd(std::env::current_dir()?);
 //!     #[cfg(windows)]
 //!     let session = builder.history(256 * 1024).get_or_start("cmd.exe", &["/d"])?;
-//!     #[cfg(target_os = "linux")]
+//!     #[cfg(unix)]
 //!     let session = builder.get_or_start("/bin/sh", &[])?;
 //!     let mut terminal = session.attach_sized(100, 30)?;
 //!     terminal.write_all(b"echo hello\r")?;
@@ -31,8 +31,8 @@
 //! Use [`Session::attach_view`] for a renderer that also understands scrollback
 //! and application activity. [`Session::attach`] always returns unframed VT.
 
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("reconsole requires Windows or Linux");
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+compile_error!("reconsole requires Windows, Linux or macOS");
 
 mod backend;
 mod registry;
@@ -41,7 +41,7 @@ mod view;
 pub mod windows;
 
 use backend::Backend;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use backend::unix;
 pub use reconsole_tty::{
     Activity, ActivityKind, Boundary, Capabilities, HistoryLine, HistoryPage, HostInfo, Output,
@@ -225,7 +225,7 @@ impl Session {
     /// Acquire the interactive seat and request typed display events.
     ///
     /// Only capabilities explicitly acknowledged by the host are used.
-    /// An older host or Linux PTY can still supply raw terminal bytes
+    /// An older host or Unix PTY can still supply raw terminal bytes
     /// through the same [`View::decoder`] interface.
     pub fn attach_view(&self, cols: u16, rows: u16) -> io::Result<View> {
         grid(cols, rows)?;

@@ -12,6 +12,8 @@ ReConsole 的目标是让前端可以退出，而原来的控制台应用继续�
 
 这个场景决定了资源分配：**后台成本按存活会话计算，图形界面的成本只应随可见视图增长。** 查询列表不需要为每个会话打开 VT 流。完全退出客户端时，前端网格、字形缓存和窗口缓冲应一起释放；宿主只保留继续运行和恢复所需的状态，以及用户选择开启的有界历史。
 
+Windows 上，分离的是宿主与前端的生命周期，不是把同一份屏幕再搬到中间服务。持久版宿主复用 openconsole-rs 的原生控制台，重连时直接读回活动屏幕。服务不必持续解析每个会话的 VT 输出来同步第二份网格和光标，省下的常驻内存留给 Agent。Unix PTY 只提供字节流，不能直接套用这一读屏方案。
+
 ### 为什么预研轻量客户端
 
 在一台 Windows 机器上观察到，TTerm 3.0.11 运行约 15.6 小时、窗口为 3840 × 2088、带三个本地控制台宿主时，主程序与六个 WebView2 进程的私有工作集合计约 702 MiB，其中 GPU 子进程约 545 MiB。七次采样取中位数，未计入控制台宿主和应用。这是系统内存，不是独立显存。
@@ -50,7 +52,7 @@ ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普
 
 **会话内核。** Windows 使用 ConDrv 和原生 TextBuffer。Linux 原生 PTY 只提供终端设备和字节流，不提供可直接读回的完整屏幕。要在所有客户端退出后仍能恢复当前主备屏、光标和模式，Unix 宿主还需要在分离期间维护会话级屏幕状态。不能靠重放任意截断的日志代替快照。
 
-**本机鉴权。** Windows 用命名管道、访问令牌和 DPAPI；Linux 用用户独占的 Unix 域套接字、`SO_PEERCRED` 和本机密钥。宿主和客户端都必须验证对端。相同 UID 不等于同一登录会话，也不等于同一应用。命名空间只用于分组。
+**本机鉴权。** Windows 用命名管道、访问令牌和 DPAPI；Unix 用用户独占的域套接字、内核对端凭据和本机密钥。宿主和客户端都必须验证对端。相同 UID 不等于同一登录会话，也不等于同一应用。命名空间只用于分组。
 
 ## 2. 平台适配与运行路径
 
@@ -59,8 +61,8 @@ ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普
 - `reconsole-protocol`：跨平台的服务帧格式，不是 Windows 宿主协议。一次请求使用小端 u32 长度和 UTF-8 JSON，请求最大 64 KiB，应答最大 16 MiB。成功 attach 后服务端输出原始 VT；客户端继续发送带长度的帧，空帧为分离，`00` 加字节流为输入，`01` 加两个小端 u16 为列、行。终端输入不得混入 JSON 回复。
 - `reconsole-tty`：定义 `SessionBackend`、双向 `Terminal`、`HostInfo` 和 `Snapshot`，提供兼容 [OpenConsole v0.1.0](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md) 的本机协议编解码与密钥证明，不依赖 Windows、平台实现或会话注册。
 - `reconsole` 的 `backend/windows` 和 `backend/unix` 是宿主客户端，负责启动、连接、核验宿主以及在重连时读取凭据。客户端不链接宿主，构建 `reconsole` 不会构建终端进程。
-- `hosts/` 为独立 Cargo 工作区。`reconsole-tty-windows` 生成持久版 `OpenConsole.exe`，消费预编译的 Core SDK；`reconsole-tty-unix` 生成 `reconsole-pty`，直接持有 Linux PTY。两者都实现 `reconsole-tty` v1。Windows 原生源码及其构建保留在独立的 openconsole-rs 工程，服务和 SDK 的 Cargo 依赖图均不含它。
-- `reconsole-platform-windows`：提供 Windows 令牌、管道与凭据保护，供 Windows 客户端、宿主、服务及登录工具共用。设备签名仅由服务启用。Linux 客户端和宿主以 `reconsole-tty` 的可选 `unix` 功能共享本机地址、对端身份与超时处理。
+- `hosts/` 为独立 Cargo 工作区。`reconsole-tty-windows` 生成持久版 `OpenConsole.exe`，消费预编译的 Core SDK；`reconsole-tty-unix` 生成 `reconsole-pty`，直接持有 Linux 或 macOS PTY。两者都实现 `reconsole-tty` v1。Windows 原生源码及其构建保留在独立的 openconsole-rs 工程，服务和 SDK 的 Cargo 依赖图均不含它。
+- `reconsole-platform-windows`：提供 Windows 令牌、管道与凭据保护，供 Windows 客户端、宿主、服务及登录工具共用。设备签名仅由服务启用。Unix 客户端和宿主以 `reconsole-tty` 的可选 `unix` 功能共享本机地址、对端身份与超时处理。
 - Windows 用 `--persistent` 和一次性匿名管道 `--auth-handle` 启动同目录 `OpenConsole.exe`，只继承管道读端。启动前独占保存凭据，沿用用户 SID、登录 SID 和命名空间上下文，兼容旧的用户 DPAPI 文件。仅在用户 DPAPI 报拒绝访问时，用 `CryptProtectMemory(SAME_LOGON)` 将宿主能力绑定当前登录，再用机器 DPAPI 封装该密文；即使取得外层内容，另一登录也不能直接取得会话密钥。文件仍只授权当前用户。设备私钥始终只用用户 DPAPI，不能按此方式替代。
 - `.ctl` 传输 JSON-RPC 控制请求，`.vt` 传输交互字节，`.snap` 分块导出活动页。每条管道均核对服务端进程身份、映像路径和双方 HMAC-SHA256 证明；启动与数据连接另核对预期 PID。握手失败不降级，不回退到系统 ConPTY。宿主版本可独立更新，但必须保持命令行、命名管道、认证和帧格式兼容。
 - `reconsole-service`：Windows 用户级守护进程、命令行和 SSH 桥接。服务停止只释放管理连接；宿主自行维护屏幕和可选历史。服务重启通过注册信息和凭据重新查询宿主，不依赖旧 PID。
@@ -79,11 +81,13 @@ SDK 提供两个不混用的接口。`attach()` 和 `attach_sized()` 只消费�
 
 分页使用独立 `hist` 通道，控制请求为 `session.history`，参数包含 `format:"lines"`、协商返回的 `session_id`、`generation`、排他游标 `before` 和 `rows`（1–128）。通道绑定已确认的宿主 PID 和原认证方式。按从旧到新返回的行包含 `line_id`、文本、软换行标志和可选样式段。页面可能因字节预算不足而缩短；过期游标返回空页及当前边界，不能据此替换实时流中的提交标记。活动由应用声明，不作为进程状态或权限依据。
 
-### Unix：Linux PTY 首版与后续设计
+### Unix：Linux 和 macOS PTY 与后续设计
 
-当前 SDK 直接启动相邻 `reconsole-pty`，每个会话一个进程，独占 PTY master。已支持分离期间排空输出、独占接入、双向实时流、网格调整、进程退出和 SDK 重启后重连。使用 `$XDG_RUNTIME_DIR/reconsole` 或 `/tmp/reconsole-<UID>` 私有目录（0700）、0600 会话密钥和本机 Unix 流套接字。Linux 与 Windows 共享 `ctl` 和 `vt` 语义。仅 Linux 已接入；不把 Linux 专有的 `SO_PEERCRED`、`prctl` 等当作 macOS 接口。
+当前 SDK 直接启动相邻 `reconsole-pty`，每个会话一个进程，独占 PTY master。已支持分离期间排空输出、独占接入、双向实时流、网格调整、进程退出和 SDK 重启后重连。使用 `$XDG_RUNTIME_DIR/reconsole` 私有目录（0700）、0600 会话密钥和本机 Unix 流套接字。未设置运行目录时 Linux 使用 `/tmp/reconsole-<UID>`，macOS 使用 `/private/tmp/reconsole-<UID>`。Unix 与 Windows 共享 `ctl` 和 `vt` 语义。Linux 通过 `SO_PEERCRED`、macOS 通过 `LOCAL_PEERCRED` 和 `LOCAL_PEERPID` 检查对端。Linux 另用 `PR_SET_PDEATHSIG` 避免宿主意外退出后遗留 Shell，macOS 没有此保证。
 
-以下为后续设计目标，不是已实现的屏幕、历史、macOS 或 Unix 服务能力。PTY 不是模拟器，首版不提供快照与回滚。实现方式尚未确定。
+Linux 的宿主和 SDK 客户端均以 glibc 2.17 为发布基线。启动时 SDK 隔离标准流之外的文件描述符；内核不支持 `close_range(CLOSE_RANGE_CLOEXEC)` 时逐个设置 `FD_CLOEXEC`，不要求 Linux 5.11。
+
+以下为后续设计目标，不是已实现的屏幕、历史或 Unix 服务能力。PTY 不是模拟器，首版不提供快照与回滚。实现方式尚未确定。
 
 ```mermaid
 flowchart LR
@@ -100,7 +104,7 @@ flowchart LR
 
 历史默认关闭。开启后按字节预算保留主屏滚出的行、样式和软换行标记，按完整记录淘汰。备用屏重绘不写入主屏回滚。先恢复当前屏幕，再按需向前分页；页游标绑定会话代次和行号，遇到淘汰或同名重建时显式告知历史截断或失效，不能拼接不同会话的内容。历史只驻留宿主内存，不把原始 VT 日志回放为输入。
 
-**本机接口与授权。** 服务和各宿主分别在用户独占的运行目录（如 `$XDG_RUNTIME_DIR/reconsole/`，权限 `0700`）中建立路径型 Unix 流套接字，不开放 TCP。对端用 `SO_PEERCRED` 双向检查 UID 等内核身份；服务与宿主再以独立的会话密钥和新鲜挑战相互认证，绑定协议版本、会话实例和通道用途。密钥经受限描述符交接，不进入命令行、环境或 Agent 继承的描述符。设备只获得服务授权，不取得宿主密钥。同一 UID 下的恶意程序隔离仍需额外的系统安全边界。
+**本机接口与授权。** 服务和各宿主分别在用户独占的运行目录（如 `$XDG_RUNTIME_DIR/reconsole/`，权限 `0700`）中建立路径型 Unix 流套接字，不开放 TCP。对端用平台套接字凭据双向检查 UID 等内核身份；服务与宿主再以独立的会话密钥和新鲜挑战相互认证，绑定协议版本、会话实例和通道用途。密钥经受限描述符交接，不进入命令行、环境或 Agent 继承的描述符。设备只获得服务授权，不取得宿主密钥。同一 UID 下的恶意程序隔离仍需额外的系统安全边界。
 
 客户端沿用 `reconsole-protocol` 的长度帧、设备认证和 `SessionBackend` 对应的操作语义，远程仍走 SSH 固定桥接命令。宿主本机协议按版本协商能力，统一控制、交互、快照和历史的语义与错误处理，不要求 Linux 仿造 Windows 命名管道。`watch` 只取元数据，`snapshot` 和历史只读且不占交互席位，`attach` 才开启实时流；分离或撤销立即停止转发。历史分页需要另行协商，当前服务协议尚未提供该操作。
 

@@ -17,7 +17,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-The Windows and Unix implementations live in the separate [hosts workspace](https://github.com/rede97/ReConsole/tree/main/hosts). The SDK contains their clients. The optional `unix` feature exposes Linux address, peer-credential and I/O deadline helpers without building a PTY host.
+The Windows and Unix implementations live in the separate [hosts workspace](https://github.com/rede97/ReConsole/tree/main/hosts). The SDK contains their clients. The optional `unix` feature exposes Linux and macOS address, peer-credential and I/O deadline helpers without building a PTY host.
 
 ## Channel contract
 

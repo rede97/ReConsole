@@ -13,10 +13,10 @@ keywords = ["terminal", "pty", "ipc", "protocol", "openconsole"]
 categories = ["command-line-interface", "encoding"]
 
 [features]
-unix = ["dep:rustix"]
+unix = ["dep:nix"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["net", "process"], optional = true }
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix = { version = "0.31", features = ["socket", "user"], optional = true }
 
 [dependencies]
 getrandom = "0.4"

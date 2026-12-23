@@ -26,6 +26,7 @@ impl Pty {
         let program = args.next().ok_or(ErrorKind::InvalidInput)?;
         let (cols, rows) = (80, 24);
         let (mut master, mut slave) = (-1, -1);
+        let mut initial = window(cols, rows);
         // SAFETY: openpty returns two fresh descriptors on success; use the
         // system's default terminal line discipline and no pathname buffer.
         let (master, slave) = unsafe {
@@ -33,8 +34,8 @@ impl Pty {
                 &mut master,
                 &mut slave,
                 ptr::null_mut(),
-                ptr::null(),
-                &window(cols, rows),
+                ptr::null_mut(),
+                &raw mut initial,
             ) < 0
             {
                 return Err(io::Error::last_os_error());
@@ -59,14 +60,15 @@ impl Pty {
             cmd.env("TERM", "xterm-256color");
         }
         // SAFETY: no allocation or application locks after fork. fd 0 has
-        // already been redirected to the slave. Arm the death signal before
-        // checking the parent to close the fork/prctl race on launch failure.
+        // already been redirected to the slave. On Linux, arm the death signal
+        // before checking the parent to close the fork/prctl race.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
-                    || libc::setsid() < 0
-                    || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0
-                {
+                #[cfg(target_os = "linux")]
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::getppid() != parent {

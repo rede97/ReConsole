@@ -1,9 +1,9 @@
-//! Linux rendezvous, peer verification and socket deadlines for protocol v1.
+//! Unix rendezvous, peer verification and socket deadlines for protocol v1.
 //! Available with the `unix` feature. Both ends must use the same runtime
 //! directory, independent of the hosted program's working directory.
 use crate::valid_name;
-use rustix::net::sockopt::socket_peercred;
-use rustix::process::{geteuid, getuid};
+use nix::sys::socket::{getsockopt, sockopt};
+use nix::unistd::{geteuid, getuid};
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -25,7 +25,7 @@ pub enum Channel {
     Vt,
 }
 
-/// Private rendezvous paths and identity shared by the SDK and Linux PTY host.
+/// Private rendezvous paths and identity shared by the SDK and Unix PTY host.
 pub struct Namespace {
     name: String,
     owner: String,
@@ -58,7 +58,7 @@ fn ensure_private(path: &Path, uid: u32) -> io::Result<()> {
 
 impl Namespace {
     /// Validate the UID and create or open a private namespace under
-    /// `XDG_RUNTIME_DIR`, or `/tmp/reconsole-UID` when it is unset or empty.
+    /// `XDG_RUNTIME_DIR`, or a private `reconsole-UID` under the system temp root.
     pub fn new(name: &str) -> io::Result<Self> {
         if !valid_name(name) {
             return Err(ErrorKind::InvalidInput.into());
@@ -76,7 +76,11 @@ impl Namespace {
                 private(&base, uid)?;
                 base.join("reconsole")
             }
+            #[cfg(target_os = "linux")]
             None => PathBuf::from(format!("/tmp/reconsole-{uid}")),
+            // /tmp is a symlink on macOS. Keep the no-symlink rule below.
+            #[cfg(target_os = "macos")]
+            None => PathBuf::from(format!("/private/tmp/reconsole-{uid}")),
         };
         // A private leaf is not enough when another user can rename its parent.
         // Accept sticky /tmp, but never traverse symlinks or foreign directories.
@@ -140,9 +144,17 @@ impl Namespace {
 /// Return the kernel-reported peer PID after checking its UID and, when
 /// supplied, the expected process. This does not replace the session key proof.
 pub fn peer(stream: &UnixStream, expected: Option<u32>) -> io::Result<u32> {
-    let cred = socket_peercred(stream)?;
-    let pid = cred.pid.as_raw_nonzero().get();
-    if cred.uid != geteuid() || pid <= 0 || expected.is_some_and(|id| id != pid as u32) {
+    #[cfg(target_os = "linux")]
+    let (uid, pid) = {
+        let cred = getsockopt(stream, sockopt::PeerCredentials)?;
+        (cred.uid(), cred.pid())
+    };
+    #[cfg(target_os = "macos")]
+    let (uid, pid) = (
+        getsockopt(stream, sockopt::LocalPeerCred)?.uid(),
+        getsockopt(stream, sockopt::LocalPeerPid)?,
+    );
+    if uid != geteuid().as_raw() || pid <= 0 || expected.is_some_and(|id| id != pid as u32) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "unexpected Unix peer",

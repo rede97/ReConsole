@@ -198,7 +198,7 @@ impl Host {
                 return write_reply(
                     &mut io,
                     id,
-                    Err((-32601, "Linux PTY has no screen or history readback")),
+                    Err((-32601, "Unix PTY has no screen or history readback")),
                 );
             }
             _ => return write_reply(&mut io, id, Err((-32601, "unsupported method"))),

@@ -1,20 +1,31 @@
 # reconsole-tty-unix
 
-`reconsole-pty` is the standalone **Linux** host for the [ReConsole terminal protocol v1](https://docs.rs/reconsole-tty). Each process owns one PTY and its application. All client code lives in the [reconsole SDK](https://docs.rs/reconsole). There is no host library or macOS implementation.
+`reconsole-pty` is the standalone Linux and macOS host for the [ReConsole terminal protocol v1](https://docs.rs/reconsole-tty). Each process owns one PTY and its application. All client code lives in the [reconsole SDK](https://docs.rs/reconsole). There is no host library.
 
 ## Install the host
 
-On Linux, build the host from the repository root in the separate hosts workspace:
+On Linux or macOS, build the host from the repository root in the separate hosts workspace:
 
 ```sh
 cargo build --manifest-path hosts/Cargo.toml --release --locked -p reconsole-tty-unix
 ```
 
-Ship `hosts/target/release/reconsole-pty` beside the executable that uses the SDK. Building the SDK does not build or install the host. The host expects an inherited bootstrap socket on standard input; it is not an interactive CLI. Launch requires Linux 5.11 or newer for `close_range(CLOSE_RANGE_CLOEXEC)` and access to `/dev/pts`.
+Ship `hosts/target/release/reconsole-pty` beside the executable that uses the SDK. Building the SDK does not build or install the host. The host expects an inherited bootstrap socket on standard input; it is not an interactive CLI. Linux requires `/dev/pts`. When `close_range(CLOSE_RANGE_CLOEXEC)` is unavailable the SDK marks non-stdio descriptors close-on-exec individually.
+
+Releases contain separate `reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz` archives. macOS uses the native toolchain. On Linux use Zig 0.15.2 and cargo-zigbuild 0.25.1 for **both** the host and the application to target glibc 2.17:
+
+```sh
+target="$(uname -m)-unknown-linux-gnu" # x86_64 or aarch64
+cargo zigbuild --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-unix --target "$target.2.17"
+RECONSOLE_TEST_HOST="$PWD/hosts/target/$target/release/reconsole-pty" \
+  cargo-zigbuild test --release --locked -p reconsole --target "$target.2.17" --test smoke -- --ignored
+```
+
+CI checks the ELF requirements of the extracted host and an executable linked to the SDK, then runs them together in CentOS 7 user space. Containers share their runner's kernel; this is not a boot test of a CentOS kernel.
 
 ## Connect from Rust
 
-Depend on `reconsole`, not this package. `Runtime::open` selects `reconsole::unix::LinuxBackend` on Linux.
+Depend on `reconsole`, not this package. `Runtime::open` selects `reconsole::unix::UnixBackend` on Linux and macOS.
 
 ```rust
 use reconsole::Runtime;
@@ -33,7 +44,7 @@ fn main() -> io::Result<()> {
 }
 ```
 
-Use the same namespace, UID and `XDG_RUNTIME_DIR` across restarts. Without that variable the SDK and host use a private `/tmp/reconsole-UID` directory. Both peers check `SO_PEERCRED` and a per-session key over private Unix sockets. Do not put the host in a job or cgroup that is killed with the editor.
+Use the same namespace, UID and private, symlink-free `XDG_RUNTIME_DIR` across restarts. The default is `/tmp/reconsole-UID` on Linux and `/private/tmp/reconsole-UID` on macOS. Both peers check UID and PID (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` and `LOCAL_PEERPID` on macOS) and a per-session key over private Unix sockets. Do not put the host in a job or cgroup that is killed with the editor.
 
 Only one interactive stream can attach. The host continues draining output while detached. Reattachment resumes live bytes; it does **not** reconstruct missed output. Screen snapshots and nonzero history budgets return `Unsupported`.
 

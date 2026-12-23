@@ -1,0 +1,87 @@
+name: Unix PTY
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { platform: macos, arch: x64, runner: macos-26-intel, target: x86_64-apple-darwin }
+          - { platform: macos, arch: arm64, runner: macos-26, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: reconsole-tty-unix-${{ matrix.platform }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.15.2
+          cache-key: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-zigbuild@0.25.1
+      - name: Build and test the SDK, protocol and real host
+        shell: bash
+        run: |
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          driver=cargo
+          target=$TARGET
+          if [[ $RUNNER_OS == Linux ]]; then
+            driver=cargo-zigbuild
+            target=$TARGET.2.17
+          fi
+          args=(--release --locked --target "$target")
+          "$driver" test "${args[@]}" -p reconsole-tty -p reconsole
+          "$driver" test "${args[@]}" --manifest-path hosts/Cargo.toml -p reconsole-tty-unix
+          mkdir -p staging
+          "$driver" test "${args[@]}" -p reconsole --test smoke --no-run --message-format=json \
+            | jq -er 'select(.target.name == "smoke" and .executable) | .executable' > smoke-path
+          cp "$(cat smoke-path)" staging/smoke
+      - name: Package the host and exercise the extracted binary
+        shell: bash
+        run: |
+          COPYFILE_DISABLE=1 tar -czf "$ASSET.tar.gz" LICENSE-MIT LICENSE-APACHE \
+            -C "hosts/target/$TARGET/release" reconsole-pty
+          tar -xzf "$ASSET.tar.gz" -C staging
+          test -x staging/reconsole-pty
+          RECONSOLE_TEST_HOST="$PWD/staging/reconsole-pty" staging/smoke --ignored --nocapture
+          echo "$ASSET: $(wc -c < staging/reconsole-pty) bytes, $(wc -c < "$ASSET.tar.gz") bytes compressed" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check glibc requirements and run the SDK and host on CentOS 7
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for exe in staging/reconsole-pty staging/smoke; do
+            versions=$(readelf -W --version-info "$exe" | awk '/Name: GLIBC_/ {print $3}' | sort -Vu)
+            echo "$exe: $versions"
+            test -n "$versions"
+            test "$(printf '%s\n' "$versions" GLIBC_2.17 | sort -V | tail -1)" = GLIBC_2.17
+          done
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:exec,mode=1777 -v "$PWD/staging:/app:ro" \
+            -e RECONSOLE_TEST_HOST=/app/reconsole-pty \
+            centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4 \
+            /app/smoke --ignored --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz
+          if-no-files-found: error

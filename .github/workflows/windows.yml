@@ -87,13 +87,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  linux:
+  unix:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/linux.yml
+    uses: ./.github/workflows/unix.yml
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, linux]
+    needs: [build, unix]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,9 +106,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(reconsole-windows-{x64,arm64}.zip reconsole-tty-windows-{x64,arm64}.zip reconsole-setup-{x64,arm64}.exe reconsole-tty-unix-linux-x64.tar.gz)
+          files=(reconsole-windows-{x64,arm64}.zip reconsole-tty-windows-{x64,arm64}.zip reconsole-setup-{x64,arm64}.exe
+                 reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ReConsole $GITHUB_REF_NAME" --generate-notes \
-            --notes 'Windows: per-user installer, portable ZIP or standalone persistent OpenConsole.exe. Linux x64: extract the standalone reconsole-pty host next to your app. Do not replace system files.' \
+            --notes 'Windows: per-user installer, portable ZIP or standalone persistent OpenConsole.exe. Linux (glibc 2.17+) and macOS: extract the matching x64 or arm64 reconsole-pty host next to your app. Do not replace system files.' \
             "${files[@]}" SHA256SUMS
