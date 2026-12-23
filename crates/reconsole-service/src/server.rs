@@ -1,9 +1,12 @@
+mod dispatch;
+
 use crate::devices::{self, Devices, Grant};
 use crate::watch::Hub;
-use reconsole_core::{Registry, Reply, SessionBackend, Terminal};
+use dispatch::{Reply, dispatch};
+use reconsole::{Runtime, Terminal};
+use reconsole_platform_windows::ipc;
 use reconsole_protocol::device;
 use reconsole_protocol::{Input as InputFrame, MAX_REPLY, MAX_REQUEST, read_frame, write_frame};
-use reconsole_windows::{WindowsBackend, ipc};
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
@@ -11,21 +14,21 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-struct Service<B> {
+struct Service {
     name: String,
     allow_ssh: bool,
-    registry: Arc<Registry<B>>,
+    runtime: Runtime,
     watches: Arc<Hub>,
     devices: Mutex<Devices>,
     workers: AtomicUsize,
 }
 
-impl<B: SessionBackend + Send + Sync + 'static> Service<B> {
+impl Service {
     fn device_request(
         &self,
         stream: &mut ipc::Stream,
         access: &mut Option<Arc<Grant>>,
-    ) -> io::Result<Reply<B::Stream>> {
+    ) -> io::Result<Reply> {
         if !self.allow_ssh {
             return Err(devices::denied());
         }
@@ -36,13 +39,13 @@ impl<B: SessionBackend + Send + Sync + 'static> Service<B> {
         let req: Value = serde_json::from_slice(bytes)?;
         let mut devices = self.devices.lock().unwrap();
         if req["op"] == "pair.submit" {
-            return devices.submit(key, &req, &packet).map(Reply::Data);
+            return devices.submit(key, &req, &packet).and_then(Reply::data);
         }
         let grant = devices.grant(&key)?;
         drop(devices);
         grant.authorize(&req)?;
         *access = Some(grant);
-        self.registry.dispatch(&req)
+        dispatch(&self.runtime, &req)
     }
 
     fn handle(&self, mut stream: ipc::Stream, owner: bool) -> io::Result<()> {
@@ -57,12 +60,12 @@ impl<B: SessionBackend + Send + Sync + 'static> Service<B> {
         } else {
             let req: Value = serde_json::from_slice(&first)?;
             match req["op"].as_str() {
-                Some("status") => Ok(Reply::Data(
+                Some("status") => Reply::data(
                     json!({"pid":std::process::id(),"service":self.name,"allow_ssh":self.allow_ssh}),
-                )),
+                ),
                 Some("stop") => {
                     stop = true;
-                    Ok(Reply::Data(Value::Bool(true)))
+                    Reply::data(true)
                 }
                 Some("pair") if !self.allow_ssh => Err(crate::invalid(
                     "start service with --allow-ssh before pairing",
@@ -72,31 +75,30 @@ impl<B: SessionBackend + Send + Sync + 'static> Service<B> {
                         .lock()
                         .unwrap()
                         .local(&self.name, &req)
-                        .map(Reply::Data)
+                        .and_then(Reply::data)
                 }
-                _ => self.registry.dispatch(&req),
+                _ => dispatch(&self.runtime, &req),
             }
         };
         if access.as_deref().is_some_and(Grant::revoked) {
             return Err(devices::denied());
         }
-        let response = match result {
+        let bytes = match result {
             Ok(Reply::Attached(terminal)) => {
                 // After this reply only raw VT may be written, even on error.
                 write_frame(&mut stream, br#"{"ok":true}"#)?;
                 return relay(&mut stream, terminal, access.as_deref());
             }
-            Ok(Reply::Watch(name)) => match self.watches.subscribe(&self.registry, name) {
+            Ok(Reply::Watch(name)) => match self.watches.subscribe(&self.runtime, name) {
                 Ok(subscription) => {
                     write_frame(&mut stream, br#"{"ok":true}"#)?;
                     return subscription.stream(&mut stream, access.as_deref());
                 }
-                Err(e) => json!({"error":e.to_string()}),
+                Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
             },
-            Ok(Reply::Data(data)) => json!({"ok":data}),
-            Err(e) => json!({"error":e.to_string()}),
+            Ok(Reply::Data(data)) => data,
+            Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
         };
-        let bytes = serde_json::to_vec(&response)?;
         if bytes.len() > MAX_REPLY {
             return write_frame(&mut stream, br#"{"error":"response exceeds 16 MiB"}"#);
         }
@@ -127,11 +129,7 @@ impl Read for Input<'_> {
     }
 }
 
-fn relay(
-    stream: &mut ipc::Stream,
-    terminal: impl Terminal,
-    access: Option<&Grant>,
-) -> io::Result<()> {
+fn relay(stream: &mut ipc::Stream, terminal: Terminal, access: Option<&Grant>) -> io::Result<()> {
     let revoked = || access.is_some_and(Grant::revoked);
     let mut output = stream.try_clone()?;
     stream.set_read_timeout(150);
@@ -176,20 +174,30 @@ fn relay(
     })
 }
 
-pub fn serve(name: &str, allow_ssh: bool) -> io::Result<()> {
+pub fn serve(name: &str, allow_ssh: bool, on_demand: bool) -> io::Result<()> {
     let mut listener = ipc::Listener::new(name, allow_ssh)?;
-    let backend = WindowsBackend::new(name)?;
+    let runtime = Runtime::open(name)?;
     let service = Arc::new(Service {
         name: name.to_owned(),
         allow_ssh,
-        devices: Mutex::new(Devices::load(backend.directory())?),
-        registry: Arc::new(Registry::new(backend)?),
+        devices: Mutex::new(Devices::load(
+            &reconsole_platform_windows::account::directory(name)?,
+        )?),
+        runtime,
         watches: Arc::default(),
         workers: AtomicUsize::new(0),
     });
     loop {
-        let (stream, local) = match listener.accept() {
+        let (stream, local) = match listener.accept(on_demand.then_some(30_000)) {
             Ok(stream) => stream,
+            Err(e) if on_demand && e.kind() == ErrorKind::TimedOut => {
+                // Only the acceptor adds workers. Don't abandon a logon with
+                // registered sessions, even if a host is temporarily unavailable.
+                if service.workers.load(Ordering::Acquire) == 0 && service.runtime.is_empty()? {
+                    return Ok(());
+                }
+                continue;
+            }
             Err(e) => {
                 eprintln!("accept: {e}");
                 continue;
@@ -203,7 +211,7 @@ pub fn serve(name: &str, allow_ssh: bool) -> io::Result<()> {
         if thread::Builder::new()
             .spawn(move || {
                 let _ = owner.handle(stream, local);
-                owner.workers.fetch_sub(1, Ordering::Relaxed);
+                owner.workers.fetch_sub(1, Ordering::Release);
             })
             .is_err()
         {

@@ -1,9 +1,14 @@
+mod cli;
 mod client;
 mod devices;
+mod display;
+mod history;
+mod manage;
 mod server;
 mod watch;
 
-use reconsole_protocol::valid_name;
+use clap::{CommandFactory, Parser};
+use cli::{Cli, Command, DeviceAction, PairAction, Scope};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -11,39 +16,31 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::ExitCode;
 use std::ptr::null;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+use windows_sys::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
-
-const HELP: &str = "reconsole [--service NAME] [--ssh USER@HOST [--remote DRIVE:/path/reconsole.exe] [--ssh-config FILE]] [--device FILE] COMMAND
-  service start [--allow-ssh]    Start local background service (default: local logon only)
-  service run [--allow-ssh]      Run service in foreground
-  service status | service stop  Stop leaves hosted programs alive
-  start NAME [--cwd DIR] [--history SIZE] -- PROGRAM [ARG ...]
-  list | info NAME | snapshot NAME | attach NAME | detach NAME
-  watch [NAME]                   Stream status changes as JSON lines; Ctrl+C stops watching
-  resize NAME COLS ROWS | stop NAME | forget NAME
-  pair [--session NAME] [--control | --manage] [--json]   Show QR and 8-digit code
-  pair cancel | devices | devices approve NAME CHECK | devices revoke NAME
-  --device FILE pair request NAME    Read an invitation from stdin and create a device key
-Ctrl+] detaches. SSH requires --allow-ssh, the same Windows user and an approved
---device FILE. Pairing defaults to observation. Command arguments are recorded.";
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
-    // Do not inherit even the launcher's original redirected stdout/stderr:
-    // leaving a writer in this process prevents its parent from observing EOF.
+fn detached(
+    program: &str,
+    service: &str,
+    args: &str,
+    flags: u32,
+) -> io::Result<(OwnedHandle, u32)> {
+    // Never retain an SSH channel or the launcher's redirected streams.
     let exe: Vec<_> = std::env::current_exe()?
+        .with_file_name(program)
         .as_os_str()
         .encode_wide()
         .chain([0])
         .collect();
-    let opt = if allow_ssh { " --allow-ssh" } else { "" };
-    let mut command: Vec<_> = format!("reconsole.exe --service {service} service run{opt}\0")
+    let mut command: Vec<_> = format!("{program} --service {service} {args}\0")
         .encode_utf16()
         .collect();
     let startup = STARTUPINFOW {
@@ -58,7 +55,7 @@ fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
             null(),
             null(),
             0,
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | flags,
             null(),
             null(),
             &startup,
@@ -72,6 +69,38 @@ fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
         drop(OwnedHandle::from_raw_handle(process.hThread));
         OwnedHandle::from_raw_handle(process.hProcess)
     };
+    Ok((child, process.dwProcessId))
+}
+
+fn wake(service: &str) -> io::Result<reconsole_platform_windows::ipc::Stream> {
+    // Win32-OpenSSH permits a child to opt out of its connection job.
+    // If local policy forbids this, fail rather than claim persistence.
+    let (_launcher, _) = detached(
+        "reconsole-login.exe",
+        service,
+        "supervise-ssh",
+        CREATE_BREAKAWAY_FROM_JOB,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match reconsole_platform_windows::ipc::connect(service) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
+                // Another bridge may have won the lease, or the supervisor
+                // may be recovering the original manager in the same logon.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
+    let args = if allow_ssh {
+        "service run --allow-ssh"
+    } else {
+        "service run"
+    };
+    let (child, pid) = detached("reconsole.exe", service, args, 0)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == 0 {
@@ -80,7 +109,7 @@ fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
             ));
         }
         match client::call(service, None, None, None, None, json!({"op":"status"})) {
-            Ok(info) if info["pid"] == process.dwProcessId => return Ok(info),
+            Ok(info) if info["pid"] == pid => return Ok(info),
             Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(30))
             }
@@ -96,179 +125,117 @@ fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
     }
 }
 
-fn request(args: &[&str], remote: bool) -> io::Result<Value> {
-    Ok(match args {
-        ["service", op @ ("status" | "stop")] => json!({"op":op}),
-        ["list"] => json!({"op":"list"}),
-        ["watch"] => json!({"op":"watch"}),
-        ["watch", name] if valid_name(name) => json!({"op":"watch","name":name}),
-        ["pair", "cancel"] => json!({"op":"pair.cancel"}),
-        ["pair", "request", name] if valid_name(name) => {
-            if io::stdin().is_terminal() {
-                eprint!("Enter the 8-digit code or scanned invitation: ");
-            }
-            let mut invitation = String::new();
-            io::stdin().lock().take(256).read_line(&mut invitation)?;
-            let invitation = invitation.trim();
-            if invitation.is_empty() || invitation.len() > 160 {
-                return Err(invalid("invalid invitation"));
-            }
-            json!({"op":"pair.submit", "name":name, "invite":invitation})
-        }
-        ["pair", options @ ..] => {
-            let mut role = "observe";
-            let mut session = None;
-            let mut flags = options.iter().copied();
-            while let Some(flag) = flags.next() {
-                match flag {
-                    "--control" if role == "observe" => role = "control",
-                    "--manage" if role == "observe" => role = "manage",
-                    "--session" if session.is_none() => {
-                        session = Some(
-                            flags
-                                .next()
-                                .filter(|s| valid_name(s))
-                                .ok_or_else(|| invalid("expected a session name"))?,
-                        )
-                    }
-                    "--json" => {}
-                    _ => return Err(invalid("invalid pairing option")),
-                }
-            }
-            json!({"op":"pair","role":role,"session":session})
-        }
-        ["devices"] => json!({"op":"devices"}),
-        ["devices", "approve", name, check] => {
-            json!({"op":"devices.approve","name":name.to_ascii_lowercase(),"confirmation":check})
-        }
-        ["devices", "revoke", name] => {
-            json!({"op":"devices.revoke","name":name.to_ascii_lowercase()})
-        }
-        ["stop", name] => json!({"op":"kill","name":name}),
-        [
-            op @ ("info" | "snapshot" | "attach" | "detach" | "forget"),
-            name,
-        ] => json!({"op":op, "name":name}),
-        ["resize", name, cols, rows] => {
-            let n = |s: &str| s.parse::<u16>().map_err(|_| invalid("invalid size"));
-            json!({"op":"resize", "name":name,"cols":n(cols)?,"rows":n(rows)?})
-        }
-        ["start", name, rest @ ..] => {
-            let split = rest
-                .iter()
-                .position(|s| *s == "--")
-                .ok_or_else(|| invalid("expected -- PROGRAM"))?;
-            let mut opts = &rest[..split];
-            let mut cwd = None;
-            let mut history = None;
-            while let [flag, value, tail @ ..] = opts {
-                match *flag {
-                    "--cwd" if cwd.is_none() => cwd = Some(*value),
-                    "--history" if history.is_none() => history = Some(*value),
-                    _ => return Err(invalid("invalid start option")),
-                }
-                opts = tail;
-            }
-            if !opts.is_empty() {
-                return Err(invalid("missing option value"));
-            }
-            let path = if remote {
-                cwd.map(std::path::PathBuf::from)
-            } else {
-                Some(std::path::absolute(cwd.unwrap_or("."))?)
-            };
-            json!({"op":"start", "name":name,"cwd":path,"command":&rest[split+1..],"history":history.unwrap_or("0")})
-        }
-        _ => return Err(invalid("invalid command; see reconsole help")),
-    })
+fn invitation() -> io::Result<String> {
+    if io::stdin().is_terminal() {
+        eprint!("Enter the 8-digit code or scanned invitation: ");
+    }
+    let mut input = String::new();
+    io::stdin().lock().take(256).read_line(&mut input)?;
+    let code = input.trim();
+    if code.is_empty() || code.len() > 160 {
+        return Err(invalid("invalid invitation"));
+    }
+    Ok(code.into())
 }
 
-fn run(args: &[String]) -> io::Result<()> {
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let mut args = args.as_slice();
-    let (mut service, mut ssh, mut remote, mut config, mut device) = (None, None, None, None, None);
-    while let [flag, value, rest @ ..] = args {
-        let slot = match *flag {
-            "--service" => &mut service,
-            "--ssh" => &mut ssh,
-            "--remote" => &mut remote,
-            "--ssh-config" => &mut config,
-            "--device" => &mut device,
-            _ => break,
-        };
-        if value.is_empty() || slot.replace(*value).is_some() {
-            return Err(invalid("invalid connection option"));
+fn watch_request(scope: &Scope) -> Value {
+    match &scope.name {
+        Some(name) => json!({"op":"watch","name":name}),
+        None => json!({"op":"watch"}),
+    }
+}
+
+fn run(cli: &Cli) -> io::Result<()> {
+    use Command::*;
+    let service = &cli.service;
+    let ssh = cli.ssh.as_deref();
+    let remote = cli.remote.as_deref();
+    let config = cli.ssh_config.as_deref();
+    let device = cli.device.as_deref();
+
+    let request = match &cli.command {
+        Service(action) => return display::response(cli, &manage::run(service, action)?),
+        Bridge { instance } => return client::bridge(instance),
+        Dashboard(scope) => {
+            return client::dashboard::run(
+                service,
+                ssh,
+                remote,
+                config,
+                device,
+                watch_request(scope),
+            );
         }
-        args = rest;
-    }
-    if ssh.is_none() && (remote.is_some() || config.is_some()) {
-        return Err(invalid("--remote and --ssh-config require --ssh"));
-    }
-    let service = service.unwrap_or("default").to_ascii_lowercase();
-    if !valid_name(&service) {
-        return Err(invalid("invalid service name"));
-    }
-    if (ssh.is_some() || matches!(args, ["pair", "request", _])) && device.is_none() {
-        return Err(invalid(
-            "expected --device FILE; enroll with pair request NAME",
-        ));
-    }
-    let result = match args {
-        [] | ["help" | "-h" | "--help"] => return writeln!(io::stdout(), "{HELP}"),
-        ["bridge", name] if device.is_none() && valid_name(name) => {
-            return client::bridge(&name.to_ascii_lowercase());
-        }
-        ["service", action @ ("start" | "run"), options @ ..] if device.is_none() => {
-            let allow = match options {
-                [] => false,
-                ["--allow-ssh"] => true,
-                _ => return Err(invalid("expected --allow-ssh")),
+        Watch(scope) => watch_request(scope),
+        List => json!({"op":"list"}),
+        Start {
+            name,
+            cwd,
+            history,
+            command,
+        } => {
+            let cwd = if ssh.is_some() {
+                cwd.as_deref().map(std::borrow::Cow::Borrowed)
+            } else {
+                Some(std::borrow::Cow::Owned(std::path::absolute(
+                    cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
+                )?))
             };
-            if *action == "run" {
-                return server::serve(&service, allow);
-            }
-            background(&service, allow)?
+            json!({"op":"start","name":name,"cwd":cwd,"history":history,"command":command})
         }
-        _ => client::call(
-            &service,
-            ssh,
-            remote,
-            config,
-            device,
-            request(args, ssh.is_some())?,
-        )?,
+        Info(s) => json!({"op":"info","name":s.name}),
+        Attach(s) => json!({"op":"attach","name":s.name}),
+        Snapshot(s) => json!({"op":"snapshot","name":s.name}),
+        Detach(s) => json!({"op":"detach","name":s.name}),
+        Stop(s) => json!({"op":"kill","name":s.name}),
+        Forget(s) => json!({"op":"forget","name":s.name}),
+        Resize { name, cols, rows } => json!({"op":"resize","name":name,"cols":cols,"rows":rows}),
+        Pair(options) => match &options.action {
+            Some(PairAction::Cancel) => json!({"op":"pair.cancel"}),
+            Some(PairAction::Request { name }) => {
+                json!({"op":"pair.submit","name":name,"invite":invitation()?})
+            }
+            None => {
+                let role = if options.manage {
+                    "manage"
+                } else if options.control {
+                    "control"
+                } else {
+                    "observe"
+                };
+                json!({"op":"pair","role":role,"session":options.session})
+            }
+        },
+        Devices { action: None } => json!({"op":"devices"}),
+        Devices {
+            action: Some(DeviceAction::Approve { name, check }),
+        } => {
+            json!({"op":"devices.approve","name":name,"confirmation":check})
+        }
+        Devices {
+            action: Some(DeviceAction::Revoke { name }),
+        } => {
+            json!({"op":"devices.revoke","name":name})
+        }
     };
-    if let Some(payload) = result.get("qr").and_then(Value::as_str)
-        && !args.contains(&"--json")
-    {
-        use qrcode::render::unicode::Dense1x2;
-        let qr = qrcode::QrCode::new(payload).map_err(io::Error::other)?;
-        let rendered = qr
-            .render::<Dense1x2>()
-            .dark_color(Dense1x2::Light)
-            .light_color(Dense1x2::Dark)
-            .build();
-        return writeln!(
-            io::stdout(),
-            "{rendered}\nPairing code: {}  ({}s, {}, scope: {})\nConfirm with: reconsole --service {} devices approve NAME CHECK",
-            result["code"].as_str().unwrap(),
-            result["expires_in"],
-            result["role"].as_str().unwrap(),
-            result["session"].as_str().unwrap_or("all sessions"),
-            service
-        );
-    }
-    if !result.is_null() {
-        writeln!(io::stdout(), "{result}")?;
-    }
-    Ok(())
+    let result = client::call(service, ssh, remote, config, device, request)?;
+    display::response(cli, &result)
 }
 
 fn main() -> ExitCode {
-    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let result = if std::env::args_os().len() == 1 {
+        Cli::command().print_help()
+    } else {
+        let cli = Cli::parse();
+        if let Err(error) = cli.validate() {
+            error.exit();
+        }
+        run(&cli)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "reconsole: {e}");
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "error: {error}");
             ExitCode::FAILURE
         }
     }

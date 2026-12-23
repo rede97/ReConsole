@@ -1,0 +1,12 @@
+# reconsole-platform-windows
+
+Windows support for [ReConsole](https://github.com/rede97/ReConsole). This is a low-level library, not a terminal, service installer or remote transport. Application developers normally depend on [reconsole](https://docs.rs/reconsole).
+
+- `ipc` checks Windows access tokens and executable identity, and provides local overlapped named pipes. A connection from another logon is not an owner request.
+- `account` resolves the user's profile, per-instance policy and manager lease. Account settings may cross logons; host capabilities may not.
+- `credential` creates private host key files. Use a trusted local parent directory and the same context when reopening them. The SSH logon protection mode requires the original logon to survive.
+- The optional `service` feature enables `device` and the [service protocol](https://docs.rs/reconsole-protocol) for user-DPAPI device keys. Do not substitute a host capability for a device identity.
+
+The supported targets are Windows x64 and ARM64 MSVC. Use the [Windows terminal adapter](https://docs.rs/reconsole-tty-windows) for host operations. These APIs do not provide isolation from malicious code running as the same Windows account.
+
+[API](https://docs.rs/reconsole-platform-windows) · Rust 1.89+ · MIT OR Apache-2.0

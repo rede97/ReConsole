@@ -1,20 +1,32 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/reconsole-core",
+    "crates/reconsole",
+    "crates/reconsole-tty",
+    "crates/reconsole-tty-windows",
+    "crates/reconsole-tty-unix",
     "crates/reconsole-protocol",
-    "crates/reconsole-windows",
+    "crates/reconsole-platform-windows",
     "crates/reconsole-service",
+    "crates/reconsole-login",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rede97/ReConsole"
+include = ["Cargo.toml", "README.md", "src/**", "tests/**"]
 
 [workspace.dependencies]
-reconsole-core = { path = "crates/reconsole-core" }
-reconsole-protocol = { path = "crates/reconsole-protocol" }
-reconsole-windows = { path = "crates/reconsole-windows" }
+reconsole = { path = "crates/reconsole", version = "0.1.0" }
+reconsole-tty = { path = "crates/reconsole-tty", version = "0.1.0" }
+reconsole-tty-windows = { path = "crates/reconsole-tty-windows", version = "0.1.0" }
+reconsole-tty-unix = { path = "crates/reconsole-tty-unix", version = "0.1.0" }
+reconsole-protocol = { path = "crates/reconsole-protocol", version = "0.1.0" }
+reconsole-platform-windows = { path = "crates/reconsole-platform-windows", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = "0.61.2"
 

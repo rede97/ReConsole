@@ -1,0 +1,105 @@
+use reconsole::{Runtime, Status};
+use serde_json::json;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn isolated_runtime() -> io::Result<Runtime> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    Runtime::open(&format!("test-{}-{nonce:x}", std::process::id()))
+}
+
+#[test]
+fn rejects_unsafe_names_and_launch_options_before_registration() -> io::Result<()> {
+    let runtime = isolated_runtime()?;
+    for name in [
+        "",
+        "../other",
+        "one.two",
+        "x\\y",
+        "two words",
+        "é",
+        &"a".repeat(65),
+    ] {
+        assert_eq!(
+            Runtime::open(name).err().unwrap().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            runtime.get(name).err().unwrap().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            runtime
+                .session(name)
+                .get_or_start("shell", &[])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        runtime.get(&"A".repeat(64)).err().unwrap().kind(),
+        ErrorKind::NotFound
+    );
+    for launch in [
+        runtime
+            .session("budget")
+            .history((64 << 20) + 1)
+            .start("shell", &[]),
+        runtime.session("relative").cwd(".").start("shell", &[]),
+        runtime.session("empty").start("", &[]),
+        runtime.session("bad-arg").start("shell", &["a\0b"]),
+    ] {
+        assert_eq!(launch.err().unwrap().kind(), ErrorKind::InvalidInput);
+    }
+    assert!(runtime.sessions()?.is_empty());
+    assert!(runtime.is_empty()?);
+    fs::remove_file(runtime.directory().join("registry.lock"))?;
+    fs::remove_dir(runtime.directory())
+}
+
+#[test]
+fn missing_credentials_and_corrupt_metadata_are_not_vacant_names() -> io::Result<()> {
+    let runtime = isolated_runtime()?;
+    let broken = runtime.directory().join("session-broken.json");
+    let missing = runtime.directory().join("session-missing.json");
+    fs::write(&broken, b"{")?;
+    assert!(!runtime.is_empty()?);
+    let original = serde_json::to_vec(&json!({
+        "name":"missing", "command":["old", "private"], "cwd":std::env::current_dir()?
+    }))?;
+    fs::write(&missing, &original)?;
+    for name in ["Broken", "MISSING"] {
+        assert!(runtime.session(name).get_or_start("new", &[]).is_err());
+        assert!(runtime.get(name)?.forget().is_err());
+    }
+    assert_eq!(fs::read(&broken)?, b"{");
+    assert_eq!(fs::read(&missing)?, original);
+    let entries = runtime.sessions()?;
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["broken", "missing"]
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.status == Status::Unavailable && e.error.is_some())
+    );
+    assert_eq!(entries[1].command, ["old", "private"]);
+    let selected = runtime.statuses(|name| name == "missing")?;
+    assert_eq!(
+        serde_json::to_value(&selected)?,
+        json!({
+            "missing":{"name":"missing","status":"unavailable"}
+        })
+    );
+    fs::remove_file(broken)?;
+    fs::remove_file(missing)?;
+    fs::remove_file(runtime.directory().join("registry.lock"))?;
+    fs::remove_dir(runtime.directory())
+}

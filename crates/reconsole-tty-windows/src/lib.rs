@@ -1,30 +1,30 @@
 //! Windows session adapter. OpenConsole owns ConDrv, the screen and the history.
-mod credential;
-pub mod device;
+//!
+//! Use a **persistent** v1 host from the [ReConsole releases](https://github.com/rede97/ReConsole/releases).
+//! The standard headless ConPTY binary does not accept `--persistent`.
+#![cfg(windows)]
 mod host;
-pub mod ipc;
+mod launch;
+use reconsole_platform_windows::{credential, ipc};
 
 use credential::Secret;
 use host::{Namespace, TIMEOUT};
-use reconsole_core::{SessionBackend, Terminal};
+use reconsole_tty::{HostInfo, SessionBackend, Snapshot, Terminal};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 
+/// Native Windows sessions scoped to a user, logon and namespace.
 pub struct WindowsBackend {
     scope: Arc<Namespace>,
     directory: PathBuf,
 }
 
 impl WindowsBackend {
+    /// Resolve the current identity and registry path without starting a host.
     pub fn new(service: &str) -> io::Result<Self> {
         let scope = Namespace::current(service)?;
         let local = std::env::var_os("LOCALAPPDATA")
@@ -44,7 +44,7 @@ impl WindowsBackend {
     }
 
     fn key(&self, name: &str) -> io::Result<Secret> {
-        credential::load(&self.key_path(name)?, self.scope.prefix.as_bytes())
+        credential::load_host(&self.key_path(name)?, self.scope.prefix.as_bytes())
     }
 
     fn action(&self, name: &str, method: &str, params: Value) -> io::Result<()> {
@@ -62,71 +62,20 @@ impl SessionBackend for WindowsBackend {
         self.key_path(name)?.try_exists()
     }
 
-    fn start(&self, name: &str, cwd: &Path, args: &[&str], history: &str) -> io::Result<()> {
+    fn start(&self, name: &str, cwd: &Path, args: &[&str], history: usize) -> io::Result<()> {
         let key_path = self.key_path(name)?;
-        // The host creates the DPAPI file exclusively and commits it after spawn.
-        // It never inherits the service's input, output or IPC streams.
-        let mut child = Command::new(std::env::current_exe()?.with_file_name("OpenConsole.exe"))
-            .args([
-                "--persistent",
-                name,
-                "--namespace",
-                &self.scope.name,
-                "--history",
-                history,
-                "--key-file",
-            ])
-            .arg(&key_path)
-            .arg("--")
-            .args(args)
-            .current_dir(cwd)
-            .creation_flags(DETACHED_PROCESS)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let deadline = Instant::now() + TIMEOUT;
-        let mut key = None;
-        let ready = (|| loop {
-            if let Some(status) = child.try_wait()? {
-                return Err(io::Error::other(format!(
-                    "OpenConsole exited during startup: {status}"
-                )));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(ErrorKind::TimedOut, "OpenConsole not ready"));
-            }
-            if key.is_none() {
-                match credential::load(&key_path, self.scope.prefix.as_bytes()) {
-                    Ok(secret) => key = Some(secret),
-                    Err(e)
-                        if e.kind() == ErrorKind::NotFound
-                            || matches!(
-                                e.raw_os_error().map(|v| v as u32),
-                                Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
-                            ) =>
-                    {
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let session = self.scope.session(name, key.as_ref().unwrap());
-            match session.info(Some(child.id()), deadline) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::NotFound) => {
-                    thread::sleep(Duration::from_millis(20))
-                }
-                result => return result.map(drop),
-            }
-        })();
-        if ready.is_err() && child.kill().is_ok() {
-            let _ = child.wait();
+        // Commit the capability before starting the host. A manager crash
+        // after CreateProcess must not leave a running, unreachable session.
+        let key = credential::generate_key()?;
+        credential::save_host(&key_path, &key, self.scope.prefix.as_bytes())?;
+        let result = launch::start(&self.scope, name, cwd, args, history, &key);
+        if result.is_err() {
+            fs::remove_file(key_path)?;
         }
-        ready
+        result
     }
 
-    fn info(&self, name: &str) -> io::Result<Option<Value>> {
+    fn info(&self, name: &str) -> io::Result<Option<HostInfo>> {
         let key = self.key(name)?;
         match self
             .scope
@@ -134,16 +83,18 @@ impl SessionBackend for WindowsBackend {
             .info(None, Instant::now() + TIMEOUT)
         {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            result => result.map(Some),
+            result => Ok(Some(serde_json::from_value(result?)?)),
         }
     }
 
     fn forget(&self, name: &str) -> io::Result<()> {
         fs::remove_file(self.key_path(name)?)
     }
-    fn snapshot(&self, name: &str) -> io::Result<Value> {
+    fn snapshot(&self, name: &str) -> io::Result<Snapshot> {
         let key = self.key(name)?;
-        self.scope.session(name, &key).snapshot()
+        Ok(serde_json::from_value(
+            self.scope.session(name, &key).snapshot()?,
+        )?)
     }
     fn resize(&self, name: &str, cols: u16, rows: u16) -> io::Result<()> {
         self.action(name, "session.resize", json!({"cols":cols,"rows":rows}))
@@ -171,6 +122,7 @@ impl SessionBackend for WindowsBackend {
     }
 }
 
+/// An authenticated VT pipe bound to one host PID. Drop to release the seat.
 pub struct WindowsTerminal {
     pid: u32,
     vt: ipc::Stream,

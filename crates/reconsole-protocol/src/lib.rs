@@ -1,11 +1,27 @@
 //! Service v1 wire format. The transport is a duplex byte stream, not a PTY.
+//!
+//! This crate does not open sockets or run SSH. Establish a trusted transport
+//! first. For an attached session, decode input frames with [`Input::decode`]
+//! and read output as **raw VT**, not length-prefixed frames.
+//!
+//! ```
+//! use reconsole_protocol::{read_frame, write_frame, MAX_REQUEST};
+//! let mut wire = Vec::new();
+//! write_frame(&mut wire, br#"{"op":"list"}"#)?;
+//! let request = read_frame(&mut &wire[..], MAX_REQUEST)?;
+//! assert_eq!(request, br#"{"op":"list"}"#);
+//! # Ok::<(), std::io::Error>(())
+//! ```
 pub mod device;
 
 use std::io::{self, Read, Write};
 
+/// Maximum ordinary request payload in bytes, excluding the length field.
 pub const MAX_REQUEST: usize = 65536;
+/// Maximum service response or watch event payload in bytes.
 pub const MAX_REPLY: usize = 16 * 1024 * 1024;
 
+/// Accept 1–64 ASCII alphanumerics, hyphens or underscores.
 pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -13,6 +29,8 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Write and flush one little-endian `u32` length and payload.
+/// The caller enforces any operation-specific size limit.
 pub fn write_frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let size = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     out.write_all(&size.to_le_bytes())?;
@@ -20,6 +38,7 @@ pub fn write_frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+/// Read one frame, rejecting lengths above `max` before allocating.
 pub fn read_frame(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
@@ -38,12 +57,16 @@ pub fn read_frame(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
 /// After attach, output is raw VT. Only input and resize still have framing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input<'a> {
+    /// Release the interactive seat without terminating the session.
     Detach,
+    /// Non-empty terminal input, borrowed from the frame.
     Bytes(&'a [u8]),
+    /// Requested columns and rows. Validate the grid before applying it.
     Resize(u16, u16),
 }
 
 impl<'a> Input<'a> {
+    /// Decode a complete payload after removing its four-byte length.
     pub fn decode(frame: &'a [u8]) -> io::Result<Self> {
         match frame {
             [] => Ok(Self::Detach),

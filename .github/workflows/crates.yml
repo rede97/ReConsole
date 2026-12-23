@@ -1,0 +1,77 @@
+name: Rust crates
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'packaging/crates.sh'
+      - '.github/workflows/crates.yml'
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish all six crates from the selected release tag using Trusted Publishing
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check minimum Rust version and API documentation
+        env:
+          RUSTDOCFLAGS: -Dwarnings -Dmissing-docs
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          packages=(-p reconsole -p reconsole-tty -p reconsole-protocol)
+          if [[ $RUNNER_OS == Windows ]]; then
+            packages+=(-p reconsole-tty-windows -p reconsole-platform-windows --features reconsole-platform-windows/service)
+          else
+            packages+=(-p reconsole-tty-unix --features reconsole-tty-unix/host)
+          fi
+          cargo +1.89.0 check --locked --all-targets "${packages[@]}"
+          cargo +stable doc --locked --no-deps --lib "${packages[@]}"
+          cargo +stable test --locked --doc "${packages[@]}"
+      - name: Verify all six packaged crates without uploading
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: bash packaging/crates.sh
+
+  publish:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    environment: crates-io
+    concurrency: crates-io-publish
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish the verified release tag in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          RUSTUP_TOOLCHAIN: stable
+        run: bash packaging/crates.sh publish

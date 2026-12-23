@@ -1,0 +1,24 @@
+name: Linux PTY
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the local host and the shared v1 protocol
+        run: |
+          cargo test --release --locked -p reconsole-tty -p reconsole-tty-unix -p reconsole --features reconsole-tty-unix/host
+          export RECONSOLE_TEST_HOST="$PWD/target/release/reconsole-pty"
+          cargo test --release --locked -p reconsole --test smoke -- --ignored --nocapture

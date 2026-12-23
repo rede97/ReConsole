@@ -1,0 +1,28 @@
+[package]
+name = "reconsole-tty-windows"
+version.workspace = true
+edition.workspace = true
+description = "ReConsole terminal backend for an adjacent OpenConsole v1 host"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+include.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/reconsole-tty-windows"
+keywords = ["terminal", "windows", "openconsole", "named-pipes"]
+categories = ["command-line-interface", "os::windows-apis"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["aarch64-pc-windows-msvc"]
+
+[target.'cfg(windows)'.dependencies]
+reconsole-platform-windows.workspace = true
+reconsole-tty.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

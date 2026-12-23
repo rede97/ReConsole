@@ -1,0 +1,125 @@
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{self, Child, Command};
+use std::ptr;
+
+pub struct Pty {
+    pub master: File,
+    pub cols: u16,
+    pub rows: u16,
+    child: Child,
+}
+
+fn window(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+impl Pty {
+    pub fn spawn(mut args: impl Iterator<Item = String>) -> io::Result<Self> {
+        let program = args.next().ok_or(ErrorKind::InvalidInput)?;
+        let (cols, rows) = (80, 24);
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty returns two fresh descriptors on success; use the
+        // system's default terminal line discipline and no pathname buffer.
+        let (master, slave) = unsafe {
+            if libc::openpty(
+                &mut master,
+                &mut slave,
+                ptr::null_mut(),
+                ptr::null(),
+                &window(cols, rows),
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let parent = process::id() as libc::pid_t;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave);
+        if std::env::var_os("TERM").is_none() {
+            cmd.env("TERM", "xterm-256color");
+        }
+        // SAFETY: no allocation or application locks after fork. fd 0 has
+        // already been redirected to the slave. Arm the death signal before
+        // checking the parent to close the fork/prctl race on launch failure.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
+                    || libc::setsid() < 0
+                    || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        Ok(Self {
+            master,
+            cols,
+            rows,
+            child,
+        })
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        // TIOCSWINSZ notifies the controlling terminal's foreground group.
+        if unsafe {
+            libc::ioctl(
+                self.master.as_raw_fd(),
+                libc::TIOCSWINSZ,
+                &window(cols, rows),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.cols = cols;
+        self.rows = rows;
+        Ok(())
+    }
+
+    pub fn exited(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // Never signal a cached PID after reaping it. The foreground job can
+        // have a different process group from the interactive shell.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let leader = self.child.id() as libc::pid_t;
+            unsafe {
+                let fg = libc::tcgetpgrp(self.master.as_raw_fd());
+                if fg > 0 && fg != leader && libc::getsid(fg) == leader {
+                    libc::killpg(fg, libc::SIGKILL);
+                }
+                libc::killpg(leader, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+        }
+    }
+}

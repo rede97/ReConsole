@@ -1,3 +1,7 @@
+//! Local Windows named pipes and kernel-verified peer identities.
+//!
+//! A service connection is not proof of local ownership. Check the flag
+//! returned by [`Listener::accept`] before accepting an unsigned operation.
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -42,7 +46,8 @@ const MEDIUM: u32 = SECURITY_MANDATORY_MEDIUM_RID as u32;
 // FILE_GENERIC_WRITE includes FILE_APPEND_DATA, aliased to FILE_CREATE_PIPE_INSTANCE.
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
-pub(super) fn check(success: i32) -> io::Result<()> {
+/// Convert a Win32 `BOOL` result, capturing the last error on failure.
+pub fn check(success: i32) -> io::Result<()> {
     if success == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -136,7 +141,33 @@ fn require_service_token(token: &OwnedHandle) -> io::Result<()> {
     require(
         elevation.TokenIsElevated == 0 && integrity(token)? == MEDIUM,
         "reconsole service requires a non-elevated, medium-integrity Windows token",
+    )?;
+    let mut sid = SidBuffer::default();
+    let user = sid.query(token, TokenUser)?;
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid,
+    };
+    require(
+        ![WinLocalSystemSid, WinLocalServiceSid, WinNetworkServiceSid]
+            .into_iter()
+            .any(|kind| unsafe { IsWellKnownSid(user, kind) } != 0),
+        "Windows system identities cannot run the user service",
     )
+}
+
+/// SID and profile directory for the current, non-elevated service owner.
+pub fn service_user() -> io::Result<(String, std::path::PathBuf)> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+
+    let token = token(unsafe { GetCurrentProcess() })?;
+    require_service_token(&token)?;
+    // Resolve the account's profile from the token, not client-provided paths.
+    let mut path = [0u16; 32768];
+    let mut len = path.len() as u32;
+    check(unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), path.as_mut_ptr(), &mut len) })?;
+    let profile = std::ffi::OsString::from_wide(&path[..len as usize - 1]);
+    Ok((sid_text(&token, TokenUser)?, profile.into()))
 }
 
 fn image(process: HANDLE, buffer: &mut [u16]) -> io::Result<&[u16]> {
@@ -158,14 +189,15 @@ struct Endpoint {
     identity: Identity,
 }
 
-pub(super) struct Identity {
+/// The calling process's access token and executable image path.
+pub struct Identity {
     token: OwnedHandle,
     image: Vec<u16>,
 }
 
 impl Endpoint {
     fn current(service: &str) -> io::Result<Self> {
-        if !reconsole_protocol::valid_name(service) {
+        if !reconsole_tty::valid_name(service) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid service name",
@@ -181,7 +213,8 @@ impl Endpoint {
 }
 
 impl Identity {
-    pub(super) fn current() -> io::Result<Self> {
+    /// Capture the process identity used to authenticate pipe peers.
+    pub fn current() -> io::Result<Self> {
         let process = unsafe { GetCurrentProcess() };
         Ok(Self {
             token: token(process)?,
@@ -189,15 +222,19 @@ impl Identity {
         })
     }
 
-    pub(super) fn user(&self) -> io::Result<String> {
+    /// Stable Windows account SID in string form.
+    pub fn user(&self) -> io::Result<String> {
         sid_text(&self.token, TokenUser)
     }
 
-    pub(super) fn logon(&self) -> io::Result<String> {
+    /// Logon SID, which may change across SSH connections for the same account.
+    pub fn logon(&self) -> io::Result<String> {
         sid_text(&self.token, TokenLogonSid)
     }
 
-    pub(super) fn open_host(
+    /// Verify the server's identity, adjacent host image and optional expected PID.
+    /// The caller must still authenticate the channel with the session key.
+    pub fn open_host(
         &self,
         path: &CStr,
         expected: Option<u32>,
@@ -353,6 +390,7 @@ impl Security {
 
 // Synchronous interface over overlapped I/O: a blocked reader must not hold
 // the Windows file object's lock and prevent concurrent terminal output.
+/// A local duplex pipe with independent reads and writes using overlapped I/O.
 pub struct Stream {
     file: File,
     read_ms: u32,
@@ -365,6 +403,7 @@ impl AsRawHandle for Stream {
 }
 
 impl Stream {
+    /// Duplicate the handle for concurrent input and output.
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             file: self.file.try_clone()?,
@@ -372,12 +411,13 @@ impl Stream {
         })
     }
 
+    /// Set the timeout in milliseconds for subsequent `Read` calls on this handle.
     pub fn set_read_timeout(&mut self, ms: u32) {
         self.read_ms = ms;
     }
 
-    // Server-side abort only. Normal EOF is closing the last handle, which
-    // lets the peer drain queued output; DisconnectNamedPipe discards it.
+    /// Abort the server side, discarding queued output. For normal EOF, close
+    /// the last handle instead so the peer can drain the queue.
     pub fn disconnect(&self) {
         unsafe {
             DisconnectNamedPipe(self.as_raw_handle());
@@ -406,7 +446,8 @@ impl Stream {
         }
     }
 
-    pub(super) fn read_for(&self, buf: &mut [u8], ms: u32) -> io::Result<usize> {
+    /// Read once with a per-call timeout in milliseconds.
+    pub fn read_for(&self, buf: &mut [u8], ms: u32) -> io::Result<usize> {
         self.operation(ms, |handle, ov| unsafe {
             ReadFile(
                 handle,
@@ -429,7 +470,8 @@ impl Stream {
         Ok(())
     }
 
-    pub(super) fn send(&self, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    /// Send all bytes before an absolute deadline shared by partial writes.
+    pub fn send(&self, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
         while !buf.is_empty() {
             let n = self.operation(remaining(deadline)?, |handle, ov| unsafe {
                 WriteFile(
@@ -500,7 +542,8 @@ impl Stream {
     }
 }
 
-pub(super) fn remaining(deadline: Instant) -> io::Result<u32> {
+/// Remaining whole milliseconds for a short IPC deadline, or `TimedOut`.
+pub fn remaining(deadline: Instant) -> io::Result<u32> {
     let ms = deadline
         .saturating_duration_since(Instant::now())
         .as_millis();
@@ -553,6 +596,7 @@ fn data_name(id: [u8; 16]) -> io::Result<CString> {
 // A second CreateNamedPipe on the same name would need FILE_CREATE_PIPE_INSTANCE
 // in the DACL for our own identity, which is also a client's identity. Keep a
 // single permanent rendezvous instance and hand out single-use data pipes.
+/// Single-instance rendezvous that hands each client a separate data pipe.
 pub struct Listener {
     endpoint: Endpoint,
     security: Security,
@@ -561,6 +605,8 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Bind a service for a non-elevated user. `allow_ssh` admits other logons
+    /// of that account for device authentication, never remote pipe clients.
     pub fn new(service: &str, allow_ssh: bool) -> io::Result<Self> {
         let endpoint = Endpoint::current(service)?;
         require_service_token(&endpoint.identity.token)?;
@@ -575,14 +621,14 @@ impl Listener {
     }
 
     /// The second value is true only for a verified local owner logon.
-    pub fn accept(&mut self) -> io::Result<(Stream, bool)> {
-        let result = self.handoff();
+    pub fn accept(&mut self, wait_ms: Option<u32>) -> io::Result<(Stream, bool)> {
+        let result = self.handoff(wait_ms.unwrap_or(INFINITE));
         self.rendezvous.disconnect();
         result
     }
 
-    fn handoff(&mut self) -> io::Result<(Stream, bool)> {
-        self.rendezvous.listen(INFINITE)?;
+    fn handoff(&mut self, wait_ms: u32) -> io::Result<(Stream, bool)> {
+        self.rendezvous.listen(wait_ms)?;
         let pid = self.rendezvous.client_pid()?;
         let (_peer, local) = self.endpoint.identity.verify(
             pid,
@@ -627,6 +673,7 @@ fn open(name: &CStr, deadline: Instant) -> io::Result<Stream> {
     }
 }
 
+/// Connect to a manager running the same executable as the current user.
 pub fn connect(service: &str) -> io::Result<Stream> {
     let endpoint = Endpoint::current(service)?;
     let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS as u64);

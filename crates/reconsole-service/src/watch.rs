@@ -1,6 +1,6 @@
 //! One metadata sampler per active service, not one VT reader per session.
 use crate::devices::Grant;
-use reconsole_core::{Registry, SessionBackend};
+use reconsole::Runtime;
 use reconsole_protocol::{MAX_REPLY, write_frame};
 use serde::Serialize;
 use serde_json::Value;
@@ -29,9 +29,9 @@ pub(super) struct Hub {
 }
 
 impl Hub {
-    pub(super) fn subscribe<B: SessionBackend + Send + Sync + 'static>(
+    pub(super) fn subscribe(
         self: &Arc<Self>,
-        registry: &Arc<Registry<B>>,
+        runtime: &Runtime,
         name: Option<String>,
     ) -> io::Result<Subscription> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -42,10 +42,10 @@ impl Hub {
         }
         if subscribers.is_empty() {
             let hub = self.clone();
-            let registry = registry.clone();
+            let runtime = runtime.clone();
             thread::Builder::new()
                 .name("session-watch".into())
-                .spawn(move || hub.sample(&registry))?;
+                .spawn(move || hub.sample(&runtime))?;
         }
         subscribers.push(Subscriber {
             name: name.clone(),
@@ -54,7 +54,7 @@ impl Hub {
         Ok(Subscription { name, rx })
     }
 
-    fn sample<B: SessionBackend>(&self, registry: &Registry<B>) {
+    fn sample(&self, runtime: &Runtime) {
         loop {
             let start = Instant::now();
             // Do not touch credentials outside the union of requested scopes.
@@ -65,7 +65,7 @@ impl Hub {
                 (subs.len(), names)
             };
             let rows = Arc::new(
-                registry.statuses(|name| names.as_ref().is_none_or(|set| set.contains(name))),
+                runtime.statuses(|name| names.as_ref().is_none_or(|set| set.contains(name))),
             );
             let mut subs = self.subscribers.lock().unwrap();
             let mut index = 0;

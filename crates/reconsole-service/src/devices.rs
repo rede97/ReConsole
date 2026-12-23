@@ -100,8 +100,11 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn load(root: &Path) -> io::Result<Self> {
-        let directory = root.join("devices");
+    /// `account_root` is the user's `.reconsole/services/<normalized service>`.
+    /// Require re-pairing after upgrade: a per-logon copy cannot tell us whether
+    /// another logon has since revoked that device.
+    pub fn load(account_root: &Path) -> io::Result<Self> {
+        let directory = account_root.join("devices");
         fs::create_dir_all(&directory)?;
         let mut store = Self {
             directory,
@@ -183,7 +186,10 @@ impl Devices {
             role: invite.role,
             session: invite.session.clone(),
         };
-        let reply = json!({"pending":device.name,"role":device.role,"session":device.session});
+        let reply = json!({
+            "pending":device.name, "role":device.role, "session":device.session,
+            "fingerprint":device::fingerprint(&device.key),
+        });
         invite.state = Stage::Pending {
             device,
             confirmation: device::confirmation(packet),
@@ -220,8 +226,12 @@ impl Devices {
                 Ok(Value::Bool(true))
             }
             Some("devices") => {
-                let describe =
-                    |d: &Device| json!({"name":d.name,"role":d.role,"session":d.session});
+                let describe = |d: &Device| {
+                    json!({
+                        "name":d.name, "role":d.role, "session":d.session,
+                        "fingerprint":device::fingerprint(&d.key),
+                    })
+                };
                 let pending = match self.invite.as_ref().map(|i| &i.state) {
                     Some(Stage::Pending { device, .. }) => describe(device),
                     _ => Value::Null,
@@ -298,6 +308,56 @@ mod tests {
         }
         grant.revoked.store(true, Ordering::Release);
         assert!(grant.authorize(&watch).is_err());
+    }
+
+    #[test]
+    fn pairing_and_revocation_survive_service_restarts() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "reconsole-devices-{:032x}",
+            u128::from_le_bytes(random()?)
+        ));
+        fs::create_dir(&root)?;
+        let services = root.join(".reconsole").join("services");
+        let account = services.join("work");
+        let mut devices = Devices::load(&account)?;
+        let offer = devices.local(
+            "work",
+            &json!({"op":"pair","role":"observe","session":"editor"}),
+        )?;
+        let req = json!({"op":"pair.submit","name":"Phone","invite":offer["code"]});
+        let challenge = [3; 32];
+        let packet = device::sign(&[7; 32], "work", &challenge, &serde_json::to_vec(&req)?);
+        let (key, _) = device::verify("work", &challenge, &packet)?;
+        let reply = devices.submit(key, &req, &packet)?;
+        let fingerprint = device::fingerprint(&key);
+        assert_eq!(reply["fingerprint"], fingerprint);
+        let list = json!({"op":"devices"});
+        let pending = devices.local("work", &list)?;
+        assert_eq!(pending["pending"]["fingerprint"], fingerprint);
+        assert!(devices.grant(&key).is_err());
+        assert!(Devices::load(&account)?.local("work", &list)?["pending"].is_null());
+
+        let mut approve = json!({"op":"devices.approve","name":"phone","confirmation":"wrong"});
+        assert!(devices.local("work", &approve).is_err());
+        approve["confirmation"] = device::confirmation(&packet).into();
+        devices.local("work", &approve)?;
+        drop(devices);
+
+        let mut devices = Devices::load(&account)?;
+        let approved = devices.local("work", &list)?;
+        assert_eq!(approved["devices"][0], pending["pending"]);
+        assert!(approved["pending"].is_null());
+        assert!(Devices::load(&services.join("other"))?.grant(&key).is_err());
+        let grant = devices.grant(&key)?;
+        let watch = json!({"op":"watch","name":"editor"});
+        grant.authorize(&watch)?;
+        assert!(grant.authorize(&json!({"op":"list"})).is_err());
+        devices.local("work", &json!({"op":"devices.revoke","name":"phone"}))?;
+        assert!(grant.revoked());
+        assert!(grant.authorize(&watch).is_err());
+        drop(devices);
+        assert!(Devices::load(&account)?.grant(&key).is_err());
+        fs::remove_dir_all(root)
     }
 
     #[test]

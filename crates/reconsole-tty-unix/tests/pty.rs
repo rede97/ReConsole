@@ -1,0 +1,174 @@
+#![cfg(target_os = "linux")]
+
+use reconsole_tty::{SessionBackend, Terminal};
+use reconsole_tty_unix::LinuxBackend;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SESSION: &str = "shell";
+
+fn until(mut predicate: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(Instant::now() < end, "timed out waiting for session state");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn expect(term: &impl Terminal, marker: &str) -> io::Result<()> {
+    let mut bytes = [0; 4096];
+    let mut used = 0;
+    while !bytes[..used]
+        .windows(marker.len())
+        .any(|s| s == marker.as_bytes())
+    {
+        let n = term.read(&mut bytes[used..], 3000)?;
+        assert_ne!(
+            n,
+            0,
+            "missing {marker} in {:?}",
+            String::from_utf8_lossy(&bytes[..used])
+        );
+        used += n;
+    }
+    Ok(())
+}
+
+fn manager(stage: &str) -> io::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let backend = LinuxBackend::new("smoke")?;
+    let start = |program, history| backend.start(SESSION, &cwd, &[program, "-i"], history);
+    if stage == "cleanup" {
+        let _ = backend.terminate(SESSION);
+        return Ok(());
+    }
+    if stage == "launch" {
+        assert_eq!(
+            start("/bin/sh", 1024).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert!(start("/reconsole-test-missing-program", 0).is_err());
+        assert!(!backend.has_credential(SESSION)?);
+        assert_eq!(
+            backend.info(SESSION).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        start("/bin/sh", 0)?;
+        let info = backend.info(SESSION)?.unwrap();
+        assert!(!info.attached);
+        fs::write("host.pid", info.pid.to_string())?;
+        let terminal = backend.attach(SESSION, Some((102, 33)))?;
+        terminal.input(b"stty -echo; test -t 0 && test -t 1 && test -t 2 && echo $$ >shell.pid && stty size </dev/tty\n")?;
+        expect(&terminal, "33 102\r\n")?;
+        // Exit without detach, unwinding, or waiting for the host.
+        process::exit(0);
+    }
+
+    let original_pid = fs::read_to_string("host.pid")?;
+    let shell = fs::read_to_string("shell.pid")?;
+    let shell = shell.trim().parse::<u32>().unwrap();
+    until(|| !backend.info(SESSION).unwrap().unwrap().attached);
+    assert_eq!(
+        backend.info(SESSION)?.unwrap().pid.to_string(),
+        original_pid
+    );
+    assert_eq!(
+        start("/bin/sh", 0).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(backend.forget(SESSION).is_err());
+    let key = backend.directory().join("session-shell.rckey");
+    assert_eq!(fs::metadata(backend.directory())?.mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&key)?.mode() & 0o777, 0o600);
+    // The same UID and a real host PID are insufficient without the proof.
+    let file = File::options().read(true).write(true).open(&key)?;
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, 4)?;
+    file.write_all_at(&[byte[0] ^ 1], 4)?;
+    let rejected = backend.info(SESSION);
+    file.write_all_at(&byte, 4)?;
+    assert_eq!(rejected.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let term = backend.attach(SESSION, None)?;
+    assert_eq!(
+        backend.attach(SESSION, None).err().unwrap().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(
+        backend.snapshot(SESSION).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    term.resize(128, 51)?;
+    term.input(b"printf 'live:%s:%s\\n' \"$$\" \"$(stty size </dev/tty)\"\n")?;
+    expect(&term, &format!("live:{shell}:51 128\r\n"))?;
+    term.input(b"echo ready; while [ ! -f go ]; do sleep 0.02; done; dd if=/dev/zero bs=65536 count=8 2>/dev/null; : >drained\n")?;
+    expect(&term, "ready\r\n")?;
+    backend.detach(SESSION)?;
+    assert_eq!(term.read(&mut [0; 1], 1000)?, 0);
+    fs::write("go", b"")?;
+    until(|| Path::new("drained").exists());
+    backend.resize(SESSION, 91, 28)?;
+    let again = backend.attach(SESSION, None)?;
+    again.input(b"printf 'again:%s:%s\\n' \"$$\" \"$(stty size </dev/tty)\"\n")?;
+    expect(&again, &format!("again:{shell}:28 91\r\n"))?;
+    backend.terminate(SESSION)?;
+    until(|| backend.info(SESSION).unwrap().is_none());
+    assert!(!Path::new(&format!("/proc/{shell}")).exists());
+    assert_eq!(
+        start("/bin/sh", 0).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    backend.forget(SESSION)?;
+    assert!(!backend.has_credential(SESSION)?);
+    assert_eq!(
+        backend.info(SESSION).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    Ok(())
+}
+
+#[test]
+fn native_session() -> io::Result<()> {
+    if let Ok(stage) = std::env::var("RECONSOLE_TEST_STAGE") {
+        return manager(&stage);
+    }
+    // Cross-built tests can select the deployed host on the target machine.
+    // Deploy an actual adjacent pair without modifying the build directory or
+    // the parent test process's environment, even under concurrent test runs.
+    let suffix = getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?;
+    let root = PathBuf::from(format!("/tmp/reconsole-smoke-{suffix:x}"));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let exe = root.join("manager");
+    let run = |stage: &str| {
+        Command::new(&exe)
+            .args(["--exact", "native_session", "--nocapture"])
+            .env("RECONSOLE_TEST_STAGE", stage)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("HOME", &root)
+            .env_remove("ENV")
+            .env("PS1", "")
+            .current_dir(&root)
+            .status()
+    };
+    let result = (|| {
+        fs::copy(std::env::current_exe()?, &exe)?;
+        let host = std::env::var_os("RECONSOLE_TEST_HOST")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_reconsole-pty").into());
+        fs::copy(host, root.join("reconsole-pty"))?;
+        for stage in ["launch", "resume"] {
+            if !run(stage)?.success() {
+                return Err(io::Error::other(format!("{stage} manager failed")));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = run("cleanup");
+    }
+    fs::remove_dir_all(root)?;
+    result
+}

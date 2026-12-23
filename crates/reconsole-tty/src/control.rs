@@ -1,0 +1,252 @@
+use crate::{CONTROL_LIMIT, MAX_HISTORY_BYTES, valid_grid};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
+        "invalid terminal host v1 control message",
+    )
+}
+
+// serde_json::Value normally keeps the last duplicate key. Don't let two
+// decoders disagree on the operation, its arguments, or the host identity.
+struct Control(Value);
+
+impl<'de> Deserialize<'de> for Control {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Control;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a control object, boolean action result or null")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Control, E> {
+                Ok(Control(Value::Bool(value)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Control, E> {
+                Ok(Control(Value::Null))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Control, M::Error> {
+                let mut fields = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = match key.as_str() {
+                        "params" | "result" | "error" => map.next_value::<Control>()?.0,
+                        _ => map.next_value::<Value>()?,
+                    };
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate control field"));
+                    }
+                }
+                Ok(Control(Value::Object(fields)))
+            }
+        }
+        d.deserialize_any(Fields)
+    }
+}
+
+fn read_line(input: &mut impl Read) -> io::Result<Value> {
+    let mut buf = [0; CONTROL_LIMIT];
+    let mut used = 0;
+    while used < buf.len() {
+        let count = match input.read(&mut buf[used..]) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        let end = used + count;
+        if let Some(offset) = buf[used..end].iter().position(|&b| b == b'\n') {
+            if offset + 1 != count {
+                return Err(invalid());
+            }
+            let Control(value) = serde_json::from_slice(&buf[..end]).map_err(|_| invalid())?;
+            if value["jsonrpc"] != "2.0" {
+                return Err(invalid());
+            }
+            return Ok(value);
+        }
+        used = end;
+    }
+    Err(invalid())
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Body<'a> {
+    Request { method: &'a str, params: &'a Value },
+    Success { result: &'a Value },
+    Failure { error: Fault<'a> },
+}
+
+#[derive(Serialize)]
+struct Fault<'a> {
+    code: i64,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct Message<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    #[serde(flatten)]
+    body: Body<'a>,
+}
+
+fn write_line(out: &mut impl Write, id: &Value, body: Body<'_>) -> io::Result<()> {
+    let mut buf = [0; CONTROL_LIMIT];
+    let mut dst = &mut buf[..CONTROL_LIMIT - 1];
+    serde_json::to_writer(
+        &mut dst,
+        &Message {
+            jsonrpc: "2.0",
+            id,
+            body,
+        },
+    )
+    .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "control message too large"))?;
+    let end = CONTROL_LIMIT - 1 - dst.len();
+    buf[end] = b'\n';
+    out.write_all(&buf[..=end])?;
+    out.flush()
+}
+
+fn grid(params: &Value) -> Option<(u16, u16)> {
+    let cols = u16::try_from(params["cols"].as_u64()?).ok()?;
+    let rows = u16::try_from(params["rows"].as_u64()?).ok()?;
+    valid_grid(cols, rows).then_some((cols, rows))
+}
+
+fn check_params(method: &str, params: &Value) -> io::Result<()> {
+    let count = match params {
+        Value::Object(fields) => fields.len(),
+        Value::Null => 0,
+        _ => return Err(ErrorKind::InvalidInput.into()),
+    };
+    let valid = match method {
+        "session.info" | "session.detach" | "session.terminate" => count == 0,
+        "session.attach" if count == 0 => true,
+        "session.attach" | "session.resize" => count == 2 && grid(params).is_some(),
+        "session.snapshot" | "session.history" => {
+            let format = params.get("format");
+            let limit = params.get("limit");
+            count == usize::from(format.is_some()) + usize::from(limit.is_some())
+                && format.is_none_or(|v| v == "text" || v == "json")
+                && limit.is_none_or(|v| {
+                    method == "session.history"
+                        && v.as_u64()
+                            .is_some_and(|n| (1..=MAX_HISTORY_BYTES as u64).contains(&n))
+                })
+        }
+        // A server can return -32601 with the original ID for unknown methods.
+        _ => true,
+    };
+    if !valid {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid terminal host params",
+        ));
+    }
+    Ok(())
+}
+
+/// Send one v1 control request with numeric ID 1. Attach accepts an optional
+/// `cols`/`rows` pair; resize requires it. Snapshot and history default to
+/// `format: "text"` and also support `"json"`. Only history accepts `limit`.
+pub fn write_request(out: &mut impl Write, method: &str, params: &Value) -> io::Result<()> {
+    check_params(method, params)?;
+    write_line(out, &Value::from(1), Body::Request { method, params })
+}
+
+/// Read one complete JSON-RPC request. Returns the whole object including
+/// the original numeric ID. Invalid v1 parameters produce `InvalidInput`;
+/// unknown method names are passed through for a `-32601` response.
+pub fn read_request(input: &mut impl Read) -> io::Result<Value> {
+    let request = read_line(input)?;
+    let method = request["method"].as_str().ok_or_else(invalid)?;
+    if !request["id"].is_number()
+        || request.get("result").is_some()
+        || request.get("error").is_some()
+    {
+        return Err(invalid());
+    }
+    check_params(method, &request["params"])?;
+    Ok(request)
+}
+
+/// Reply with either a result or a JSON-RPC error. Use the request's numeric
+/// ID, or null for an error when no request ID could be decoded.
+pub fn write_reply(
+    out: &mut impl Write,
+    id: &Value,
+    result: Result<&Value, (i64, &str)>,
+) -> io::Result<()> {
+    if !(id.is_number() || (id.is_null() && result.is_err())) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let body = match result {
+        Ok(result) => Body::Success { result },
+        Err((code, message)) => Body::Failure {
+            error: Fault { code, message },
+        },
+    };
+    write_line(out, id, body)
+}
+
+/// Read the reply to [`write_request`]. Supply the independently verified
+/// host PID, namespace, OS owner and requested name. All reservations require
+/// a key-authenticated identity; successful actions return exactly `true`.
+/// A not-ready host returns `WouldBlock`, an unavailable method `Unsupported`.
+pub fn read_reply(
+    input: &mut impl Read,
+    method: &str,
+    pid: u32,
+    namespace: &str,
+    owner: &str,
+    name: &str,
+) -> io::Result<Value> {
+    let mut reply = read_line(input)?;
+    if reply["id"] != 1 || reply.get("method").is_some() || reply.get("params").is_some() {
+        return Err(invalid());
+    }
+    if let Some(error) = reply.get("error") {
+        if reply.get("result").is_some() {
+            return Err(invalid());
+        }
+        let kind = match error["code"].as_i64().ok_or_else(invalid)? {
+            -32601 => ErrorKind::Unsupported,
+            -32602 => ErrorKind::InvalidInput,
+            -32002 => ErrorKind::WouldBlock,
+            -32001 | -32004 => ErrorKind::ResourceBusy,
+            _ => ErrorKind::Other,
+        };
+        let Value::String(message) = reply["error"]["message"].take() else {
+            return Err(invalid());
+        };
+        return Err(io::Error::new(kind, message));
+    }
+    let result = reply["result"].take();
+    let valid = match method {
+        "session.info" | "session.attach" | "session.snapshot" | "session.history" => {
+            result["pid"] == pid
+                && result["auth"] == "key"
+                && result["namespace"] == namespace
+                && result["owner"] == owner
+                && result["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }
+        "session.resize" | "session.detach" | "session.terminate" => result == true,
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid());
+    }
+    Ok(result)
+}

@@ -1,9 +1,0 @@
-[package]
-name = "reconsole-core"
-version.workspace = true
-edition.workspace = true
-publish = false
-
-[dependencies]
-reconsole-protocol.workspace = true
-serde_json.workspace = true

@@ -1,0 +1,337 @@
+//! Linux adapter for the ReConsole local TTY protocol. The adjacent
+//! `reconsole-pty` executable, not this library, owns the PTY and application.
+#![cfg(target_os = "linux")]
+
+mod local;
+
+use local::{Namespace, TIMEOUT, Timed, peer, timeout};
+use reconsole_tty::{
+    HostInfo, SessionBackend, Snapshot, Terminal, authenticate_client, read_reply, valid_grid,
+    write_request,
+};
+use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{self, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+/// A per-UID namespace. Keep `XDG_RUNTIME_DIR` stable across managers; when
+/// unset, rendezvous and records live in a private `/tmp/reconsole-UID`.
+pub struct LinuxBackend {
+    scope: Arc<Namespace>,
+}
+
+struct Session {
+    scope: Arc<Namespace>,
+    name: String,
+    inode: u64,
+    pid: u32,
+    key: Zeroizing<[u8; 32]>,
+}
+
+fn locked_by_host(file: &File) -> io::Result<bool> {
+    // Multiple readers must be able to observe an exited host concurrently.
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn grid(cols: u16, rows: u16) -> io::Result<Value> {
+    if !valid_grid(cols, rows) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(json!({"cols":cols,"rows":rows}))
+}
+
+impl LinuxBackend {
+    /// Open a private namespace without creating a host or listening socket.
+    pub fn new(service: &str) -> io::Result<Self> {
+        Ok(Self {
+            scope: Arc::new(Namespace::new(service)?),
+        })
+    }
+
+    fn credential(&self, name: &str) -> io::Result<(File, u64)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.scope.key_path(name)?)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.nlink() != 1
+            || meta.mode() & 0o777 != 0o600
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "unsafe session credential",
+            ));
+        }
+        Ok((file, meta.ino()))
+    }
+
+    fn live(&self, name: &str) -> io::Result<Option<Session>> {
+        let (mut file, inode) = self.credential(name)?;
+        if !locked_by_host(&file)? {
+            return Ok(None);
+        }
+        let mut pid = [0; 4];
+        let mut key = Zeroizing::new([0; 32]);
+        file.read_exact(&mut pid)?;
+        file.read_exact(key.as_mut())?;
+        if file.read(&mut [0])? != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Some(Session {
+            scope: Arc::clone(&self.scope),
+            name: name.into(),
+            inode,
+            pid: u32::from_le_bytes(pid),
+            key,
+        }))
+    }
+
+    fn session(&self, name: &str) -> io::Result<Session> {
+        self.live(name)?
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "session exited"))
+    }
+}
+
+impl Session {
+    fn connect(&self, channel: &str) -> io::Result<UnixStream> {
+        let path = self.scope.socket(self.inode, channel);
+        let stream = UnixStream::connect(&path)?;
+        peer(&stream, Some(self.pid))?;
+        authenticate_client(
+            &mut Timed::new(&stream, Duration::from_millis(1500)),
+            path.as_os_str().as_encoded_bytes(),
+            self.pid,
+            process::id(),
+            &self.key,
+        )?;
+        Ok(stream)
+    }
+
+    fn request(&self, method: &str, params: Value) -> io::Result<Value> {
+        let stream = self.connect("ctl")?;
+        let mut io = Timed::new(&stream, TIMEOUT);
+        write_request(&mut io, method, &params)?;
+        read_reply(
+            &mut io,
+            method,
+            self.pid,
+            &self.scope.name,
+            &self.scope.owner,
+            &self.name,
+        )
+    }
+}
+
+impl SessionBackend for LinuxBackend {
+    type Stream = LinuxTerminal;
+
+    fn directory(&self) -> &Path {
+        &self.scope.directory
+    }
+
+    fn has_credential(&self, name: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.scope.key_path(name)?) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn start(&self, name: &str, cwd: &Path, args: &[&str], history: usize) -> io::Result<()> {
+        if history != 0 {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "Linux PTY history is not supported",
+            ));
+        }
+        if args.first().is_none_or(|arg| arg.is_empty()) || !cwd.is_absolute() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.has_credential(name)? {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let key_path = self.scope.key_path(name)?;
+        let (startup, child_io) = UnixStream::pair()?;
+        let mut command = Command::new(std::env::current_exe()?.with_file_name("reconsole-pty"));
+        command
+            .args([self.scope.name.as_str(), name])
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::from(OwnedFd::from(child_io)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe syscalls between fork and exec. Detach
+        // from the caller's terminal and don't inherit any SDK user's open FDs.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        drop(command);
+        let pid = child.id();
+        // The host commits only on successful mutual proof over the inherited
+        // bootstrap socket. EOF (including SDK death) rolls the launch back.
+        let ready = (|| -> io::Result<_> {
+            let mut io = Timed::new(&startup, TIMEOUT);
+            read_reply(
+                &mut io,
+                "session.info",
+                pid,
+                &self.scope.name,
+                &self.scope.owner,
+                name,
+            )?;
+            let session = self.session(name)?;
+            if session.pid != pid {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            // Keep the Child recoverable until the reaper thread exists. A
+            // long-lived embedding process must not accumulate zombie hosts.
+            let (send, recv) = std::sync::mpsc::sync_channel::<process::Child>(0);
+            thread::Builder::new().spawn(move || {
+                if let Ok(mut child) = recv.recv() {
+                    let _ = child.wait();
+                }
+            })?;
+            authenticate_client(
+                &mut io,
+                key_path.as_os_str().as_encoded_bytes(),
+                pid,
+                process::id(),
+                &session.key,
+            )?;
+            Ok(send)
+        })();
+        match ready {
+            Ok(send) => {
+                let _ = send.send(child);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = startup.shutdown(Shutdown::Both);
+                if e.kind() == ErrorKind::TimedOut {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                Err(e)
+            }
+        }
+    }
+
+    fn info(&self, name: &str) -> io::Result<Option<HostInfo>> {
+        let Some(session) = self.live(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(
+            session.request("session.info", json!({}))?,
+        )?))
+    }
+
+    fn forget(&self, name: &str) -> io::Result<()> {
+        let (file, inode) = self.credential(name)?;
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "session is still running",
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+            Ok(()) => {}
+        }
+        if file.metadata()?.nlink() != 1 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        // A killed host can leave socket nodes. Only remove this generation's
+        // endpoints while holding its exclusive lock, never during start.
+        for channel in ["ctl", "vt"] {
+            if let Err(e) = fs::remove_file(self.scope.socket(inode, channel))
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        fs::remove_file(self.scope.key_path(name)?)
+    }
+
+    fn snapshot(&self, name: &str) -> io::Result<Snapshot> {
+        let value = self
+            .session(name)?
+            .request("session.snapshot", json!({"format":"json"}))?;
+        Ok(serde_json::from_value(value)?)
+    }
+    fn terminate(&self, name: &str) -> io::Result<()> {
+        self.session(name)?
+            .request("session.terminate", json!({}))
+            .map(drop)
+    }
+    fn detach(&self, name: &str) -> io::Result<()> {
+        self.session(name)?
+            .request("session.detach", json!({}))
+            .map(drop)
+    }
+    fn resize(&self, name: &str, cols: u16, rows: u16) -> io::Result<()> {
+        self.session(name)?
+            .request("session.resize", grid(cols, rows)?)
+            .map(drop)
+    }
+    fn attach(&self, name: &str, size: Option<(u16, u16)>) -> io::Result<Self::Stream> {
+        let session = self.session(name)?;
+        let params = match size {
+            Some((cols, rows)) => grid(cols, rows)?,
+            None => json!({}),
+        };
+        session.request("session.attach", params)?;
+        let vt = session.connect("vt")?;
+        Ok(LinuxTerminal { session, vt })
+    }
+}
+
+/// The single interactive seat. Dropping it closes only the VT connection.
+pub struct LinuxTerminal {
+    session: Session,
+    vt: UnixStream,
+}
+
+impl Terminal for LinuxTerminal {
+    fn read(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
+        self.vt
+            .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1).into())))?;
+        (&self.vt).read(buf).map_err(timeout)
+    }
+    fn input(&self, bytes: &[u8]) -> io::Result<()> {
+        Timed::new(&self.vt, Duration::from_secs(3)).write_all(bytes)
+    }
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        self.session
+            .request("session.resize", grid(cols, rows)?)
+            .map(drop)
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "reconsole"
+version.workspace = true
+edition.workspace = true
+description = "Persistent native terminal sessions for embedded Rust applications"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+include.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/reconsole"
+keywords = ["terminal", "pty", "shell", "openconsole", "session"]
+categories = ["command-line-interface", "os"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[dependencies]
+reconsole-tty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+reconsole-tty-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reconsole-tty-unix.workspace = true

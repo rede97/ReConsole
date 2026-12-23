@@ -1,8 +1,36 @@
 # ReConsole
 
-ReConsole 是面向 Shell、TUI 和 AI Agent 的多会话管理服务。它按需接入后台程序，不保存窗口或分屏布局。关闭前端、断开 SSH 或停止管理服务，不等于终止会话。重新接入的是同一进程，而不是一份旧日志。
+ReConsole 是面向 Shell、TUI 和 AI Agent 的持久终端 Rust SDK。可直接嵌入应用，也可通过 Windows 用户服务在多个客户端之间接管会话。关闭前端、断开 SSH 或停止管理服务，不等于终止会话。重新接入的是同一进程，而不是一份旧日志。
 
-目前可运行的服务端是 Windows x64。平台无关的会话注册和通信协议分别位于 `reconsole-core` 和 `reconsole-protocol`。Windows 单会话宿主、直连工具和 Named Pipe SDK 已拆到 [openconsole-rs](https://github.com/rede97/openconsole-rs)。Linux、macOS 宿主和移动 App 尚未提供。
+## 在 Rust 应用中嵌入终端
+
+应用只依赖 `reconsole`（源码依赖示例：`reconsole = { path = "../ReConsole/crates/reconsole" }`）。不需要安装服务，也不需要 CLI。在应用可执行文件旁放置可信的同架构宿主。每个会话一个宿主，应用退出后由它持有真实终端。用稳定、独立的命名空间重新打开：
+
+```rust
+use reconsole::Runtime;
+use std::io::{self, Write};
+
+fn main() -> io::Result<()> {
+    let runtime = Runtime::open("my-editor")?;
+    let builder = runtime.session("project-a");
+    #[cfg(windows)]
+    let session = builder.history(256 * 1024).get_or_start("cmd.exe", &["/d", "/q"])?;
+    #[cfg(target_os = "linux")]
+    let session = builder.get_or_start("/bin/sh", &[])?;
+    let mut tty = session.attach_sized(100, 30)?;
+    tty.write_all(b"echo hello\r")?;
+    let mut buf = [0; 4096];
+    let n = tty.read(&mut buf, 3000)?;
+    io::stdout().write_all(&buf[..n])?;
+    Ok(()) // 释放交互席位，保留会话
+}
+```
+
+`Runtime::sessions()` 列举注册，`get()` 只查找；`get_or_start()` 只在未注册时创建。并发创建通过命名空间锁协调，已退出、缺密钥或不可用的注册不会被覆盖。`terminate()` 请求退出；确认 `Status::Exited` 后才能 `forget()`。名称不区分大小写，命名空间不是同一用户下的安全沙箱。应用升级应保留宿主路径、用户和运行目录，Windows 还需保留登录身份及完整性级别。
+
+- Windows：`reconsole-tty-windows` 连接相邻的 `OpenConsole.exe`；运行 `bash packaging/windows/host.sh x64` 或 `arm64` 单独制作 SDK 宿主包，无需安装程序编译器。包内为 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 原版宿主及许可，不替换系统文件。
+- Unix：`reconsole-tty-unix` 首版仅支持 Linux，使用 `cargo build --release --locked -p reconsole-tty-unix --features host --bin reconsole-pty` 构建相邻的 `reconsole-pty`。支持真实交互、分离、缩放和接回原进程。当前只提供实时流，不还原断开期间的屏幕；快照和非零历史预算返回 `Unsupported`。尚无 macOS 实现或 Linux 服务端。
+- 编写新宿主请看 `cargo doc -p reconsole-tty --no-deps --open` 和[本机协议与权限边界](docs/architecture.md)。`reconsole-tty` 与客户端到服务的 `reconsole-protocol` 是两个不同协议。
 
 ## 为什么让会话独立于窗口
 
@@ -10,13 +38,21 @@ ReConsole 是面向 Shell、TUI 和 AI Agent 的多会话管理服务。它按�
 
 ## 构建与部署
 
-只需克隆 ReConsole。使用 Windows x64 Rust stable 和 MSVC，在仓库根目录执行：
+[GitHub Releases](https://github.com/rede97/ReConsole/releases) 按架构提供安装程序、便携包和独立宿主包，用同一发布页的 `SHA256SUMS` 核对下载文件。三者都包含对应架构的 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 宿主和微软许可。该宿主没有活动指标，仪表盘显示 `n/a`；进度和速率需要支持 `telemetry` 的新版宿主。
+
+- `reconsole-setup-{x64,arm64}.exe`：仅安装给当前用户，默认目录为 `%LOCALAPPDATA%\Programs\ReConsole`。向导可选择添加到用户 PATH、登录自启动、立即启动和允许配对设备通过 SSH 访问。SSH 默认关闭。不启用自启动时注册禁用的任务，仍可手动启动。
+- `reconsole-windows-{x64,arm64}.zip`：解压到可信本地目录。直接执行 `reconsole service start` 即可，不会修改任务计划、PATH 或登录设置。
+- `reconsole-tty-windows-{x64,arm64}.zip`：仅含嵌入应用所需的宿主与许可，既不安装也不启动服务。
+
+安装程序只管理 `default` 实例。升级或完整卸载前，先结束仍在使用这个目录下 `OpenConsole.exe` 的会话（仅分离不够），关闭客户端并停止其他服务实例。在“已安装的应用”中卸载不会删除用户配置和凭据。**如果要保留运行中的会话，只移除登录任务，不要卸载程序文件。**
+
+从源码构建只需克隆 ReConsole。使用 Windows Rust stable 和 MSVC，在仓库根目录执行：
 
 ```cmd
 cargo build --release --locked
 ```
 
-产物 `target\release\reconsole.exe` 包含用户级服务和客户端，不注册 Windows SCM 服务。构建只依赖本仓库和 crates.io 包，不拉取 openconsole-rs、微软 Terminal 或任何子模块，也不下载可执行文件。
+`target\release\reconsole.exe` 包含用户级服务和客户端。登录管理工具 `reconsole-login.exe` 是独立的 Cargo 包。只构建运行时用 `cargo build --release --locked -p reconsole-service`，无需任务计划程序 COM 绑定。Cargo 构建不拉取 openconsole-rs、微软 Terminal 或任何子模块，也不下载可执行文件。
 
 **只有运行 Windows 会话的机器需要宿主。** 从 [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) 下载与系统匹配的 ZIP，按对应 `.sha256` 校验后，只需将 `OpenConsole.exe` 放到 `reconsole.exe` 同一可信目录。无需 `conpty.dll`、`openconsole-cli.exe` 或常驻终端。仅通过 SSH 连接其他机器的客户端只需 `reconsole.exe` 和系统 OpenSSH。
 
@@ -24,7 +60,38 @@ ReConsole 使用[本机协议 v1](https://github.com/rede97/openconsole-rs/blob/
 
 **从旧版本升级**：先用原 `rcs.exe service stop` 停止旧服务，保留宿主及注册目录，再换用 `reconsole.exe service start`。旧的直连命令 `reconsole.exe` 现称 `openconsole-cli.exe`，由 openconsole-rs 提供。旧的独立会话不会自动注册到服务。若需保留旧工具，请用独立部署目录，避免覆盖。
 
+## Windows 用户登录自启动
+
+`reconsole.exe` 只管理当前运行的服务，不安装、查询或修改系统任务。用同目录的 `reconsole-login.exe` 管理登录设置。便携部署示例（普通用户 `cmd.exe`，无窗口程序用 `start /wait` 等待退出并检查 `%ERRORLEVEL%`）：
+
+```cmd
+start "" /wait reconsole-login.exe install
+start "" /wait reconsole-login.exe start
+start "" /wait reconsole-login.exe status
+```
+
+每位用户单独注册任务，使用本人的普通交互令牌，不保存密码，不以 SYSTEM 运行，不需要注册 Windows SCM 服务。触发点是**当前用户登录**，不是无人登录开机。重启系统不恢复旧 Agent。不同用户可以使用相同的实例名。多个实例在两个程序中都用 `--service NAME`，例如 `reconsole-login --service dev install --allow-ssh` 和 `reconsole --service dev dashboard`。
+
+| `reconsole-login` 命令 | 行为 |
+| --- | --- |
+| `install [--allow-ssh] [--disabled]` | 注册或更新本目录的任务，不立即启动。默认启用任务、仅本地访问；重复安装会按传入选项重新设置。 |
+| `start` / `restart` | 使用已注册实例的配置启动或重启。任务启用时受监督；禁用时直接后台启动。 |
+| `stop` | 正常停止管理进程，等待启动器退出，不结束宿主，不改变登录设置。 |
+| `enable` / `disable` | 启用或禁用登录任务，不改变当前运行状态。 |
+| `uninstall` | 只移除登录任务，保留程序文件、当前服务、会话、配置和凭据。 |
+| `status` | 同时显示实际运行状态、任务名称、启用状态、配置路径和下次启动的 SSH 设置。 |
+
+配置位于 `%USERPROFILE%\.reconsole\service-<实例名>.json`，默认实例为 `service-default.json`。修改 `{"allow_ssh":false}` 后执行 `reconsole-login restart` 生效。管理进程异常退出时，启动器分别等待 1、2、4 秒再试；稳定运行一分钟后重置计数。正常停止不触发恢复。
+
+`reconsole service start [--allow-ssh]` 和 `reconsole service run [--allow-ssh]` 分别为独立后台和前台启动，不读取登录配置，也不受监督。`reconsole service status --json` 返回 `service`、`running`、`pid` 和 `allow_ssh`。服务管理操作仅供本机所有者，不能通过 `--device` 或 `--ssh` 调用。
+
+便携版原地升级可先 `reconsole-login stop`，只替换同目录的 `reconsole.exe` 和 `reconsole-login.exe`，再 `reconsole-login start`。保留仍在使用的 `OpenConsole.exe` 和会话目录。已有计划任务沿用原路径；迁移目录前先从原目录移除任务。
+
 ## 管理会话
+
+直接运行 `reconsole` 查看常用命令和示例。`reconsole start --help`、`reconsole help pair`、`reconsole service start --help` 查看各级参数。连接选项可以放在子命令前后；`start` 必须用 `--` 分隔程序及其参数，之后的 `--help`、`--json` 等选项原样交给程序。
+
+交互终端默认显示易读结果：`list` 显示会话表，`info NAME` 显示详细状态，`snapshot NAME` 直接显示屏幕文本。需要完整数据时用 `reconsole list --json` 或 `reconsole --json info NAME`。重定向或管道中的普通查询和操作仍返回单行 JSON。`pair` 邀请默认保留二维码，机器读取请显式加 `--json`。`watch` 始终输出 JSON Lines；`attach` 使用终端字节流，`dashboard` 为交互界面。
 
 从普通用户的 `cmd.exe` 执行：
 
@@ -60,11 +127,29 @@ reconsole --ssh user@server --device phone.rckey watch work
 
 多个订阅共享服务端约每秒一次的状态采样，不占交互席位，不读取屏幕或历史。只有“距最后输出多久”随时间增加时不会重复推送。短于采样间隔的变化可能合并；这是当前状态，不是任务审计日志。按 **Ctrl+C** 停止订阅，不影响后台程序。连接断开后重新运行命令即可重新同步。
 
+### 多会话仪表盘
+
+```cmd
+reconsole dashboard
+reconsole --service dev dashboard coding
+reconsole --ssh user@server --device phone.rckey dashboard coding
+```
+
+在交互式控制台中打开列表。浏览时只订阅一条 `watch`，不接管会话、调整后台网格或读取屏幕。省略名称查看全部会话；限定会话的设备必须指定获准的名称。将结果交给脚本时用 `watch`，不要重定向 `dashboard`。
+
+- **↑ / ↓** 或 **j / k** 选择，**PgUp / PgDn** 翻页，**Home / End** 跳到首尾。底部显示选中会话的宿主 PID、网格和累计 VT 输出。窄窗口每个会话占两行。
+- **Enter** 接入选中的 `detached` 会话，等同于用相同的服务、SSH 和设备参数执行 `attach NAME`，应用网格会跟随当前终端。不会抢占其他客户端。只读设备需要另获控制权，接入失败会留在列表。
+- 交互时按 **Ctrl+]** 分离并返回仪表盘，后台程序继续运行。程序退出或连接被释放时也会返回。列表保留筛选条件，并尽可能保持原来的选择。交互时其他按键由终端应用处理。
+- **F** 切换全部与需关注的会话（错误、命令失败、暂停或暂不可用）。`CONNECTION`、`ACTIVITY` 和 `COMMAND` 分别是连接状态、应用提示和命令状态。`n/a` 表示宿主没有提供活动指标，不等于空闲。
+- `VT/s` 为最近约一秒的输出速率，`LAST` 是距上次输出的时间，客户端根据采样值本地计时。`never` 表示还没有输出。静默不代表任务已结束。
+- 订阅断线后清空旧列表，按 **R** 重新连接并获取完整列表。订阅授权拒绝或撤销会退出。在列表中按 **Q**、**Esc** 或 **Ctrl+C** 关闭，不影响后台会话。
+
 ## 配对设备和 SSH
 
 本机同登录、同权限的管理命令无需配对。跨登录或 SSH 访问要求相同 Windows 用户、预先验证 SSH 主机密钥、配置 SSH 非交互登录，并通过设备配对。先在宿主机执行（已经启动的服务需先 `reconsole service stop`）：
 
 ```cmd
+rem 以下为独立启动；受管实例改用 reconsole-login install --allow-ssh 和 reconsole-login restart
 reconsole service start --allow-ssh
 reconsole pair --control --session work
 ```
@@ -77,7 +162,7 @@ reconsole pair --control --session work
 reconsole --ssh user@server --device phone.rckey pair request phone
 ```
 
-核对设备端返回的 `confirmation`，在宿主机执行 `reconsole devices` 查看待批准的名称、权限和范围，再把下面的 `CHECK` 换成设备上的校验码（不是邀请手输码）：
+核对设备端返回的 `confirmation` 和 `fingerprint`，在宿主机执行 `reconsole devices` 查看待批准的名称、公钥指纹、权限和范围，再把下面的 `CHECK` 换成设备上的校验码（不是邀请手输码）。指纹来自设备公钥，不是 SSH 主机指纹或硬件序列号。
 
 ```cmd
 reconsole devices approve phone CHECK
@@ -90,10 +175,26 @@ reconsole --ssh user@server --device phone.rckey snapshot work
 reconsole --ssh user@server --device phone.rckey attach work
 ```
 
-- 默认仅观察（`list`、`watch`、`info`、`snapshot`）；`--control` 增加交互、分离和缩放；`--manage` 再增加创建、停止和清理会话。按名称限定 `--session work` 后不允许枚举其他会话，只能显式订阅 `watch work`。同名重建仍在授权范围内。输入权等同于以会话用户身份执行命令。
+- 默认仅观察（`list`、`watch`、`dashboard`、`info`、`snapshot`）；`--control` 增加交互、分离和缩放；`--manage` 再增加创建、停止和清理会话。按名称限定 `--session work` 后不允许枚举其他会话，只能显式订阅 `watch work` 或 `dashboard work`。同名重建仍在授权范围内。输入权等同于以会话用户身份执行命令。
 - 宿主机执行 `reconsole devices revoke phone` 撤销设备并断开其交互流，不停止 Agent。设备密钥由客户端 Windows DPAPI 保护。丢失文件需撤销、重新配对。设备授权不限制已经拥有同账号 Shell 的人；如需限制 SSH 登录本身，应在 SSH 服务端单独限制权限。
 - 省略 `--ssh`、保留 `--device` 可在本机走相同签名流程。`--service NAME` 必须在两端相同。`--remote D:/Tools/reconsole.exe` 指定与远端服务相同的程序路径，不允许空格或 shell 表达式；`--ssh-config FILE` 选择本地 OpenSSH 配置。
 - SSH 仅运行 `reconsole.exe bridge SERVICE`，不分配 PTY、不监听网络端口或转发端口。未配对的旧版桥接客户端不能接入。移动 App 与 WebSocket 尚未提供，[协议和权限说明](docs/architecture.md)。
+
+### SSH 按需启动（Windows，可选）
+
+**升级注意**：已批准设备现在按用户配置文件和实例保存于 `%USERPROFILE%\.reconsole\services\service-<实例名>\devices`，不再随 SSH 登录 SID 改变。旧版按登录保存的授权不会自动合并，避免把已在另一登录撤销的公钥重新放行。请使用新的设备文件重新配对。宿主会话和凭据仍绑定原登录。
+
+使用独立的服务实例，先在服务器上通过 `service start --allow-ssh` 完成配对、批准并停止空服务；然后在同一目录执行：
+
+```cmd
+start "" /wait reconsole-login.exe ssh-enable
+start "" /wait reconsole-login.exe ssh-status
+```
+
+非默认实例在两个程序中都加 `--service NAME`。这不安装任务、不配置 OpenSSH、不需要管理员权限。需要同目录的 `reconsole.exe`、`reconsole-login.exe` 和 `OpenConsole.exe`。用新版客户端照常执行 `reconsole --ssh user@server --device phone.rckey list`。服务不存在时，桥接先验证签名和请求权限，再按需启动；运行中仍需独立认证。不要同时为同一实例配置登录自启。仅运行桌面服务时不需要开启此选项。
+
+- `ssh-disable` 禁止后续冷启动，不撤销设备、不停止当前进程。仅按需启动的管理器在没有任何注册和连接约 30 秒后自动退出。结束远程会话后记得 `forget`；有注册时不会自动放弃原登录。设备管理仍限管理器所在登录的本机所有者。
+- 监督器在原 SSH 登录下恢复异常退出的管理器。Windows 作业策略不允许独立进程时冷启动失败；不会改用 SYSTEM、无密钥管道或其他账户。原登录彻底结束、宿主退出、系统重启都不能复活进程。按需启动不会接管另一个桌面登录中的宿主。
 
 ## 图形客户端
 
@@ -103,10 +204,33 @@ reconsole --ssh user@server --device phone.rckey attach work
 
 ```cmd
 cargo fmt --check
-cargo check --release -p reconsole-core -p reconsole-protocol
-cargo check --release -p reconsole-service
-cargo test --release -p reconsole-service -p reconsole-protocol
+cargo check --release -p reconsole-service -p reconsole-login
+cargo test --release -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-login -p reconsole-protocol
 ```
+
+设置 `RECONSOLE_TEST_HOST` 为平台宿主的绝对路径，再执行真实多进程重连测试。在 Linux 上另执行 `cargo test --release -p reconsole-tty-unix --features host --test pty`。
+
+```cmd
+cargo test --release -p reconsole --test smoke -- --ignored --nocapture
+```
+
+### 制作 Windows 发布包
+
+先构建 Release，在 Git Bash 下运行 `bash packaging/windows/package.sh x64` 或 `bash packaging/windows/package.sh arm64`。需要 Inno Setup 6.5+、系统 `tar.exe`、`curl.exe`；可用 `ISCC` 指定编译器、`RELEASE_DIR` 指定对应架构的 Rust 产物目录。脚本校验固定版本宿主 ZIP 的 SHA-256、三个程序的 PE 架构和许可，输出到 `target/dist/`。
+
+[Windows 工作流](.github/workflows/windows.yml) 在两个原生 Windows 运行器上分别构建、测试和打包。推送匹配工作区版本的 `v<版本>` 标签后，只有两个任务均成功才创建同一个 Release，附带便携包、独立宿主包、安装程序和 `SHA256SUMS`。
+
+### Rust 库发布
+
+六个库的首版为 `0.1.0`，最低 Rust 1.89，使用 edition 2024。`reconsole-service` 和 `reconsole-login` 只作为应用分发，不发布到 crates.io。使用 Cargo 1.90 或更新的稳定版，运行 `bash packaging/crates.sh` 在不上传的情况下检查六个包。未提交的工作树可用 `bash packaging/crates.sh dry-run --allow-dirty` 演练，正式发布不接受此选项。
+
+- 首次发布：先在干净的版本标签签出中完成演练，确认同版本持久宿主包已可下载。在可信本机用 `cargo login` 登录 crates.io，不要把令牌写入仓库。[新库限额](https://crates.io/docs/rate-limits)一次最多五个，之后每十分钟补一个。先用 `bash packaging/crates.sh publish-deps` 发布五个依赖，确认索引可用、额度恢复后再执行 `bash packaging/crates.sh publish-sdk` 发布 `reconsole`。已有版本不能覆盖；中途失败先核对已发布版本，不要盲目重发。
+- 后续版本：为每个库配置 [Trusted Publishing](https://crates.io/docs/trusted-publishing)，仓库 `rede97/ReConsole`，工作流 `crates.yml`，环境 `crates-io`。在 GitHub 为环境设置审批人和标签限制。选择匹配版本的 `vX.Y.Z` 标签手动运行 **Rust crates** 工作流并勾选发布；默认只演练。没有设置受信发布时不能通过该流程上传。
+- 升级工作区版本时同步调整各内部依赖的版本要求。Rust 包版本和宿主本机协议版本彼此独立；不要用标准无头 `OpenConsole.exe` 替代持久宿主。
+
+## Rust 库许可
+
+本项目的 Rust 库可由使用者选择 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。外部宿主和依赖保留各自许可。
 
 ## 上游许可
 

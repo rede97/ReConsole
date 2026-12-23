@@ -1,0 +1,20 @@
+[package]
+name = "reconsole-tty"
+version.workspace = true
+edition.workspace = true
+description = "Terminal backend interfaces and the ReConsole v1 local host protocol"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+include.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/reconsole-tty"
+keywords = ["terminal", "pty", "ipc", "protocol", "openconsole"]
+categories = ["command-line-interface", "encoding"]
+
+[dependencies]
+getrandom = "0.4"
+hmac = "0.13"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"

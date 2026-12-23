@@ -1,0 +1,83 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and build native binaries
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update --force-non-host
+          rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
+          cargo fmt --check
+          cargo check --release --locked -p reconsole-service -p reconsole-login
+          cargo build --release --locked -p reconsole-service -p reconsole-login
+      - name: Test SDK, service, login manager and protocols
+        run: cargo test --release --locked -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-login -p reconsole-protocol
+      - name: Package portable ZIP and per-user installer
+        run: bash packaging/windows/package.sh ${{ matrix.arch }}
+      - name: Reattach to the packaged host from a new SDK process
+        run: |
+          "${SYSTEMROOT:-$SystemRoot}/System32/tar.exe" -xf "target/dist/reconsole-tty-windows-${{ matrix.arch }}.zip" -C target/dist OpenConsole.exe
+          export RECONSOLE_TEST_HOST="$GITHUB_WORKSPACE/target/dist/OpenConsole.exe"
+          cargo test --release --locked -p reconsole --test smoke -- --ignored --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            target/dist/reconsole-windows-${{ matrix.arch }}.zip
+            target/dist/reconsole-tty-windows-${{ matrix.arch }}.zip
+            target/dist/reconsole-setup-${{ matrix.arch }}.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-*
+          merge-multiple: true
+      - name: Publish both architectures and their checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(reconsole-windows-{x64,arm64}.zip reconsole-tty-windows-{x64,arm64}.zip reconsole-setup-{x64,arm64}.exe)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ReConsole $GITHUB_REF_NAME" --generate-notes \
+            --notes 'Choose the per-user installer, portable ZIP, or standalone reconsole-tty-windows host for an embedded SDK application. Each includes OpenConsole.exe from openconsole-rs v0.1.0.' \
+            "${files[@]}" SHA256SUMS

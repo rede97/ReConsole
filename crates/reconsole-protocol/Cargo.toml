@@ -2,8 +2,17 @@
 name = "reconsole-protocol"
 version.workspace = true
 edition.workspace = true
-publish = false
+description = "ReConsole service framing, terminal input frames and paired-device authentication"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+include.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/reconsole-protocol"
+keywords = ["reconsole", "terminal", "ipc", "protocol", "ssh"]
+categories = ["encoding", "authentication"]
 
 [dependencies]
+base64 = "0.22"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"] }
 sha2 = "0.11"
