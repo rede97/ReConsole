@@ -1,8 +1,12 @@
 //! OpenConsole local v1 client. This is separate from the ReConsole service wire.
 //! See the [local v1 protocol](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md).
+use crate::DirectHost;
 use crate::credential::Secret;
-use crate::ipc::{Identity, Stream};
-use reconsole_tty::{authenticate_client, read_reply, read_snapshot, valid_name, write_request};
+use crate::ipc::{HostProcess, Identity, Stream};
+use reconsole_tty::{
+    Capabilities, HistoryPage, authenticate_client, read_page, read_reply, read_snapshot,
+    read_user_reply, valid_name, write_request,
+};
 use serde_json::{Value, json};
 use std::ffi::CString;
 use std::io::{self, ErrorKind, Read, Write};
@@ -15,19 +19,24 @@ pub(super) struct Namespace {
     owner: String,
     pub name: String,
     pub prefix: String,
+    pub host: DirectHost,
 }
 
 impl Namespace {
-    pub fn current(name: &str) -> io::Result<Self> {
+    pub fn current(name: &str, host: DirectHost) -> io::Result<Self> {
         if !valid_name(name) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let identity = Identity::current()?;
+        let identity = match host {
+            DirectHost::Adjacent => Identity::current()?,
+            DirectHost::Embedded => Identity::current()?.with_embedded_host()?,
+        };
         let owner = identity.user()?;
         let logon = identity.logon()?;
         let name = name.to_ascii_lowercase();
         let prefix = format!("reconsole.v1.{owner}.{logon}.{name}.");
         Ok(Self {
+            host,
             identity,
             owner,
             name,
@@ -45,7 +54,7 @@ impl Namespace {
         Ok(())
     }
 
-    pub fn session<'a>(&'a self, name: &'a str, key: &'a Secret) -> Session<'a> {
+    pub fn session<'a>(&'a self, name: &'a str, key: Option<&'a Secret>) -> Session<'a> {
         Session {
             scope: self,
             name,
@@ -57,7 +66,7 @@ impl Namespace {
 pub(super) struct Session<'a> {
     scope: &'a Namespace,
     name: &'a str,
-    key: &'a Secret,
+    key: Option<&'a Secret>,
 }
 
 // Recompute the remaining budget for each partial operation, including all
@@ -91,50 +100,68 @@ impl Session<'_> {
         channel: &str,
         expected: Option<u32>,
         deadline: Instant,
-    ) -> io::Result<(Stream, u32)> {
+    ) -> io::Result<(Stream, HostProcess)> {
         let path = CString::new(format!(
             r"\\.\pipe\{}{}.{channel}",
             self.scope.prefix,
             self.name.to_ascii_lowercase()
         ))?;
-        let (stream, pid) = self.scope.identity.open_host(&path, expected, deadline)?;
-        let mut proof = Deadline {
-            stream: &stream,
-            end: deadline.min(Instant::now() + Duration::from_millis(1500)),
-        };
-        authenticate_client(
-            &mut proof,
-            path.to_bytes(),
-            pid,
-            std::process::id(),
-            self.key,
-        )?;
-        Ok((stream, pid))
+        let (stream, host) = self
+            .scope
+            .identity
+            .open_host_process(&path, expected, deadline)?;
+        if let Some(key) = self.key {
+            let mut proof = Deadline {
+                stream: &stream,
+                end: deadline.min(Instant::now() + Duration::from_millis(1500)),
+            };
+            authenticate_client(
+                &mut proof,
+                path.to_bytes(),
+                host.id(),
+                std::process::id(),
+                key,
+            )?;
+        }
+        Ok((stream, host))
     }
 
-    // Only the kernel-reported PID is used to bind subsequent VT and snapshot channels.
+    // Close ctl before opening the reserved pipe, but keep the process pinned.
     fn request(
         &self,
         method: &str,
         params: Value,
         expected: Option<u32>,
         deadline: Instant,
-    ) -> io::Result<(u32, Value)> {
-        let (stream, pid) = self.connect("ctl", expected, deadline)?;
+    ) -> io::Result<(HostProcess, Value)> {
+        let (stream, host) = self.connect("ctl", expected, deadline)?;
         let mut ctl = Deadline {
             stream: &stream,
             end: deadline,
         };
         write_request(&mut ctl, method, &params)?;
-        let value = read_reply(
+        let reply = if self.key.is_some() {
+            read_reply
+        } else {
+            read_user_reply
+        };
+        let value = reply(
             &mut ctl,
             method,
-            pid,
+            host.id(),
             &self.scope.name,
             &self.scope.owner,
             self.name,
         )?;
-        Ok((pid, value))
+        for extension in ["scrollback", "activity"] {
+            if value.get(extension).is_some() && params.get(extension).is_none() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "unsolicited terminal framing",
+                ));
+            }
+        }
+        Ok((host, value))
     }
 
     pub fn info(&self, expected: Option<u32>, deadline: Instant) -> io::Result<Value> {
@@ -147,24 +174,62 @@ impl Session<'_> {
             .map(drop)
     }
 
-    pub fn attach(&self, params: Value) -> io::Result<(u32, Stream)> {
-        let (pid, _) = self.request("session.attach", params, None, Instant::now() + TIMEOUT)?;
-        let (vt, _) = self.connect("vt", Some(pid), Instant::now() + TIMEOUT)?;
-        Ok((pid, vt))
+    pub fn attach(
+        &self,
+        params: Value,
+        expected: Option<u32>,
+        deadline: Instant,
+    ) -> io::Result<(HostProcess, Stream, Capabilities)> {
+        let (host, info) = self.request("session.attach", params, expected, deadline)?;
+        let caps = Capabilities::negotiate(&info)?;
+        let (vt, _) = self.connect("vt", Some(host.id()), deadline)?;
+        Ok((host, vt, caps))
+    }
+
+    fn export<T>(
+        &self,
+        method: &str,
+        channel: &str,
+        params: Value,
+        expected: Option<u32>,
+        read: impl FnOnce(&mut Deadline<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let deadline = Instant::now() + TIMEOUT;
+        let (host, _) = self.request(method, params, expected, deadline)?;
+        let (stream, _) = self.connect(channel, Some(host.id()), deadline)?;
+        read(&mut Deadline {
+            stream: &stream,
+            end: deadline,
+        })
     }
 
     pub fn snapshot(&self) -> io::Result<Value> {
-        let (pid, _) = self.request(
+        self.export(
             "session.snapshot",
+            "snap",
             json!({"format":"json"}),
             None,
-            Instant::now() + TIMEOUT,
-        )?;
-        let deadline = Instant::now() + TIMEOUT;
-        let (snapshot, _) = self.connect("snap", Some(pid), deadline)?;
-        read_snapshot(&mut Deadline {
-            stream: &snapshot,
-            end: deadline,
-        })
+            |input| read_snapshot(input),
+        )
+    }
+
+    pub fn history_page(
+        &self,
+        pid: u32,
+        session_id: &str,
+        generation: u64,
+        before: u64,
+        rows: usize,
+    ) -> io::Result<HistoryPage> {
+        self.export(
+            "session.history",
+            "hist",
+            json!({
+                "format":"lines", "session_id":session_id,
+                "generation":generation, "before":before, "rows":rows
+            }),
+            Some(pid),
+            |input| read_page(input, session_id, generation, before, rows),
+        )
     }
 }

@@ -70,6 +70,14 @@ ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普
 
 `ctl` 每连接一次 UTF-8 JSON-RPC 2.0 调用，数字 ID，单行含 LF 最多 4096 字节。`session.info` 查询；`session.attach` 预留独占 `vt`；`session.resize` 指定 `cols` 2–500、`rows` 2–300；`session.detach` / `session.terminate` 分别释放席位与终止。`session.snapshot` / `session.history` 预留只读 `snap` / `hist`；导出通道为小端 u32 长度和最多 32 KiB 的块，零长度结束。数据连接须与原控制连接的双方 PID 相同。未实现的能力必须明确报错。
 
+### 图形接入和可选输出分帧
+
+SDK 提供两个不混用的接口。`attach()` 和 `attach_sized()` 只消费原始 VT，服务转发同样使用该模式。`attach_view()` 显式请求 `scrollback:1` 和 `activity:1`，只以响应中各自的版本字段为准。协议版本错误不能当作“不支持”。两项都未获确认时按原始 VT 处理，不探测输出内容。在 Windows 上，普通应用验证同目录 `OpenConsole.exe`；显式组合模式仅供 `openconsole-cpui.exe` 使用。非注册直连必须在首次连接前选择用户身份或外部密钥，密钥失败不得切换身份。SDK 注册会话仍始终使用会话密钥。
+
+只要协商成功一项，输出就是小端 `u32` 记录流：正长度 1–16 MiB 后为 VT 字节；零后为四个 `u64`（提交序号、代次、最早行、下一行），只在历史协商成功时允许；`0xffffffff` 后为四个字节（活动类型、百分比、是否为初始状态、零保留位），只在活动协商成功时允许。输入仍是原始 VT。传输分块不等于记录边界；同一连接保留一个增量解码器，结束时检查截断。
+
+分页使用独立 `hist` 通道，控制请求为 `session.history`，参数包含 `format:"lines"`、协商返回的 `session_id`、`generation`、排他游标 `before` 和 `rows`（1–128）。通道绑定已确认的宿主 PID 和原认证方式。按从旧到新返回的行包含 `line_id`、文本、软换行标志和可选样式段。页面可能因字节预算不足而缩短；过期游标返回空页及当前边界，不能据此替换实时流中的提交标记。活动由应用声明，不作为进程状态或权限依据。
+
 ### Unix：Linux PTY 首版与后续设计
 
 当前 SDK 直接启动相邻 `reconsole-pty`，每个会话一个进程，独占 PTY master。已支持分离期间排空输出、独占接入、双向实时流、网格调整、进程退出和 SDK 重启后重连。使用 `$XDG_RUNTIME_DIR/reconsole` 或 `/tmp/reconsole-<UID>` 私有目录（0700）、0600 会话密钥和本机 Unix 流套接字。Linux 与 Windows 共享 `ctl` 和 `vt` 语义。仅 Linux 已接入；不把 Linux 专有的 `SO_PEERCRED`、`prctl` 等当作 macOS 接口。

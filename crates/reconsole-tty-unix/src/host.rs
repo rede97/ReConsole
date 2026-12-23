@@ -103,7 +103,7 @@ struct Host {
     pending: Option<Reservation>,
     active: Option<UnixStream>,
     unsent: Range<usize>,
-    stopping: bool,
+    shutdown_reply: Option<(UnixStream, Value)>,
     reg: Registration,
 }
 
@@ -126,7 +126,7 @@ impl Host {
             pending: None,
             active: None,
             unsent: 0..0,
-            stopping: false,
+            shutdown_reply: None,
             reg,
         })
     }
@@ -149,7 +149,7 @@ impl Host {
     fn control(&mut self) -> io::Result<()> {
         let (stream, pid) = self.ctl.accept(None, &self.reg.key)?;
         let mut io = Timed::new(&stream, Duration::from_secs(1));
-        let req = match read_request(&mut io) {
+        let mut req = match read_request(&mut io) {
             Ok(req) => req,
             Err(e) if e.kind() == ErrorKind::InvalidInput => {
                 return write_reply(&mut io, &Value::Null, Err((-32602, "invalid parameters")));
@@ -193,7 +193,10 @@ impl Host {
                 }
             }
             Some("session.detach") => self.detach(),
-            Some("session.terminate") => self.stopping = true,
+            Some("session.terminate") => {
+                self.shutdown_reply = Some((stream, req["id"].take()));
+                return Ok(());
+            }
             Some("session.snapshot" | "session.history") => {
                 return write_reply(
                     &mut io,
@@ -224,10 +227,10 @@ impl Host {
         Ok(())
     }
 
-    fn serve(&mut self) -> io::Result<()> {
+    fn serve(mut self) -> io::Result<()> {
         let mut input = [0u8; CHUNK_LIMIT];
         let mut output = [0u8; CHUNK_LIMIT];
-        while !self.stopping {
+        loop {
             let master = self.pty.master.as_raw_fd();
             let mut events = [
                 watch(self.ctl.socket.as_raw_fd(), libc::POLLIN),
@@ -310,6 +313,16 @@ impl Host {
             // Reject a bad connection without taking down the session.
             if events[0].revents & libc::POLLIN != 0 {
                 let _ = self.control();
+                if let Some((stream, id)) = self.shutdown_reply.take() {
+                    // A client may query or forget immediately after the ACK.
+                    // Reap the shell and release the credential lock first.
+                    drop(self);
+                    return write_reply(
+                        &mut Timed::new(&stream, TIMEOUT),
+                        &id,
+                        Ok(&Value::Bool(true)),
+                    );
+                }
             }
             if events[1].revents & libc::POLLIN != 0 {
                 let _ = self.attach();

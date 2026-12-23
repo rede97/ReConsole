@@ -29,16 +29,30 @@ fn main() -> io::Result<()> {
 
 An interactive application should keep reading VT bytes, render them, and forward input and resize events. `get_or_start` starts only unregistered names. Inspect `runtime.sessions()` and `session.info()` for existing registrations. To reuse an exited name, call `forget()` after confirming `Status::Exited`. `terminate()` requests shutdown, not deletion.
 
+## Rendering and scrollback
+
+Use `session.attach_view(cols, rows)` instead of `attach_sized` to request host scrollback and activity events. This still acquires only one interactive seat. Keep one `view.decoder()` per connection. Feed it every nonempty `view.read_chunk()` result in order, across timeouts, and call `finish()` at EOF. The chunks are **not** necessarily raw terminal output.
+
+- `Output::Bytes` is the only input to a VT renderer. A record may span multiple reads.
+- `Output::Commit(mark)` establishes the boundary between scrollback and the current viewport. Fetch older rows on demand with `view.history_page(mark.generation, mark.next, 128)`. Use the first line ID as the next exclusive cursor. Discard stale replies after a generation change. Style offsets are UTF-8 byte positions, not columns.
+- `Output::Activity(state, initial)` is a display hint. Restoring a state on attach (`initial == true`) is not a new completion notification.
+
+The decoder also handles unframed hosts. Do not infer capabilities from VT bytes. `attach` and `attach_sized` still request only raw VT. See the [View example](https://docs.rs/reconsole/latest/reconsole/struct.View.html).
+
+On Windows, `reconsole::windows::DirectSession` can open unregistered sessions without storing commands or creating a registry. Select `DirectAuth::KeyFile` for protected sessions. `DirectAuth::User` explicitly requests OS-only authentication; it is **not** a fallback for missing keys. Normal applications use `DirectHost::Adjacent`.
+
 ## Deploy the host
 
 Cargo builds the library, not the adjacent host. Install the host in a trusted directory **next to the application executable**. Keep that location, identity and namespace stable across upgrades. Do not put secrets in arguments: the registry records them and the working directory.
 
 | SDK 0.1 | Local host | Capabilities |
 | --- | --- | --- |
-| Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT, native screen snapshot, optional bounded history |
+| Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT and native screen snapshot. Paged history and activity require negotiated extensions. |
 | Linux (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
 
 Use the Windows `reconsole-tty-windows-{x64,arm64}.zip` from [ReConsole Releases](https://github.com/rede97/ReConsole/releases). The persistent host from [openconsole-rs v0.1.0](https://github.com/rede97/openconsole-rs/releases/tag/v0.1.0) is also compatible. The standard headless ConPTY host is not. Never replace a system executable. On Linux see [host installation](https://docs.rs/reconsole-tty-unix).
+
+The original v0.1.0 host does not advertise paged history or activity. Build the current persistent extension to use those features. An enabled history budget alone does not imply that paging is available.
 
 Namespaces group sessions; they are not a sandbox. Windows hosts require the same logon and integrity level. Reattachment is not recovery after host exit, logout or a system reboot.
 

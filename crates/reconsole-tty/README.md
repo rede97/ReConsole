@@ -2,7 +2,7 @@
 
 Platform-neutral Rust interfaces and codecs for the **local terminal host protocol v1**. Use [reconsole](https://docs.rs/reconsole) to manage sessions in an application. Use this crate when building a terminal adapter or a compatible host.
 
-`SessionBackend` exposes native operations and returns typed `HostInfo` and `Snapshot` values. `Terminal` provides raw VT reads, input and resize. The application owns registration and lifecycle policy. This crate does not create processes, open endpoints or emulate a screen.
+`SessionBackend` exposes native operations and returns typed `HostInfo` and `Snapshot` values. `Terminal` provides wire reads, input, resize and optional scrollback paging. The application owns registration and lifecycle policy. This crate does not create processes, open endpoints or emulate a screen.
 
 ```rust
 use reconsole_tty::{read_request, write_request};
@@ -19,10 +19,28 @@ fn main() -> std::io::Result<()> {
 
 ## Channel contract
 
-1. Verify the OS identity and kernel-reported PIDs of both peers. Set a total 1,500 ms proof deadline and authenticate **every** connection with `authenticate_client` or `authenticate_server`.
+1. Verify the OS identity and kernel-reported PIDs of both peers on every channel. In key mode, authenticate **every** connection with `authenticate_client` or `authenticate_server` within a total 1,500 ms proof deadline. `read_reply` requires key-mode identity. Only an explicitly selected, OS-verified user-scope connection may omit the proof and use `read_user_reply`. Never retry an authentication failure in another mode.
 2. Send one UTF-8 JSON-RPC request and response per `ctl` connection. The maximum line length is 4,096 bytes including LF.
-3. After a reservation, the same client connects to the same host on `vt` (raw duplex bytes), `snap` or `hist` (bounded chunks with a zero-length terminator). Reject unsupported capabilities rather than emulating screen state from the output stream.
+3. After a reservation, the same client process connects to the same host PID within five seconds on `vt`, `snap` or `hist`. Exports use little-endian `u32` lengths, chunks up to 32 KiB and a required zero-length terminator.
 
 The proof authenticates possession of the local key, not subsequent traffic. Never expose this protocol on a network. The [service protocol](https://docs.rs/reconsole-protocol) uses different framing and credentials.
+
+## Viewer output
+
+`SessionBackend::attach` stays raw in both directions. `attach_view` returns a stream and its `Capabilities`. At the wire level request `session.attach` with `{"cols":100,"rows":30,"scrollback":1,"activity":1}`. The grid and each extension are independently optional. Pass the verified result to `Capabilities::negotiate`. An old host may confirm neither extension, and a host without history may confirm only `activity: 1`. Never infer framing from VT contents.
+
+Use one `OutputDecoder::new(&caps)` per attachment. Feed every read into `feed`, preserve callback order and call `finish` at EOF, not on a timeout. Stop on malformed data. Input always stays raw. Without extensions, output is also raw. Otherwise each little-endian `u32` introduces one record:
+
+- `1..=16777216`: that many VT bytes. `Output::Bytes` borrows the input, so a record or UTF-8 character can span callbacks. Only these bytes go to the terminal parser.
+- `0`, only with `scrollback: {"version":1,"session_id":"…"}`: four little-endian `u64` values, `sequence`, `generation`, `oldest_line_id` and `next_line_id`. `Output::Commit` marks history consistent with the preceding display update. Repeated sequences are valid.
+- `0xffffffff`, only with activity: four bytes `kind`, `value`, `initial`, `0`. `Output::Activity` carries a display hint, **not** trusted command state. The initial hint restores the current state; it does not announce a new completion.
+
+## Paging above the live main screen
+
+Call `Terminal::history_page(mark.generation, mark.next, rows)` using a live commit. For wire adapters, reserve `session.history` with `{"format":"lines","session_id":"0123456789abcdef0123456789abcdef","generation":0,"before":580,"rows":128}` and pass those same arguments to `read_page` on `hist`. Use the exact negotiated 32-digit hex ID. It protects against name reuse, not impersonation. No `limit` is accepted. The JSON cap is 4 MiB.
+
+Request 1–128 rows at a time. `HistoryPage` returns them oldest first. The host may shorten the page to fit its 128 KiB text and expanded-style budget; one larger row may stand alone. `before` is exclusive: request the previous page using the first returned line ID. Text is not a VT replay. A `StyleRun` starts at a UTF-8 byte offset, not a column, and ends at the next change or line end.
+
+A download can race new output. Its boundary describes the download, **not** the current display. A stale cursor or generation returns an empty page with the host's current boundary. Ignore stale results, discard cached lines outside the live `first..next` range after a clear or eviction, and show a gap rather than joining generations. Without negotiated scrollback, paging returns `Unsupported`.
 
 [API](https://docs.rs/reconsole-tty) · [Windows v1 reference](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md) · Rust 1.89+ · MIT OR Apache-2.0

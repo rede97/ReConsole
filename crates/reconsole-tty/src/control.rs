@@ -1,4 +1,4 @@
-use crate::{CONTROL_LIMIT, MAX_HISTORY_BYTES, valid_grid};
+use crate::{CONTROL_LIMIT, MAX_HISTORY_BYTES, MAX_PAGE_ROWS, valid_grid, valid_session_id};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -14,31 +14,34 @@ fn invalid() -> io::Error {
 
 // serde_json::Value normally keeps the last duplicate key. Don't let two
 // decoders disagree on the operation, its arguments, or the host identity.
-struct Control(Value);
+struct Control<const RESULT: bool = false>(Value);
 
-impl<'de> Deserialize<'de> for Control {
+impl<'de, const RESULT: bool> Deserialize<'de> for Control<RESULT> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Control;
+        struct Fields<const IS_RESULT: bool>;
+        impl<'de, const IS_RESULT: bool> Visitor<'de> for Fields<IS_RESULT> {
+            type Value = Control<IS_RESULT>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a control object, boolean action result or null")
             }
 
-            fn visit_bool<E>(self, value: bool) -> Result<Control, E> {
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
                 Ok(Control(Value::Bool(value)))
             }
 
-            fn visit_unit<E>(self) -> Result<Control, E> {
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
                 Ok(Control(Value::Null))
             }
 
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Control, M::Error> {
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut fields = Map::new();
                 while let Some(key) = map.next_key::<String>()? {
                     let value = match key.as_str() {
-                        "params" | "result" | "error" => map.next_value::<Control>()?.0,
+                        "result" => map.next_value::<Control<true>>()?.0,
+                        "params" | "error" => map.next_value::<Control>()?.0,
+                        // A request has a numeric version, a result has an identity object.
+                        "scrollback" if IS_RESULT => map.next_value::<Control>()?.0,
                         _ => map.next_value::<Value>()?,
                     };
                     if fields.insert(key, value).is_some() {
@@ -48,7 +51,7 @@ impl<'de> Deserialize<'de> for Control {
                 Ok(Control(Value::Object(fields)))
             }
         }
-        d.deserialize_any(Fields)
+        d.deserialize_any(Fields::<RESULT>)
     }
 }
 
@@ -66,7 +69,8 @@ fn read_line(input: &mut impl Read) -> io::Result<Value> {
             if offset + 1 != count {
                 return Err(invalid());
             }
-            let Control(value) = serde_json::from_slice(&buf[..end]).map_err(|_| invalid())?;
+            let Control(value): Control =
+                serde_json::from_slice(&buf[..end]).map_err(|_| invalid())?;
             if value["jsonrpc"] != "2.0" {
                 return Err(invalid());
             }
@@ -131,8 +135,24 @@ fn check_params(method: &str, params: &Value) -> io::Result<()> {
     };
     let valid = match method {
         "session.info" | "session.detach" | "session.terminate" => count == 0,
-        "session.attach" if count == 0 => true,
-        "session.attach" | "session.resize" => count == 2 && grid(params).is_some(),
+        "session.attach" => {
+            let scrollback = params.get("scrollback");
+            let activity = params.get("activity");
+            let extensions = usize::from(scrollback.is_some()) + usize::from(activity.is_some());
+            scrollback.is_none_or(|v| v.as_u64() == Some(1))
+                && activity.is_none_or(|v| v.as_u64() == Some(1))
+                && (count == extensions || count == extensions + 2 && grid(params).is_some())
+        }
+        "session.resize" => count == 2 && grid(params).is_some(),
+        "session.history" if params["format"] == "lines" => {
+            count == 5
+                && params["session_id"].as_str().is_some_and(valid_session_id)
+                && params["generation"].is_u64()
+                && params["before"].is_u64()
+                && params["rows"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=MAX_PAGE_ROWS as u64).contains(&n))
+        }
         "session.snapshot" | "session.history" => {
             let format = params.get("format");
             let limit = params.get("limit");
@@ -157,8 +177,11 @@ fn check_params(method: &str, params: &Value) -> io::Result<()> {
 }
 
 /// Send one v1 control request with numeric ID 1. Attach accepts an optional
-/// `cols`/`rows` pair; resize requires it. Snapshot and history default to
-/// `format: "text"` and also support `"json"`. Only history accepts `limit`.
+/// `cols`/`rows` pair and independently optional `scrollback: 1` and
+/// `activity: 1`; resize requires just the grid. Snapshot and history support
+/// `format: "text"` (default) or `"json"`; only history accepts `limit`.
+/// `session.history` with `format: "lines"` requires `session_id`, `generation`,
+/// `before` and `rows` (1–128) instead. Decode the export with [`crate::read_page`].
 pub fn write_request(out: &mut impl Write, method: &str, params: &Value) -> io::Result<()> {
     check_params(method, params)?;
     write_line(out, &Value::from(1), Body::Request { method, params })
@@ -211,6 +234,33 @@ pub fn read_reply(
     owner: &str,
     name: &str,
 ) -> io::Result<Value> {
+    verified_reply(input, method, pid, namespace, owner, name, "key")
+}
+
+/// Read a reply **only** for an explicitly chosen user-scope connection.
+/// The transport must still verify the OS peer, host image and PID on every
+/// channel. Never retry a failed key authentication with this function.
+/// As with [`read_reply`], actions return `true` rather than identity records.
+pub fn read_user_reply(
+    input: &mut impl Read,
+    method: &str,
+    pid: u32,
+    namespace: &str,
+    owner: &str,
+    name: &str,
+) -> io::Result<Value> {
+    verified_reply(input, method, pid, namespace, owner, name, "user")
+}
+
+fn verified_reply(
+    input: &mut impl Read,
+    method: &str,
+    pid: u32,
+    namespace: &str,
+    owner: &str,
+    name: &str,
+    auth: &str,
+) -> io::Result<Value> {
     let mut reply = read_line(input)?;
     if reply["id"] != 1 || reply.get("method").is_some() || reply.get("params").is_some() {
         return Err(invalid());
@@ -224,6 +274,7 @@ pub fn read_reply(
             -32602 => ErrorKind::InvalidInput,
             -32002 => ErrorKind::WouldBlock,
             -32001 | -32004 => ErrorKind::ResourceBusy,
+            -32005 => ErrorKind::InvalidData, // session name reused
             _ => ErrorKind::Other,
         };
         let Value::String(message) = reply["error"]["message"].take() else {
@@ -235,7 +286,7 @@ pub fn read_reply(
     let valid = match method {
         "session.info" | "session.attach" | "session.snapshot" | "session.history" => {
             result["pid"] == pid
-                && result["auth"] == "key"
+                && result["auth"] == auth
                 && result["namespace"] == namespace
                 && result["owner"] == owner
                 && result["name"]

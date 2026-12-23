@@ -2,7 +2,6 @@ mod cli;
 mod client;
 mod devices;
 mod display;
-mod history;
 mod manage;
 mod server;
 mod watch;

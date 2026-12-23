@@ -49,7 +49,7 @@ fn start(runtime: &Runtime, name: &str, req: &Value) -> io::Result<Reply> {
         .iter()
         .map(|v| v.as_str().ok_or_else(|| invalid("invalid argument")))
         .collect::<io::Result<Vec<_>>>()?;
-    let history = crate::history::bytes(string(req, "history")?).map_err(invalid)?;
+    let history = reconsole::parse_history(string(req, "history")?)?;
     let mut builder = runtime.session(name).history(history);
     if !req["cwd"].is_null() {
         builder = builder.cwd(string(req, "cwd")?);

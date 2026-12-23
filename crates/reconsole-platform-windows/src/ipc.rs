@@ -193,6 +193,21 @@ struct Endpoint {
 pub struct Identity {
     token: OwnedHandle,
     image: Vec<u16>,
+    embedded_host: bool,
+}
+
+/// A verified server process. Keep it alive across pipe handoffs to prevent
+/// the system from recycling its PID while a client still relies on it.
+pub struct HostProcess {
+    pid: u32,
+    _process: OwnedHandle,
+}
+
+impl HostProcess {
+    /// The server PID supplied by the Windows named pipe, not by a message.
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
 }
 
 impl Endpoint {
@@ -219,6 +234,7 @@ impl Identity {
         Ok(Self {
             token: token(process)?,
             image: image(process, &mut [0; 32768])?.to_vec(),
+            embedded_host: false,
         })
     }
 
@@ -232,14 +248,43 @@ impl Identity {
         sid_text(&self.token, TokenLogonSid)
     }
 
-    /// Verify the server's identity, adjacent host image and optional expected PID.
-    /// The caller must still authenticate the channel with the session key.
+    /// Allow a combined `openconsole-cpui.exe` client to also use its **own**
+    /// native image as a host. Other clients cannot opt in.
+    pub fn with_embedded_host(mut self) -> io::Result<Self> {
+        let name = self.image.rsplit(|&ch| ch == b'\\' as u16).next();
+        require(
+            name.is_some_and(|name| {
+                name.iter()
+                    .copied()
+                    .eq("openconsole-cpui.exe".encode_utf16())
+            }),
+            "embedded host requires openconsole-cpui.exe",
+        )?;
+        self.embedded_host = true;
+        Ok(self)
+    }
+
+    /// Verify the server's token, host image and optional expected PID.
+    /// Only an adjacent `OpenConsole.exe` is accepted by default. The caller
+    /// must still authenticate each key-protected channel with the session key.
     pub fn open_host(
         &self,
         path: &CStr,
         expected: Option<u32>,
         deadline: Instant,
     ) -> io::Result<(Stream, u32)> {
+        let (stream, host) = self.open_host_process(path, expected, deadline)?;
+        Ok((stream, host.id()))
+    }
+
+    /// Like [`Self::open_host`], retaining a process handle for multi-channel
+    /// clients. Bind each later connection to the returned [`HostProcess::id`].
+    pub fn open_host_process(
+        &self,
+        path: &CStr,
+        expected: Option<u32>,
+        deadline: Instant,
+    ) -> io::Result<(Stream, HostProcess)> {
         let stream = open(path, deadline)?;
         let pid = stream.server_pid()?;
         if expected.is_some_and(|p| p != pid) {
@@ -248,8 +293,14 @@ impl Identity {
                 "session belongs to another host",
             ));
         }
-        self.verify(pid, Peer::Host)?;
-        Ok((stream, pid))
+        let (process, _) = self.verify(pid, Peer::Host)?;
+        Ok((
+            stream,
+            HostProcess {
+                pid,
+                _process: process,
+            },
+        ))
     }
 
     // Hold the process open across the handoff so the PID cannot be recycled
@@ -282,6 +333,9 @@ impl Identity {
         match peer {
             Peer::Host => {
                 require(local, "different host logon or integrity level")?;
+                if self.embedded_host && actual == self.image {
+                    return Ok((process, local));
+                }
                 let end = self
                     .image
                     .iter()
@@ -446,9 +500,13 @@ impl Stream {
         }
     }
 
-    /// Read once with a per-call timeout in milliseconds.
+    /// Read once with a per-call timeout in milliseconds. A closed pipe
+    /// returns zero bytes, just like [`Read::read`].
     pub fn read_for(&self, buf: &mut [u8], ms: u32) -> io::Result<usize> {
-        self.operation(ms, |handle, ov| unsafe {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.operation(ms, |handle, ov| unsafe {
             ReadFile(
                 handle,
                 buf.as_mut_ptr(),
@@ -456,7 +514,17 @@ impl Stream {
                 null_mut(),
                 ov,
             )
-        })
+        }) {
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|v| v as u32),
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA)
+                ) =>
+            {
+                Ok(0)
+            }
+            result => result,
+        }
     }
 
     pub(super) fn receive(&self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
@@ -555,20 +623,7 @@ pub fn remaining(deadline: Instant) -> io::Result<u32> {
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        match self.read_for(buf, self.read_ms) {
-            Err(e)
-                if matches!(
-                    e.raw_os_error().map(|v| v as u32),
-                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA)
-                ) =>
-            {
-                Ok(0)
-            }
-            result => result,
-        }
+        self.read_for(buf, self.read_ms)
     }
 }
 
@@ -648,6 +703,7 @@ impl Listener {
 
 fn open(name: &CStr, deadline: Instant) -> io::Result<Stream> {
     loop {
+        remaining(deadline)?;
         let handle = unsafe {
             CreateFileA(
                 name.as_ptr().cast(),

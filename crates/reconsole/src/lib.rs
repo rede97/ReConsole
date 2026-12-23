@@ -27,13 +27,24 @@
 //!
 //! [`Session::terminate`] requests exit; once [`Status::Exited`] is observed,
 //! [`Session::forget`] removes the registration and makes the name reusable.
+//!
+//! Use [`Session::attach_view`] for a renderer that also understands scrollback
+//! and application activity. [`Session::attach`] always returns unframed VT.
 
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("reconsole requires Windows or Linux");
 
+mod history;
 mod registry;
+mod view;
+#[cfg(windows)]
+pub mod windows;
 
-pub use reconsole_tty::{HostInfo, Snapshot};
+pub use history::parse_history;
+pub use reconsole_tty::{
+    Activity, ActivityKind, Boundary, Capabilities, HistoryLine, HistoryPage, HostInfo, Output,
+    OutputDecoder, Snapshot, StyleRun, valid_name,
+};
 use reconsole_tty::{SessionBackend, Terminal as NativeTerminal};
 #[cfg(target_os = "linux")]
 use reconsole_tty_unix::LinuxBackend as Backend;
@@ -45,6 +56,7 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+pub use view::View;
 
 /// A per-user namespace. Clones and session handles share the same local backend.
 #[derive(Clone)]
@@ -210,6 +222,18 @@ impl Session {
         self.backend()
             .attach(self.name(), Some((cols, rows)))
             .map(Terminal)
+    }
+
+    /// Acquire the interactive seat and request typed display events.
+    ///
+    /// Only capabilities explicitly acknowledged by the host are used.
+    /// An older host or Linux PTY can still supply raw terminal bytes
+    /// through the same [`View::decoder`] interface.
+    pub fn attach_view(&self, cols: u16, rows: u16) -> io::Result<View> {
+        grid(cols, rows)?;
+        self.backend()
+            .attach_view(self.name(), cols, rows)
+            .map(View::new)
     }
 
     /// Set the grid (2–500 columns, 2–300 rows) even when detached.

@@ -32,6 +32,14 @@ fn main() -> io::Result<()> {
 - Unix：`reconsole-tty-unix` 首版仅支持 Linux，使用 `cargo build --release --locked -p reconsole-tty-unix --features host --bin reconsole-pty` 构建相邻的 `reconsole-pty`。支持真实交互、分离、缩放和接回原进程。当前只提供实时流，不还原断开期间的屏幕；快照和非零历史预算返回 `Unsupported`。尚无 macOS 实现或 Linux 服务端。
 - 编写新宿主请看 `cargo doc -p reconsole-tty --no-deps --open` 和[本机协议与权限边界](docs/architecture.md)。`reconsole-tty` 与客户端到服务的 `reconsole-protocol` 是两个不同协议。
 
+### 图形前端和历史分页
+
+`session.attach_view(cols, rows)` 申请一个交互席位，并向宿主请求历史边界和活动提示。每条连接只创建一个 `view.decoder()`；依次将 `view.read_chunk()` 的非空数据交给 `decoder.feed()`，全部读完后调用 `decoder.finish()`。不要把协商后的数据块直接交给 VT 渲染器。
+
+- 只将 `Output::Bytes` 送给终端解析器。`Output::Commit(mark)` 标识已提交的历史边界。用 `view.history_page(mark.generation, mark.next, 128)` 读首个历史页，继续向前时传上一页第一行的 `line_id`。行内样式偏移按 UTF-8 字节计，不是终端列数。代次变化、淘汰和清屏后不可拼接失效页面。
+- `Output::Activity(state, initial)` 是应用报告的状态提示。`initial` 为真时只还原显示，不触发新通知。`capabilities()` 仅反映宿主明确同意的功能。
+- 当前固定的 v0.1.0 发布宿主和 Linux PTY 不提供上述扩展。客户端仍可通过同一个解码器读取原始 VT。彩色分页和活动需要支持扩展的持久宿主，且分页需要非零历史预算。`attach()`、`attach_sized()` 和服务的交互协议不插入新帧。
+
 ## 为什么让会话独立于窗口
 
 和 Agent 一起编程时，人可以守着一个终端反复输入、查看结果。让多个 Agent 在后台连续工作几小时后，人的问题变成了：**哪些会话需要我，现在从哪里接手，处理完能否直接离开？** 启动命令只是第一步。我们希望人离开时，Agent 能继续运行，图形界面和渲染缓存则可以全部释放，把内存留给任务本身。
@@ -198,7 +206,7 @@ start "" /wait reconsole-login.exe ssh-status
 
 ## 图形客户端
 
-[ConView](https://github.com/rede97/conview) 是独立的 GPL-3.0-or-later 单窗口客户端，使用 CPUI 在 CPU 上绘制。它通过本机管道直连 [openconsole-rs](https://github.com/rede97/openconsole-rs) 宿主，不依赖 ReConsole 服务。`conview start` 创建的会话不会自动注册到 `reconsole list`。安装、字体、快捷键与窗口交互见 [ConView 使用说明](https://github.com/rede97/conview#readme)。
+[ConView](https://github.com/rede97/conview) 是独立的 GPL-3.0-or-later 单窗口客户端，使用 CPUI 在 CPU 上绘制。`conview start work --runtime projects -- cmd.exe /d` 使用 SDK 注册命名会话；`conview attach work --runtime projects` 在相同部署目录重新接管。两者均无需管理服务。不使用 `--runtime` 时走 Windows 直连，默认不登记到服务；带外部密钥的会话须明确指定 `--key-file`。安装、字体、快捷键与窗口交互见 [ConView 使用说明](https://github.com/rede97/conview#readme)。
 
 ## 验证
 

@@ -1,8 +1,12 @@
 //! Set RECONSOLE_TEST_HOST to the native host or deploy it beside this test.
-use reconsole::{Runtime, Session, Status, Terminal};
+use reconsole::{Output, Runtime, Session, Status, Terminal};
 use std::io::{self, ErrorKind, Write};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+#[path = "smoke/windows.rs"]
+mod windows;
 
 #[cfg(windows)]
 const SHELL: (&str, &[&str]) = ("cmd.exe", &["/d", "/q"]);
@@ -51,6 +55,60 @@ fn interact(terminal: &mut Terminal) -> io::Result<()> {
     Err(io::Error::new(ErrorKind::TimedOut, "no shell response"))
 }
 
+fn display_stream(session: &Session) -> io::Result<()> {
+    let view = session.attach_view(96, 28)?;
+    wait_for(session, Status::Attached)?;
+    let mut decoder = view.decoder();
+    view.resize(99, 29)?;
+    let host = session.info()?.host.unwrap();
+    assert_eq!((host.cols, host.rows), (99, 29));
+    #[cfg(windows)]
+    view.input(b"echo view-^o^k\r")?;
+    #[cfg(target_os = "linux")]
+    view.input(b"printf 'view-%s\\n' ok\r")?;
+    let mut output = Vec::new();
+    let mut buf = [0; 113];
+    let until = Instant::now() + Duration::from_secs(5);
+    // An explicit detach discards unread Windows pipe data. Wait for the
+    // complete update before cutting the stream, not just the first VT fragment.
+    let mut complete = false;
+    while !complete {
+        if Instant::now() >= until {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let n = view.read_chunk(&mut buf, 1000)?;
+        if n == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        decoder.feed(&buf[..n], |event| match event {
+            Output::Bytes(bytes) => {
+                output.extend_from_slice(bytes);
+                complete = view.capabilities().session_id().is_none()
+                    && output.windows(7).any(|s| s == b"view-ok");
+            }
+            Output::Commit(_) => complete = output.windows(7).any(|s| s == b"view-ok"),
+            Output::Activity(..) => {}
+        })?;
+    }
+    if view.capabilities().session_id().is_none() {
+        assert_eq!(
+            view.history_page(0, 1, 1).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    session.detach()?;
+    loop {
+        let n = view.read_chunk(&mut buf, 1000)?;
+        if n == 0 {
+            break;
+        }
+        decoder.feed(&buf[..n], |_| {})?;
+    }
+    decoder
+        .finish()
+        .map_err(|e| io::Error::new(e.kind(), format!("incomplete view at detach: {e}")))
+}
+
 struct Cleanup(Runtime);
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -68,6 +126,10 @@ impl Drop for Cleanup {
 #[test]
 #[ignore = "requires the real per-session host next to the test executable"]
 fn persistent_shell() -> io::Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os("RECONSOLE_VIEW_PRODUCER").is_some() {
+        return windows::produce();
+    }
     if let Some(host) = std::env::var_os("RECONSOLE_TEST_HOST") {
         // Cargo's test executable layout varies by toolchain. Exercise the
         // same deployment as an editor without writing into Cargo's build tree.
@@ -206,6 +268,10 @@ fn persistent_shell() -> io::Result<()> {
     session.resize(80, 24)?;
     let same = runtime.session("WORK").get_or_start("unused", &[])?;
     assert_eq!(same.info()?.host.unwrap().pid, pid);
+    display_stream(&same).expect("managed view");
+    wait_for(&session, Status::Detached)?;
+    #[cfg(windows)]
+    windows::exercise_views(&same, &runtime, &namespace).expect("Windows host integration");
     interact(&mut same.attach()?)?;
     wait_for(&session, Status::Detached)?;
     session.terminate()?;

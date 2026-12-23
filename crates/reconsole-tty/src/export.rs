@@ -1,6 +1,18 @@
-use crate::{CHUNK_LIMIT, MAX_REPLY};
+use crate::{
+    Boundary, CHUNK_LIMIT, HistoryLine, HistoryPage, MAX_PAGE_ROWS, MAX_REPLY, StyleRun,
+    valid_session_id,
+};
+use serde::de::{
+    self, DeserializeOwned, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::marker::PhantomData;
+
+const MAX_PAGE_JSON: usize = 4 << 20;
+const MAX_PAGE_PAYLOAD: usize = 128 << 10;
 
 fn chunk_len(input: &mut impl Read) -> io::Result<usize> {
     let mut header = [0; 4];
@@ -63,9 +75,7 @@ pub fn write_snapshot(out: &mut impl Write, value: &Value) -> io::Result<()> {
     finish(chunks.out)
 }
 
-/// Read one complete JSON `snap` export, retaining screen metadata. The
-/// aggregate JSON, including whitespace, is limited to [`MAX_REPLY`] bytes.
-pub fn read_snapshot(input: &mut impl Read) -> io::Result<Value> {
+fn read_json<T: DeserializeOwned>(input: &mut impl Read, limit: usize) -> io::Result<T> {
     let mut bytes = Vec::new();
     loop {
         let n = chunk_len(input)?;
@@ -73,17 +83,145 @@ pub fn read_snapshot(input: &mut impl Read) -> io::Result<Value> {
             break;
         }
         let start = bytes.len();
-        if n > MAX_REPLY - start {
-            return Err(io::Error::new(ErrorKind::InvalidData, "snapshot too large"));
+        if n > limit - start {
+            return Err(io::Error::new(ErrorKind::InvalidData, "export too large"));
         }
         bytes.resize(start + n, 0);
         input.read_exact(&mut bytes[start..])?;
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData)?;
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+}
+
+/// Read one complete JSON `snap` export, retaining screen metadata. The
+/// aggregate JSON, including whitespace, is limited to [`MAX_REPLY`] bytes.
+pub fn read_snapshot(input: &mut impl Read) -> io::Result<Value> {
+    let value: Value = read_json(input, MAX_REPLY)?;
     if !value["text"].is_string() {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(value)
+}
+
+// serde's derived struct decoder also accepts positional arrays. Pages and
+// lines require named fields; only the individual style runs are positional.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a history object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        d.deserialize_map(Fields(PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct PageReply {
+    session_id: String,
+    sequence: u64,
+    generation: u64,
+    oldest_line_id: u64,
+    next_line_id: u64,
+    #[serde(deserialize_with = "history_lines")]
+    lines: Vec<HistoryLine>,
+}
+
+fn history_lines<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<HistoryLine>, D::Error> {
+    struct Lines;
+
+    impl<'de> Visitor<'de> for Lines {
+        type Value = Vec<HistoryLine>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an array of history lines")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut lines = Vec::new();
+            let mut payload = 0;
+            while let Some(Object(line)) = seq.next_element::<Object<HistoryLine>>()? {
+                // One oversized row is permitted so paging can always progress.
+                payload += line.text.len() + line.runs.len() * size_of::<StyleRun>();
+                if lines.len() == MAX_PAGE_ROWS || !lines.is_empty() && payload > MAX_PAGE_PAYLOAD {
+                    return Err(de::Error::custom("history page too large"));
+                }
+                if line.text.chars().any(char::is_control) {
+                    return Err(de::Error::custom("control character in history line"));
+                }
+                let mut previous = None;
+                for run in &line.runs {
+                    let i = run.offset as usize;
+                    if i >= line.text.len()
+                        || !line.text.is_char_boundary(i)
+                        || previous.is_some_and(|p| p >= i)
+                    {
+                        return Err(de::Error::custom("invalid history style offset"));
+                    }
+                    previous = Some(i);
+                }
+                lines.push(line);
+            }
+            Ok(lines)
+        }
+    }
+
+    d.deserialize_seq(Lines)
+}
+
+/// Read a `session.history` lines export, bounded to 4 MiB of chunked JSON.
+/// Pass the exact negotiated host ID and request parameters. Verify the PID
+/// and authenticate the `hist` channel separately; the ID is not a credential.
+///
+/// A valid page ends just before `before` and contains at most `rows` (1–128)
+/// contiguous lines. A stale generation or cursor returns an empty page with
+/// the current boundary. Ignore obsolete responses and never advance the live
+/// display using a download's boundary instead of [`crate::Output::Commit`].
+pub fn read_page(
+    input: &mut impl Read,
+    session_id: &str,
+    generation: u64,
+    before: u64,
+    rows: usize,
+) -> io::Result<HistoryPage> {
+    if !valid_session_id(session_id) || !(1..=MAX_PAGE_ROWS).contains(&rows) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let Object(page): Object<PageReply> = read_json(input, MAX_PAGE_JSON)?;
+    let boundary = Boundary {
+        sequence: page.sequence,
+        generation: page.generation,
+        first: page.oldest_line_id,
+        next: page.next_line_id,
+    };
+    let lines = page.lines;
+    let stale =
+        boundary.generation != generation || before <= boundary.first || before > boundary.next;
+    if page.session_id != session_id
+        || boundary.first > boundary.next
+        || lines.len() > rows
+        || lines.is_empty() != stale
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut cursor = before;
+    for line in lines.iter().rev() {
+        cursor = cursor.checked_sub(1).ok_or(ErrorKind::InvalidData)?;
+        if line.line_id != cursor || cursor < boundary.first {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(HistoryPage { boundary, lines })
 }
 
 // A chunk may split a Unicode scalar. In particular, Windows console writers

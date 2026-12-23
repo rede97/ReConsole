@@ -2,6 +2,8 @@ use super::*;
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind, Read, Write};
 
+mod view;
+
 #[test]
 fn reservations_require_the_verified_key_host() {
     let mut info = json!({

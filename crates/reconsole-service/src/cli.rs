@@ -208,8 +208,8 @@ fn confirmation(value: &str) -> Result<String, &'static str> {
     Ok(value.into())
 }
 
-fn history(value: &str) -> Result<String, &'static str> {
-    crate::history::bytes(value)?;
+fn history(value: &str) -> std::io::Result<String> {
+    reconsole::parse_history(value)?;
     Ok(value.into())
 }
 
