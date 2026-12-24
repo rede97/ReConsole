@@ -471,15 +471,19 @@ name = "reconsole-service"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "close_fds",
  "getrandom",
+ "libc",
  "qrcode",
  "reconsole",
  "reconsole-platform-windows",
  "reconsole-protocol",
+ "reconsole-tty",
  "serde",
  "serde_json",
  "windows-sys",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

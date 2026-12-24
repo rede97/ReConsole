@@ -1,10 +1,11 @@
 mod dispatch;
+mod fs;
 
 use crate::devices::{self, Devices, Grant};
+use crate::platform::{self, account, ipc};
 use crate::watch::Hub;
 use dispatch::{Reply, dispatch};
 use reconsole::{Runtime, Terminal};
-use reconsole_platform_windows::ipc;
 use reconsole_protocol::device;
 use reconsole_protocol::{Input as InputFrame, MAX_REPLY, MAX_REQUEST, read_frame, write_frame};
 use serde_json::{Value, json};
@@ -21,6 +22,10 @@ struct Service {
     watches: Arc<Hub>,
     devices: Mutex<Devices>,
     workers: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    shutdown: ipc::Shutdown,
+    #[cfg(target_os = "linux")]
+    stopping: AtomicBool,
 }
 
 impl Service {
@@ -49,7 +54,7 @@ impl Service {
     }
 
     fn handle(&self, mut stream: ipc::Stream, owner: bool) -> io::Result<()> {
-        stream.set_read_timeout(5000);
+        platform::read_timeout(&mut stream, 5000)?;
         let first = read_frame(&mut stream, MAX_REQUEST)?;
         let mut stop = false;
         let mut access = None;
@@ -108,7 +113,15 @@ impl Service {
         write_frame(&mut stream, &bytes)?;
         if stop {
             let _ = stream.read(&mut [0]);
+            #[cfg(windows)]
             std::process::exit(0);
+            #[cfg(target_os = "linux")]
+            {
+                // Wake the acceptor so it can remove its own socket before
+                // the manager drops the instance lease.
+                self.stopping.store(true, Ordering::Release);
+                self.shutdown.stop()?;
+            }
         }
         Ok(())
     }
@@ -135,7 +148,7 @@ impl Read for Input<'_> {
 fn relay(stream: &mut ipc::Stream, terminal: Terminal, access: Option<&Grant>) -> io::Result<()> {
     let revoked = || access.is_some_and(Grant::revoked);
     let mut output = stream.try_clone()?;
-    stream.set_read_timeout(150);
+    platform::read_timeout(stream, 150)?;
     let closed = AtomicBool::new(false);
     thread::scope(|scope| {
         let writer = thread::Builder::new().spawn_scoped(scope, || {
@@ -179,23 +192,35 @@ fn relay(stream: &mut ipc::Stream, terminal: Terminal, access: Option<&Grant>) -
 
 pub fn serve(name: &str, allow_ssh: bool, on_demand: bool) -> io::Result<()> {
     let mut listener = ipc::Listener::new(name, allow_ssh)?;
+    #[cfg(windows)]
     let runtime = Runtime::open(name)?;
+    #[cfg(target_os = "linux")]
+    let runtime = if std::env::var_os("RECONSOLE_SYSTEMD").as_deref() == Some("1".as_ref()) {
+        let backend = reconsole::unix::UnixBackend::new(name)?.with_systemd_scopes()?;
+        Runtime::from_backend(backend)?
+    } else {
+        Runtime::open(name)?
+    };
     let service = Arc::new(Service {
         name: name.to_owned(),
         allow_ssh,
-        devices: Mutex::new(Devices::load(
-            &reconsole_platform_windows::account::directory(name)?,
-        )?),
+        devices: Mutex::new(Devices::load(&account::directory(name)?)?),
         runtime,
         watches: Arc::default(),
         workers: AtomicUsize::new(0),
+        #[cfg(target_os = "linux")]
+        shutdown: listener.shutdown_handle()?,
+        #[cfg(target_os = "linux")]
+        stopping: AtomicBool::new(false),
     });
     loop {
         let (stream, local) = match listener.accept(on_demand.then_some(30_000)) {
             Ok(stream) => stream,
+            #[cfg(target_os = "linux")]
+            Err(_) if service.stopping.load(Ordering::Acquire) => return Ok(()),
             Err(e) if on_demand && e.kind() == ErrorKind::TimedOut => {
-                // Only the acceptor adds workers. Don't abandon a logon with
-                // registered sessions, even if a host is temporarily unavailable.
+                // Retain the manager while any registrations remain, even
+                // when a host is temporarily unavailable.
                 if service.workers.load(Ordering::Acquire) == 0 && service.runtime.is_empty()? {
                     return Ok(());
                 }
@@ -206,6 +231,10 @@ pub fn serve(name: &str, allow_ssh: bool, on_demand: bool) -> io::Result<()> {
                 continue;
             }
         };
+        #[cfg(target_os = "linux")]
+        if service.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if service.workers.load(Ordering::Relaxed) >= 128 {
             continue;
         }

@@ -22,10 +22,10 @@ jobs:
           - { platform: macos, arch: x64, runner: macos-26-intel, target: x86_64-apple-darwin }
           - { platform: macos, arch: arm64, runner: macos-26, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       TARGET: ${{ matrix.target }}
-      ASSET: reconsole-tty-unix-${{ matrix.platform }}-${{ matrix.arch }}
+      ASSET: ${{ matrix.platform == 'linux' && format('reconsole-linux-{0}', matrix.arch) || format('reconsole-tty-unix-macos-{0}', matrix.arch) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,36 +52,90 @@ jobs:
           args=(--release --locked --target "$target")
           "$driver" test "${args[@]}" -p reconsole-tty -p reconsole
           "$driver" test "${args[@]}" --manifest-path hosts/Cargo.toml -p reconsole-tty-unix
-          mkdir -p staging
+          if [[ $RUNNER_OS == Linux ]]; then
+            "$driver" test "${args[@]}" -p reconsole-protocol -p reconsole-service
+            cargo zigbuild "${args[@]}" -p reconsole-service
+            cargo zigbuild "${args[@]}" --manifest-path hosts/Cargo.toml -p reconsole-tty-unix
+          fi
+          mkdir -p staging target/dist
           "$driver" test "${args[@]}" -p reconsole --test smoke --no-run --message-format=json \
             | jq -er 'select(.target.name == "smoke" and .executable) | .executable' > smoke-path
           cp "$(cat smoke-path)" staging/smoke
-      - name: Package the host and exercise the extracted binary
+      - name: Package and exercise the extracted host
         shell: bash
         run: |
-          COPYFILE_DISABLE=1 tar -czf "$ASSET.tar.gz" LICENSE-MIT LICENSE-APACHE \
-            -C "hosts/target/$TARGET/release" reconsole-pty
-          tar -xzf "$ASSET.tar.gz" -C staging
+          if [[ $RUNNER_OS == Linux ]]; then
+            bash packaging/linux/package.sh "${{ matrix.arch }}"
+            archive="target/dist/$ASSET.tar.xz"
+            tar -xJf "$archive" -C staging
+            for file in reconsole install.sh uninstall.sh; do test -x "staging/$file"; done
+          else
+            archive="target/dist/$ASSET.tar.gz"
+            COPYFILE_DISABLE=1 tar -czf "$archive" LICENSE-MIT LICENSE-APACHE \
+              -C "hosts/target/$TARGET/release" reconsole-pty
+            tar -xzf "$archive" -C staging
+          fi
           test -x staging/reconsole-pty
           RECONSOLE_TEST_HOST="$PWD/staging/reconsole-pty" staging/smoke --ignored --nocapture
-          echo "$ASSET: $(wc -c < staging/reconsole-pty) bytes, $(wc -c < "$ASSET.tar.gz") bytes compressed" >> "$GITHUB_STEP_SUMMARY"
-      - name: Check glibc requirements and run the SDK and host on CentOS 7
+          echo "$ASSET: $(wc -c < staging/reconsole-pty) bytes (host), $(wc -c < "$archive") bytes compressed" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check glibc requirements and exercise the CLI across a manager restart
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          for exe in staging/reconsole-pty staging/smoke; do
+          for exe in staging/reconsole staging/reconsole-pty staging/smoke; do
             versions=$(readelf -W --version-info "$exe" | awk '/Name: GLIBC_/ {print $3}' | sort -Vu)
             echo "$exe: $versions"
             test -n "$versions"
             test "$(printf '%s\n' "$versions" GLIBC_2.17 | sort -V | tail -1)" = GLIBC_2.17
           done
+          cat > staging/cli-smoke.sh <<'EOF'
+          set -euo pipefail
+          work=$(mktemp -d)
+          rc() { "$cli" --service release "$@"; }
+          cli=$1
+          rc service start
+          rc run -d --name work -w "$work" -- /bin/sh -c 'echo $$ > pid; exec /bin/sh'
+          rc service stop
+          if [[ $# == 2 ]]; then
+            "$2/install.sh" --portable
+            if "$2/uninstall.sh"; then echo 'Removed an active installation' >&2; exit 1; fi
+          fi
+          rc service start
+          test "$(rc ps -q)" = work
+          # The marker verifies the working directory and identifies the original shell.
+          for i in {1..50}; do [[ ! -s $work/pid ]] || break; sleep 0.1; done
+          kill -0 "$(cat "$work/pid")"
+          rc stop work
+          for i in {1..50}; do [[ -n $(rc ps -q) ]] || break; sleep 0.1; done
+          rc rm work
+          test "$(rc ps -a --json)" = '[]'
+          rc service stop
+          EOF
+          bash staging/cli-smoke.sh "$PWD/staging/reconsole"
+      - name: Run the SDK, portable installer, CLI and host on CentOS 7
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          printf 'runner:x:%s:%s::/tmp/home:/bin/bash\n' "$(id -u)" "$(id -g)" > passwd
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --tmpfs /tmp:exec,mode=1777 -v "$PWD/staging:/app:ro" \
-            -e RECONSOLE_TEST_HOST=/app/reconsole-pty \
+            -v "$PWD/passwd:/etc/passwd:ro" -e HOME=/tmp/home -e RECONSOLE_TEST_HOST=/app/reconsole-pty \
             centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4 \
-            /app/smoke --ignored --nocapture
+            /bin/bash -euc '
+              mkdir -m 700 "$HOME"
+              /app/smoke --ignored --nocapture
+              /app/install.sh --portable
+              bash /app/cli-smoke.sh "$HOME/.local/bin/reconsole" /app
+              /app/uninstall.sh
+              test ! -L "$HOME/.local/bin/reconsole"
+              chmod 0775 "$HOME/.local/bin"
+              /app/install.sh --portable --no-link
+              test ! -L "$HOME/.local/bin/reconsole"
+              "$HOME/.local/lib/reconsole/current/reconsole" --version
+              /app/uninstall.sh
+            '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ASSET }}
-          path: ${{ env.ASSET }}.tar.gz
+          path: target/dist/${{ env.ASSET }}.tar.*
           if-no-files-found: error

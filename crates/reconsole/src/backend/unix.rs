@@ -26,7 +26,17 @@ use zeroize::Zeroizing;
 /// `/tmp/reconsole-UID` on Linux or `/private/tmp/reconsole-UID` on macOS.
 pub struct UnixBackend {
     scope: Arc<Namespace>,
+    #[cfg(target_os = "linux")]
+    systemd: Option<SystemdScope>,
 }
+
+#[cfg(target_os = "linux")]
+struct SystemdScope {
+    disable_expansion: bool,
+}
+
+#[cfg(target_os = "linux")]
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 
 struct Session {
     scope: Arc<Namespace>,
@@ -81,7 +91,50 @@ impl UnixBackend {
     pub fn new(service: &str) -> io::Result<Self> {
         Ok(Self {
             scope: Arc::new(Namespace::new(service)?),
+            #[cfg(target_os = "linux")]
+            systemd: None,
         })
+    }
+
+    /// Launch each PTY in its own systemd user scope, outside the embedding
+    /// service's cgroup. Requires a running systemd user manager. Never falls
+    /// back to a host that would be killed with the service.
+    #[cfg(target_os = "linux")]
+    pub fn with_systemd_scopes(mut self) -> io::Result<Self> {
+        // New systemd releases expand $VAR even for scope commands. Older
+        // releases pass argv through literally and lack this option.
+        let help = Command::new(SYSTEMD_RUN).arg("--help").output()?;
+        if !help.status.success() {
+            return Err(io::Error::other("cannot query systemd-run options"));
+        }
+        self.systemd = Some(SystemdScope {
+            disable_expansion: String::from_utf8_lossy(&help.stdout)
+                .contains("--expand-environment="),
+        });
+        Ok(self)
+    }
+
+    fn host_command(&self) -> io::Result<Command> {
+        let host = std::env::current_exe()?.with_file_name("reconsole-pty");
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = &self.systemd {
+            // --scope moves this process before exec, preserving its PID,
+            // cwd and bootstrap fd. A transient service would change all three.
+            let mut cmd = Command::new(SYSTEMD_RUN);
+            cmd.args([
+                "--user",
+                "--quiet",
+                "--scope",
+                "--collect",
+                "--description=ReConsole PTY",
+            ]);
+            if scope.disable_expansion {
+                cmd.arg("--expand-environment=no");
+            }
+            cmd.arg("--").arg(host).env_remove("RECONSOLE_SYSTEMD");
+            return Ok(cmd);
+        }
+        Ok(Command::new(host))
     }
 
     fn credential(&self, name: &str) -> io::Result<(File, u64)> {
@@ -240,7 +293,7 @@ impl SessionBackend for UnixBackend {
         }
         let key_path = self.scope.key_path(name)?;
         let (startup, child_io) = UnixStream::pair()?;
-        let mut command = Command::new(std::env::current_exe()?.with_file_name("reconsole-pty"));
+        let mut command = self.host_command()?;
         command
             .args([self.scope.name(), name])
             .args(args)

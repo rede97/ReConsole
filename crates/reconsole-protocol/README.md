@@ -22,7 +22,20 @@ CLI names and service v1 operations differ. `run -d --name work -- cmd.exe` uses
 
 `attach` and `detach` never start a process. Their error response includes `"code":"session_exited"` on confirmed exit; do not infer exit from a broken connection.
 
-For remote use, authenticate the SSH host and account first. Use the fixed `reconsole.exe bridge SERVICE` command with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
+For remote use, authenticate the SSH host and account first. Use the fixed `reconsole bridge SERVICE` command (`reconsole.exe` on Windows) with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
+
+## Directory picker
+
+Only the local owner and approved **unscoped manage** devices may use `fs.*`. Use server-native absolute UTF-8 paths, not client-side canonicalization. No file contents or filesystem mutations are exposed. Symlinks, Windows reparse points, UNC paths and parent traversal are rejected.
+
+| Request | `ok` payload |
+| --- | --- |
+| `{"op":"fs.roots"}` | `{"path":"","entries":[{"name":"/","path":"/","type":"directory"}]}` on Linux; accessible local drive roots on Windows |
+| `{"op":"fs.home"}` | `{"path":"/home/alice"}` |
+| `{"op":"fs.list","path":"/srv","limit":1}` | `{"path":"/srv","entries":[{"name":"app","path":"/srv/app","type":"directory"}],"next":"app"}` |
+| `{"op":"fs.stat","path":"/srv/app"}` | `{"path":"/srv/app","type":"directory"}` |
+
+`limit` defaults to 200 (1–500). Entries are sorted by UTF-8 name. For each subsequent page, send the preceding `next` as `after` on the same path until `next` is null. Pages are not a filesystem snapshot. Pass a selected entry's `path` unchanged as `cwd` in `start` or `run`; creation can still fail if permissions or contents change.
 
 ## Watch
 

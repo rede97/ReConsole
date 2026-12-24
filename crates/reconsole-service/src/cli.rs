@@ -9,10 +9,20 @@ const STYLES: Styles = Styles::styled()
     .usage(AnsiColor::Cyan.on_default().bold())
     .literal(AnsiColor::Green.on_default().bold());
 
+#[cfg(windows)]
+const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it --name work -- cmd.exe /d /q\n  reconsole ps\n  reconsole attach work\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.";
+#[cfg(target_os = "linux")]
+const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it --name work -- /bin/sh\n  reconsole ps\n  reconsole attach work\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.";
+#[cfg(windows)]
+const SERVICE_HELP: &str =
+    "Use luncher.exe to configure Windows sign-in or SSH cold starts. It exits after startup.";
+#[cfg(target_os = "linux")]
+const SERVICE_HELP: &str = "Use ssh-enable after pairing to allow an authorized SSH request to start a systemd user service.";
+
 #[derive(Parser)]
 #[command(name = "reconsole", version, styles = STYLES,
     about = "Run interactive programs in the background and reconnect to the same session.",
-    after_help = "Quick start:\n  reconsole service start\n  reconsole run -it --name work -- cmd.exe /d /q\n  reconsole ps\n  reconsole attach work\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.")]
+    after_help = QUICK_START)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -33,7 +43,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE", value_parser = NonEmptyStringValueParser::new(), help_heading = "Connection")]
     pub device: Option<String>,
 
-    /// Path to reconsole.exe on the SSH host
+    /// Remote reconsole or reconsole.exe executable (name or absolute path)
     #[arg(long, global = true, value_name = "EXE", value_parser = NonEmptyStringValueParser::new(), help_heading = "Connection")]
     pub remote: Option<String>,
 
@@ -46,7 +56,7 @@ pub struct Cli {
 pub enum Command {
     /// Create a session in the background (-d) or attach immediately (-it)
     #[command(
-        after_help = "Examples:\n  reconsole run -it --name work -- cmd.exe /d /q\n  reconsole run -d --name agent --history 1MiB -- omp.exe\n\nEverything after -- goes to the program. Arguments are recorded; do not put secrets there."
+        after_help = "Examples:\n  reconsole run -it --name work -w D:/projects -- cmd.exe /d /q\n  reconsole run -d --name agent -w /home/me/projects -- /bin/sh\n\nEverything after -- goes to the program. Arguments are recorded; do not put secrets there."
     )]
     Run {
         /// Run in the background without attaching
@@ -62,7 +72,7 @@ pub enum Command {
         #[arg(long, value_parser = name)]
         name: String,
         /// Working directory (use an absolute path on remote hosts)
-        #[arg(long, value_name = "DIR")]
+        #[arg(short = 'w', long, value_name = "DIR")]
         cwd: Option<PathBuf>,
         /// Scrollback budget in bytes, KiB or MiB (max 64MiB; 0 disables history)
         #[arg(long, value_name = "SIZE", default_value = "0", value_parser = history)]
@@ -122,6 +132,13 @@ pub enum Command {
     /// Remove the record and key of an exited session
     #[command(visible_alias = "rm")]
     Forget(Session),
+    /// Browse server directories without opening a terminal
+    #[command(
+        subcommand,
+        after_help = "Use an absolute server path. Paired devices need unrestricted manage access."
+    )]
+    Fs(FsAction),
+    #[cfg(windows)]
     /// Work directly with a local Windows host, without a service or registry
     #[command(
         subcommand,
@@ -129,10 +146,7 @@ pub enum Command {
     )]
     Direct(crate::direct::Action),
     /// Start, stop or inspect the local session manager
-    #[command(
-        subcommand,
-        after_help = "Use luncher.exe to configure Windows sign-in or SSH cold starts. It exits after startup."
-    )]
+    #[command(subcommand, after_help = SERVICE_HELP)]
     Service(Service),
     /// Invite a device or request pairing
     #[command(
@@ -148,6 +162,30 @@ pub enum Command {
     Bridge {
         #[arg(value_parser = name)]
         instance: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum FsAction {
+    /// List available local drive roots or the Unix root
+    Roots,
+    /// Show the service user's home directory
+    Home,
+    /// List subdirectories of an absolute path
+    Ls {
+        #[arg(value_name = "DIR", value_parser = NonEmptyStringValueParser::new())]
+        path: String,
+        /// Maximum results per page (default: 200)
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
+        limit: Option<u16>,
+        /// Return names after the previous page's next value
+        #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+        after: Option<String>,
+    },
+    /// Check that a directory exists and is accessible
+    Stat {
+        #[arg(value_name = "DIR", value_parser = NonEmptyStringValueParser::new())]
+        path: String,
     },
 }
 
@@ -173,6 +211,15 @@ pub enum Service {
     Run(Access),
     #[command(hide = true)]
     OnDemand,
+    #[cfg(target_os = "linux")]
+    /// Allow paired devices to start this manager through SSH
+    SshEnable,
+    #[cfg(target_os = "linux")]
+    /// Disable future SSH cold starts without stopping live sessions
+    SshDisable,
+    #[cfg(target_os = "linux")]
+    /// Show the SSH cold-start policy for this installation
+    SshStatus,
     /// Show whether the manager is running and accepts SSH devices
     Status,
     /// Stop the manager, leaving hosted programs alive
@@ -196,7 +243,7 @@ pub struct Pair {
     /// Allow attaching, detaching and resizing running sessions
     #[arg(long, conflicts_with = "manage")]
     pub control: bool,
-    /// Also allow start, restart, open, stop and forget
+    /// Also manage sessions and browse directories (only without --session)
     #[arg(long)]
     pub manage: bool,
 }
@@ -266,6 +313,7 @@ impl Cli {
 
     pub fn validate(&self) -> Result<(), clap::Error> {
         use Command::*;
+        #[cfg(windows)]
         if let Direct(action) = &self.command {
             let error = if self.service.is_some()
                 || self.device.is_some()
@@ -410,6 +458,34 @@ mod tests {
     }
 
     #[test]
+    fn server_paths_are_not_resolved_relative_to_the_client() {
+        for path in ["/srv/my project", r"D:\my project"] {
+            let args = ["--ssh", "server", "--device", "me.key"];
+            let fs = parse(&[&args[..], &["fs", "ls", path, "--limit", "500"]].concat()).unwrap();
+            assert!(
+                matches!(fs.command, Command::Fs(FsAction::Ls { path: p, limit: Some(500), .. }) if p == path)
+            );
+            for flag in ["-w", "--cwd"] {
+                let run = parse(
+                    &[
+                        &args[..],
+                        &["run", "-d", "--name", "dev", flag, path, "--", "sh"],
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(run.command, Command::Run { cwd: Some(p), .. } if p.as_os_str() == path)
+                );
+            }
+        }
+        for limit in ["0", "501"] {
+            assert!(parse(&["fs", "ls", "/", "--limit", limit]).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn direct_rejects_manager_routes_and_inconsistent_options() {
         for args in [
             &["--service", "default", "direct", "list"][..],
@@ -464,6 +540,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn direct_accepts_local_commands_and_forwards_program_arguments() {
         for args in [

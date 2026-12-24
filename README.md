@@ -32,10 +32,10 @@ reconsole run -it --name work -- cmd.exe /d /q
 | 平台 | Rust SDK 与宿主 | 管理服务、CLI、SSH | 屏幕与历史 |
 | --- | --- | --- | --- |
 | Windows x64 / ARM64 | 持久版 `OpenConsole.exe`，命名管道 | 当前用户运行 | 原生快照，可选彩色历史和活动提示 |
-| Linux x86_64 / ARM64 | `reconsole-pty`，Unix 域套接字 | 尚未提供 | 接回实时流，不还原离线屏幕 |
+| Linux x86_64 / ARM64 | `reconsole-pty`，Unix 域套接字 | 本机 CLI、用户服务、SSH 按需启动 | 接回实时流，不还原离线屏幕 |
 | macOS Intel / Apple Silicon | `reconsole-pty`，实验性，原生验证尚未完成 | 尚未提供 | 实时流，不支持快照和回滚 |
 
-Linux 发布目标为 **glibc 2.17**（CentOS 7 用户态）。Linux 和 macOS 各按架构独立打包。下文的 `reconsole` 命令适用于 Windows；在 Unix 上请从 [Rust SDK](#rust-sdk) 开始。
+Linux 的 CLI、服务和 PTY 宿主均以 **glibc 2.17**（CentOS 7 用户态）为基线。参见 [Linux 安装](#linux)；macOS 暂只提供 [Rust SDK](#rust-sdk) 和宿主。命令示例中的 `cmd.exe /d /q` 在 Linux 上可换为 `/bin/bash`，省略 `--history` 和 `snapshot`。
 
 ## 快速上手
 
@@ -77,11 +77,25 @@ reconsole attach demo
 | 结束程序 | `reconsole stop work` | 注册仍保留 |
 | 释放名称 | `reconsole rm work` | 删除注册和凭据；运行中则拒绝。也可用 `forget` |
 
-`run` 创建新注册。`-d` 让程序在后台运行，`-it` 立即接入交互终端，两者必选其一。`--name` 指定会话名，`--cwd` 指定工作目录，`--history` 接受字节、KiB 或 MiB，最大 64 MiB。`--` 后的参数原样交给程序。**程序和参数会写入注册记录，不要在命令行传入密钥或密码。**
+`run` 创建新注册。`-d` 让程序在后台运行，`-it` 立即接入交互终端，两者必选其一。`--name` 指定会话名，`-w` / `--cwd` 指定工作目录。Windows 的 `--history` 接受字节、KiB 或 MiB，最大 64 MiB。`--` 后的参数原样交给程序。**程序和参数会写入注册记录，不要在命令行传入密钥或密码。**
 
 `start` 和 `open` 复用最初的程序、参数、工作目录和历史预算（旧注册未保存预算时为 0）。它们不会恢复已退出进程的变量或历史，也不会抢占已有连接。注册损坏、密钥缺失或宿主不可用时不会重建。启动失败后可修复原目录或程序再重试。旧脚本中创建会话的 `start NAME -- PROGRAM` 请改为 `run -d --name NAME -- PROGRAM`。`service start` 和 `direct start` 不变。
 
 `reconsole service stop` 只停止管理服务，不终止会话。在同一用户、登录和服务实例下重新启动管理器，可以继续接入存活的宿主。**这不等于跨 Windows 注销或系统重启恢复会话。**
+
+### 在指定目录启动
+
+本机允许相对路径，远端请传**服务器上的绝对路径**。先查目录再创建，已有进程的工作目录不会被改变。
+
+```sh
+reconsole fs roots
+reconsole fs home
+reconsole fs ls /srv --limit 50 --json
+reconsole fs stat "/srv/my project"
+reconsole run -it --name build -w "/srv/my project" -- /bin/bash
+```
+
+查看远端时，在子命令前加上相同的连接参数，例如 `reconsole --ssh alice@server --remote reconsole --device laptop.rckey fs home`。CLI 和 GUI 可以用 [目录查询接口](crates/reconsole-protocol/README.md#directory-picker) 逐页选取 `path`，直接传给 `-w`。只列目录，不读取文件内容、不跟随符号链接或 Windows 重解析点；Windows 只接受本地卷路径。除本机所有者外，只有**未限定会话的管理设备**（`pair --manage`）可查询。不要只为浏览目录就给不受信任的设备授予执行程序的权限。
 
 ### 只看状态，不接管输入
 
@@ -139,27 +153,45 @@ start "" /wait luncher.exe start
 
 </details>
 
-### Linux 与 macOS
+### Linux
 
-嵌入应用选用 `reconsole-tty-unix-linux-ARCH.tar.gz` 或 `reconsole-tty-unix-macos-ARCH.tar.gz`，将 `reconsole-pty` 放到应用旁并保留可执行权限。它由 SDK 启动，**不是**可以直接注册为系统服务的管理器。移除宿主前请结束使用它的会话。
+从 [Releases](https://github.com/rede97/ReConsole/releases) 下载 `SHA256SUMS` 和对应的完整包：`uname -m` 为 `x86_64` 选 `reconsole-linux-x64.tar.xz`，`aarch64` 选 `reconsole-linux-arm64.tar.xz`。每包都有 `reconsole`、`reconsole-pty`、用户单元和安装卸载脚本。以下以 x64 为例，在下载目录用普通用户运行：
 
-Linux 管理服务的[部署设计](docs/architecture.md#linux-用户服务部署设计)采用 Bash 安装脚本和 `systemd --user`。当前没有可安装的 Linux 服务单元或安装脚本。
+```bash
+sha256sum --ignore-missing --check SHA256SUMS
+mkdir reconsole-dist
+tar -xJf reconsole-linux-x64.tar.xz -C reconsole-dist
+./reconsole-dist/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+reconsole service status
+reconsole run -it --name work -w "$HOME" -- /bin/bash
+```
+
+- **默认**：安装到 `~/.local/lib/reconsole/`，命令入口在 `~/.local/bin/`。启用并启动 `reconsole@default.service`，默认只接收本机请求。需要 SSH 配对时用 `./reconsole-dist/install.sh --allow-ssh`。用 `systemctl --user restart reconsole@default.service` 重启管理器，已运行的 PTY 在独立作用域中继续运行。
+- **按需或便携**：`--no-enable` 安装单元但不启动、不启用。没有可用的 systemd 用户管理器时可用 `--portable`，之后手动 `reconsole service start`。这不是注销保活机制。glibc 兼容不代表旧发行版具备现代 systemd 用户服务功能。
+- **不修改命令目录**：如果 `~/.local/bin` 已有同名程序或允许其他用户写入，首次安装加 `--no-link`。改用 `~/.local/lib/reconsole/current/reconsole`，或把 `~/.local/lib/reconsole/current` 加到个人 PATH。无需放宽权限。
+- **升级**：重新解压新包并用原选项安装。不要覆盖正在使用的宿主。版本切换后保留旧目录；为旧路径授权的按需启动不会自动迁移，先用旧版关闭再用新版授权。
+- **卸载**：先处理所有活跃会话和其他实例；开启过按需启动时先执行 `reconsole service ssh-disable`。再运行 `~/.local/lib/reconsole/current/uninstall.sh`。仅分离不算退出。保留配置、设备记录和旧版本目录，不改系统 SSH 或 linger。
+
+### macOS
+
+嵌入应用从 `reconsole-tty-unix-macos-{x64,arm64}.tar.gz` 取出 `reconsole-pty`，放到应用旁并保留可执行权限。Linux 嵌入应用从完整包提取同名文件即可。它由 SDK 启动，不是独立管理服务。
 
 ## 远程接入
 
 ReConsole 复用系统 OpenSSH，不监听额外端口。SSH 验证主机和账户，ReConsole 验证已配对的设备及其权限。**SSH 登录为 Alice，就只访问 Alice 的服务。** 未安装 ReConsole 不影响普通 SSH 登录，但该账户无法运行 ReConsole 桥接命令。
 
 <details>
-<summary><strong>第一次配对：从另一台 Windows 电脑接入 work</strong></summary>
+<summary><strong>第一次配对：从另一台电脑接入 work</strong></summary>
 
-先配置可非交互登录的 OpenSSH，并验证服务器的主机密钥。在宿主机启用 SSH 访问。如果服务已运行，先正常停止管理器。受管实例用 `luncher.exe install --allow-ssh` 后 `luncher.exe restart`；手动启动的实例执行：
+先配置可非交互登录的 OpenSSH，并验证服务器的主机密钥。在宿主机启用 SSH 访问。Windows 受管实例用 `luncher.exe install --allow-ssh` 后 `luncher.exe restart`，Linux 受管实例用 `install.sh --allow-ssh`，然后直接执行下方 `pair`。手动管理的实例先停掉原管理器，再执行：
 
 ```cmd
 reconsole service start --allow-ssh
 reconsole pair --control --session work
 ```
 
-邀请二维码和八位手输码共用两分钟有效期，最多尝试五次。客户端只需 `reconsole.exe` 和系统 OpenSSH。选择尚不存在的本地密钥文件，运行以下命令并在提示时输入邀请码：
+邀请二维码和八位手输码共用两分钟有效期，最多尝试五次。客户端只需本机 CLI 和系统 OpenSSH。跨平台访问时，连 Linux 加 `--remote reconsole`，连 Windows 加 `--remote reconsole.exe`；若 SSH 登录环境没有对应 PATH，使用无空格、无 Shell 表达式的绝对路径，如 `--remote /home/alice/.local/bin/reconsole`。选择尚不存在的本地密钥文件，运行以下命令并在提示时输入邀请码：
 
 ```cmd
 reconsole --ssh user@server --device phone.rckey pair request phone
@@ -179,14 +211,30 @@ reconsole --ssh user@server --device phone.rckey attach work
 
 默认只读。`--control` 增加接入、输入、分离和缩放；`--manage` 还可创建、停止、重建和清理会话。因为可能启动程序，`run`、`open` 和 `start` 都需要管理权限。`--session work` 仅允许访问该名称，同名重建仍在授权范围内。
 
-`reconsole pair cancel` 取消邀请。`reconsole devices revoke phone` 撤销设备并断开其交互流，不终止程序。密钥文件受 Windows DPAPI 保护，丢失后应撤销并重新配对。
+`reconsole pair cancel` 取消邀请。`reconsole devices revoke phone` 撤销设备并断开其交互流，不终止程序。Windows 密钥受 DPAPI 保护；Linux 使用当前用户的 `0600` 私钥文件，请放在仅本人可写的目录。丢失后应撤销并重新配对。
 
 两端使用相同 `--service NAME`。远端程序不在 PATH 时可指定 `--remote D:/Tools/reconsole.exe`，路径不能含空格或 Shell 表达式。`--ssh-config FILE` 指定本地 SSH 配置。
 
 </details>
 
 <details>
-<summary><strong>不常驻：首次授权的 SSH 请求到达时再启动</strong></summary>
+<summary><strong>Linux：SSH 按需启动与断线保活</strong></summary>
+
+先在同一实例上用 `--allow-ssh` 完成配对。若已启用常驻单元，先执行 `systemctl --user disable --now reconsole@default.service`；手动管理时用 `reconsole service stop`。再以该用户执行：
+
+```bash
+reconsole service ssh-enable
+reconsole service ssh-status
+```
+
+以后已批准的设备发起获准请求，桥接才通过 `systemd-run --user` 启动管理器。设备仍需通过管理器的第二次认证。关闭 SSH 连接后，重新 `attach` 即可接回仍在运行的 Shell。没有任何注册或活动连接时，管理器空闲约 30 秒退出。`reconsole service ssh-disable` 只关闭后续冷启动。
+
+**断开一个连接不等于最后一次注销。** 如果这是账户的最后一个登录，系统可能停止整个用户管理器并回收运行目录。需要无人登录时仍能保活，请按主机策略显式启用 `loginctl enable-linger "$USER"`，用 `loginctl show-user "$USER" -p Linger` 检查。此设置影响该用户的全部服务，安装器不会修改。无可用用户管理器时按需启动失败，不会退回到可能随 SSH 退出的后台进程。[部署与生命周期](docs/architecture.md#linux-用户服务部署设计)
+
+</details>
+
+<details>
+<summary><strong>Windows：首次授权的 SSH 请求到达时再启动</strong></summary>
 
 先用独立实例完成配对和批准，停止空服务，再在宿主机的 `cmd.exe` 中执行：
 
@@ -316,12 +364,14 @@ cp hosts/target/release/OpenConsole.exe target/release/
 </details>
 
 <details>
-<summary><strong>Linux 与 macOS：构建 SDK 和独立 PTY 宿主</strong></summary>
+<summary><strong>Linux 与 macOS：构建 SDK、PTY 宿主和 Linux 服务</strong></summary>
 
 ```sh
 cargo build --release --locked -p reconsole
 cargo build --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty-unix
 ```
+
+Linux 上另执行 `cargo build --release --locked -p reconsole-service`，将 `reconsole-pty` 放入 `target/release/`。要生成完整发行包，按[打包流程](hosts/reconsole-tty-unix/README.md)构建两个 GNU 目标程序后运行 `bash packaging/linux/package.sh x64` 或 `bash packaging/linux/package.sh arm64`。
 
 将 `hosts/target/release/reconsole-pty` 放在应用旁。Linux 发行构建用 Zig 和 `cargo-zigbuild`，目标为 `x86_64-unknown-linux-gnu.2.17` 或 `aarch64-unknown-linux-gnu.2.17`。宿主和最终应用都需要遵守同一 glibc 基线；仅依赖 SDK 不会自动降低系统库版本。macOS 使用原生工具链。[Unix 构建与验证](hosts/reconsole-tty-unix/README.md)
 

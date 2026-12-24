@@ -1,20 +1,22 @@
 use crate::invalid;
-use reconsole_platform_windows::device::Identity;
-use reconsole_platform_windows::ipc;
+use crate::platform::{account, device::Identity, ipc};
 use reconsole_protocol::device;
 use reconsole_protocol::{Input, MAX_REPLY, MAX_REQUEST, read_frame, valid_name, write_frame};
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::windows::ffi::OsStringExt;
-use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::{Console::*, SystemInformation::GetSystemDirectoryW};
+
+#[cfg(windows)]
+#[path = "client/windows.rs"]
+mod console;
+#[cfg(target_os = "linux")]
+#[path = "client/linux.rs"]
+mod console;
+use console::{ConsoleMode, DEFAULT_REMOTE, system_ssh};
+pub(super) use console::{console_size, copy_output, local_input};
 
 type Size = (u16, u16);
 
@@ -76,7 +78,7 @@ pub fn call(
     let auth = identity.as_ref().map(|key| (service, key));
     let response = if let Some(host) = ssh {
         let mut child =
-            ssh_command(host, remote.unwrap_or("reconsole.exe"), service, config)?.spawn()?;
+            ssh_command(host, remote.unwrap_or(DEFAULT_REMOTE), service, config)?.spawn()?;
         let result = exchange(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
@@ -224,6 +226,10 @@ fn exchange(
 }
 
 pub(super) fn interactive(relay: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    // Block termination before changing termios. Worker threads inherit the
+    // mask; restoring it must be the last step, *after* both terminal guards.
+    #[cfg(target_os = "linux")]
+    let _signals = console::Signals::block()?;
     let _input = ConsoleMode::input()?;
     let output = ConsoleMode::output()?;
     let result = relay();
@@ -235,19 +241,6 @@ pub(super) fn interactive(relay: impl FnOnce() -> io::Result<()>) -> io::Result<
         let _ = out.flush();
     }
     result
-}
-
-fn system_ssh() -> io::Result<PathBuf> {
-    // Do not search the working directory or PATH for the local transport.
-    let mut path = [0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    if len == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if len >= path.len() {
-        return Err(invalid("system directory path is too long"));
-    }
-    Ok(PathBuf::from(OsString::from_wide(&path[..len])).join(r"OpenSSH\ssh.exe"))
 }
 
 fn valid_target(target: &str) -> bool {
@@ -272,8 +265,13 @@ fn safe_character(b: u8) -> bool {
 }
 
 fn valid_remote(path: &str) -> bool {
-    if path.eq_ignore_ascii_case("reconsole.exe") {
+    let component = |s: &str| !s.is_empty() && !s.ends_with('.') && s.bytes().all(safe_character);
+    if path == "reconsole" || path.eq_ignore_ascii_case("reconsole.exe") {
         return true;
+    }
+    if let Some(absolute) = path.strip_prefix('/') {
+        let mut parts = absolute.rsplit('/');
+        return parts.next() == Some("reconsole") && parts.all(component);
     }
     let [drive, b':', b'/' | b'\\', ..] = path.as_bytes() else {
         return false;
@@ -283,7 +281,7 @@ fn valid_remote(path: &str) -> bool {
         && parts
             .next()
             .is_some_and(|s| s.eq_ignore_ascii_case("reconsole.exe"))
-        && parts.all(|s| !s.is_empty() && !s.ends_with('.') && s.bytes().all(safe_character))
+        && parts.all(component)
 }
 
 fn ssh_command(
@@ -292,6 +290,7 @@ fn ssh_command(
     service: &str,
     config: Option<&str>,
 ) -> io::Result<Command> {
+    check_service(service)?;
     if !valid_target(host) {
         return Err(invalid("expected SSH host or user@host"));
     }
@@ -299,7 +298,7 @@ fn ssh_command(
     // identifier and executable belong there. All RPC arguments travel on stdin.
     if !valid_remote(remote) {
         return Err(invalid(
-            "expected reconsole.exe or a drive-absolute path to reconsole.exe without spaces or shell metacharacters",
+            "expected reconsole, reconsole.exe, or an absolute path to either without spaces or shell metacharacters",
         ));
     }
     let mut ssh = Command::new(system_ssh()?);
@@ -321,9 +320,13 @@ fn ssh_command(
     if let Some(config) = config {
         ssh.args(["-F", config]);
     }
-    ssh.args(["--", host])
-        .arg(remote.replace('/', "\\"))
-        .args(["bridge", service])
+    ssh.args(["--", host]);
+    if !remote.starts_with('/') && remote.contains('/') {
+        ssh.arg(remote.replace('/', "\\"));
+    } else {
+        ssh.arg(remote);
+    }
+    ssh.args(["bridge", service])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     Ok(ssh)
@@ -331,8 +334,7 @@ fn ssh_command(
 
 fn upstream(service: &str, out: &mut impl Write) -> io::Result<ipc::Stream> {
     use crate::devices::{self, Devices};
-    use reconsole_platform_windows::account;
-    match ipc::connect(service) {
+    match crate::connect_bridge(service) {
         Err(e) if e.kind() == io::ErrorKind::NotFound && account::on_demand(service)? => {}
         result => return result,
     }
@@ -415,6 +417,10 @@ fn relay(
         Input(io::Result<()>),
         Output(io::Result<()>),
     }
+    // A newly opened PTY can initially report 0x0. Leave the service's grid
+    // untouched until the first real size, then follow the terminal as usual.
+    let mut resize =
+        size.is_some() || (!bridge && io::stdin().is_terminal() && io::stdout().is_terminal());
     let (done, events) = mpsc::channel();
     let output_done = done.clone();
     thread::Builder::new().spawn(move || {
@@ -429,19 +435,23 @@ fn relay(
         let _ = done.send(Event::Input(result));
     })?;
     loop {
-        let event = if let Some(previous) = size {
+        let event = if resize || (cfg!(target_os = "linux") && !bridge) {
             match events.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::other("stream closed"));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(current @ (cols, rows)) = console_size()
-                        && current != previous
+                    #[cfg(target_os = "linux")]
+                    console::Signals::check()?;
+                    if resize
+                        && let Some(current @ (cols, rows)) = console_size()
+                        && Some(current) != size
+                        && let Ok(mut stream) = writer.try_lock()
                     {
                         let [cl, ch] = cols.to_le_bytes();
                         let [rl, rh] = rows.to_le_bytes();
-                        write_frame(&mut *writer.lock().unwrap(), &[1, cl, ch, rl, rh])?;
+                        write_frame(&mut *stream, &[1, cl, ch, rl, rh])?;
                         size = Some(current);
                     }
                     continue;
@@ -454,7 +464,7 @@ fn relay(
             Event::Input(result) => {
                 result?;
                 write_frame(&mut *writer.lock().unwrap(), &[])?;
-                size = None;
+                resize = false;
             }
             Event::Output(result) => return result,
         }
@@ -473,170 +483,6 @@ fn copy_input(bridge: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Resul
         }
     }
     local_input(true, send)
-}
-
-// Only the service transport needs the leading zero input tag. A redirected
-// stream is binary: 0x1d is a detach hotkey only on an interactive console.
-pub(super) fn local_input(framed: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let prefix = usize::from(framed);
-    if input.is_terminal() {
-        return console_input(input.as_raw_handle(), prefix, send);
-    }
-    let mut frame = [0u8; 16384];
-    loop {
-        let n = input.read(&mut frame[prefix..])?;
-        if n == 0 {
-            return Ok(());
-        }
-        send(&frame[..prefix + n])?;
-    }
-}
-
-fn console_input(
-    handle: HANDLE,
-    prefix: usize,
-    send: impl Fn(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    // ReadConsoleW preserves Ctrl+Z and avoids changing the shared console code page.
-    let mut chars = [0u16; 2048];
-    let mut pending = 0;
-    let mut frame = String::with_capacity(prefix + 3 * chars.len());
-    if prefix != 0 {
-        frame.push('\0');
-    }
-    loop {
-        let mut count = 0;
-        let buffer = &mut chars[pending..];
-        if unsafe {
-            ReadConsoleW(
-                handle,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                &mut count,
-                std::ptr::null(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if count == 0 {
-            return Ok(());
-        }
-        let n = pending + count as usize;
-        pending = usize::from((0xd800..=0xdbff).contains(&chars[n - 1]));
-        frame.truncate(prefix);
-        let mut detach = false;
-        for ch in char::decode_utf16(chars[..n - pending].iter().copied()) {
-            if ch == Ok('\x1d') {
-                detach = true;
-                break;
-            }
-            frame.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
-        }
-        if frame.len() > prefix {
-            send(frame.as_bytes())?;
-        }
-        if detach {
-            return Ok(());
-        }
-        if pending != 0 {
-            chars[0] = chars[n - 1];
-        }
-    }
-}
-
-pub(super) fn copy_output(mut read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
-    let stdout = io::stdout();
-    let console = stdout.is_terminal();
-    let mut buffer = [0u8; 32768];
-    let mut pending = 0;
-    loop {
-        let count = read(&mut buffer[pending..])?;
-        // An input error can restore console modes before this read completes.
-        // Never hold the stdout lock while waiting for a remote peer.
-        let mut out = stdout.lock();
-        if count == 0 {
-            if pending != 0 {
-                out.write_all("\u{fffd}".as_bytes())?;
-            }
-            return out.flush();
-        }
-        let n = count + pending;
-        if console {
-            // Rust's Windows console writer takes UTF-8. VT reads can split a code point.
-            let mut bytes = &buffer[..n];
-            pending = loop {
-                let Err(error) = str::from_utf8(bytes) else {
-                    out.write_all(bytes)?;
-                    break 0;
-                };
-                let (valid, rest) = bytes.split_at(error.valid_up_to());
-                out.write_all(valid)?;
-                let Some(skip) = error.error_len() else {
-                    break rest.len();
-                };
-                out.write_all("\u{fffd}".as_bytes())?;
-                bytes = &rest[skip..];
-            };
-            buffer.copy_within(n - pending..n, 0);
-        } else {
-            out.write_all(&buffer[..n])?;
-        }
-        out.flush()?;
-    }
-}
-
-pub(super) fn console_size() -> Option<Size> {
-    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    if unsafe { GetConsoleScreenBufferInfo(io::stdout().as_raw_handle(), &mut info) } == 0 {
-        return None;
-    }
-    let window = info.srWindow;
-    let cols = i32::from(window.Right) - i32::from(window.Left) + 1;
-    let rows = i32::from(window.Bottom) - i32::from(window.Top) + 1;
-    Some((cols.clamp(2, 500) as u16, rows.clamp(2, 300) as u16))
-}
-
-struct ConsoleMode(HANDLE, u32);
-
-impl ConsoleMode {
-    fn input() -> io::Result<Option<Self>> {
-        Self::set(io::stdin().as_raw_handle(), |mode| {
-            (mode | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT)
-                & !(ENABLE_ECHO_INPUT
-                    | ENABLE_LINE_INPUT
-                    | ENABLE_PROCESSED_INPUT
-                    | ENABLE_WINDOW_INPUT
-                    | ENABLE_MOUSE_INPUT
-                    | ENABLE_QUICK_EDIT_MODE)
-        })
-    }
-
-    fn output() -> io::Result<Option<Self>> {
-        Self::set(io::stdout().as_raw_handle(), |mode| {
-            mode | ENABLE_PROCESSED_OUTPUT
-                | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-                | DISABLE_NEWLINE_AUTO_RETURN
-        })
-    }
-
-    fn set(handle: HANDLE, transform: impl FnOnce(u32) -> u32) -> io::Result<Option<Self>> {
-        let mut mode = 0;
-        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
-            return Ok(None);
-        }
-        if unsafe { SetConsoleMode(handle, transform(mode)) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Some(Self(handle, mode)))
-    }
-}
-
-impl Drop for ConsoleMode {
-    fn drop(&mut self) {
-        unsafe { SetConsoleMode(self.0, self.1) };
-    }
 }
 
 #[cfg(test)]
@@ -700,11 +546,26 @@ mod tests {
     }
 
     #[test]
-    fn remote_executable_is_one_unquoted_cmd_token() {
+    fn remote_executable_is_one_unquoted_shell_token() {
+        assert!(valid_remote("reconsole"));
+        assert!(valid_remote("/usr/local/bin/reconsole"));
+        assert!(valid_remote("/home/me/.local/bin/reconsole"));
         assert!(valid_remote("reconsole.exe"));
         assert!(valid_remote("D:/ReConsole/target/release/reconsole.exe"));
         assert!(valid_remote(r"C:\Tools\reconsole.exe"));
         for path in [
+            "reconsole --flag",
+            "/tmp/bin/reconsole;id",
+            "/tmp/$(id)/reconsole",
+            "~/bin/reconsole",
+            "../bin/reconsole",
+            "/tmp/../reconsole",
+            "/tmp/./reconsole",
+            "//tmp/reconsole",
+            "/tmp\\bin/reconsole",
+            "/tmp/\n/reconsole",
+            "/tmp/other",
+            "/tmp/reconsole.exe",
             "C:reconsole.exe",
             "reconsole.exe & whoami",
             "C:/%PATH%/reconsole.exe",
@@ -716,6 +577,32 @@ mod tests {
         ] {
             assert!(!valid_remote(path), "{path:?}");
         }
+    }
+
+    #[test]
+    fn remote_platform_controls_separators_and_only_bridge_arguments_are_sent() {
+        for (path, program) in [
+            (
+                "/home/me/.local/bin/reconsole",
+                "/home/me/.local/bin/reconsole",
+            ),
+            ("D:/tools/reconsole.exe", r"D:\tools\reconsole.exe"),
+            ("reconsole", "reconsole"),
+            ("reconsole.exe", "reconsole.exe"),
+        ] {
+            let ssh = ssh_command("me@host", path, "dev", Some("my config")).unwrap();
+            let args: Vec<_> = ssh.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert!(args.ends_with(&[
+                "-F",
+                "my config",
+                "--",
+                "me@host",
+                program,
+                "bridge",
+                "dev"
+            ]));
+        }
+        assert!(ssh_command("host", "reconsole", "dev;id", None).is_err());
     }
 
     #[test]

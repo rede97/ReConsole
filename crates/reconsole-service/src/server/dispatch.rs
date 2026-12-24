@@ -1,4 +1,5 @@
 //! Service RPC boundary. Neither the SDK nor the host understands service requests.
+use super::fs;
 use crate::invalid;
 use reconsole::{Runtime, Terminal};
 use serde::Serialize;
@@ -62,11 +63,14 @@ fn start(runtime: &Runtime, name: &str, req: &Value) -> io::Result<reconsole::Se
 
 pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
     let op = string(req, "op")?;
-    if op == "list" {
-        return Reply::data(runtime.sessions()?);
-    }
-    if op == "watch" && req.get("name").is_none() {
-        return Ok(Reply::Watch(None));
+    match op {
+        "fs.roots" => return fs::roots(),
+        "fs.home" => return fs::home(),
+        "fs.list" => return fs::list(string(req, "path")?, req),
+        "fs.stat" => return fs::stat(string(req, "path")?),
+        "list" => return Reply::data(runtime.sessions()?),
+        "watch" if req.get("name").is_none() => return Ok(Reply::Watch(None)),
+        _ => {}
     }
     let name = string(req, "name")?;
     // A subscription may precede registration; do not look up a host here.

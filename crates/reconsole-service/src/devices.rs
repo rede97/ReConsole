@@ -1,9 +1,13 @@
 use crate::invalid;
+#[cfg(target_os = "linux")]
+use crate::platform::account;
 use reconsole_protocol::{device, valid_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(windows)]
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,6 +63,9 @@ impl Grant {
         }
         let ok = match op {
             "list" => self.device.session.is_none(),
+            "fs.roots" | "fs.home" | "fs.list" | "fs.stat" => {
+                self.device.session.is_none() && self.device.role == Role::Manage
+            }
             "watch" => req.get("name").is_none() || name.is_some(),
             "info" | "snapshot" => name.is_some(),
             "attach" | "detach" | "resize" => name.is_some() && self.device.role != Role::Observe,
@@ -107,7 +114,10 @@ impl Devices {
     /// another logon has since revoked that device.
     pub fn load(account_root: &Path) -> io::Result<Self> {
         let directory = account_root.join("devices");
+        #[cfg(windows)]
         fs::create_dir_all(&directory)?;
+        #[cfg(target_os = "linux")]
+        account::private_dir(&directory)?;
         let mut store = Self {
             directory,
             grants: BTreeMap::new(),
@@ -116,7 +126,11 @@ impl Devices {
         for entry in fs::read_dir(&store.directory)? {
             let path = entry?.path();
             if path.extension().is_some_and(|s| s == "json") {
-                let device: Device = serde_json::from_reader(File::open(&path)?)?;
+                #[cfg(windows)]
+                let file = File::open(&path)?;
+                #[cfg(target_os = "linux")]
+                let file = account::open_private(&path)?;
+                let device: Device = serde_json::from_reader(file)?;
                 if !valid_name(&device.name)
                     || store.path(&device.name) != path
                     || store.known(&device.key)
@@ -204,10 +218,11 @@ impl Devices {
         match req["op"].as_str() {
             Some("pair") => {
                 let role: Role = serde_json::from_value(req["role"].clone())?;
-                let session = req["session"].as_str().map(str::to_ascii_lowercase);
-                if session.as_ref().is_some_and(|s| !valid_name(s)) {
-                    return Err(invalid("invalid session scope"));
-                }
+                let session = match &req["session"] {
+                    Value::Null => None,
+                    Value::String(s) if valid_name(s) => Some(s.to_ascii_lowercase()),
+                    _ => return Err(invalid("invalid session scope")),
+                };
                 let code = format!("{:08}", u64::from_le_bytes(random()?) % 100_000_000);
                 let qr = format!(
                     "reconsole:pair:v1:{service}:{:032x}",
@@ -255,12 +270,19 @@ impl Devices {
                     return Err(denied());
                 }
                 let path = self.path(&device.name);
-                let tmp = path.with_extension("pending");
-                let mut file = File::create(&tmp)?;
-                file.write_all(&serde_json::to_vec(device)?)?;
-                file.sync_all()?;
+                let tmp =
+                    path.with_extension(format!("{:032x}.pending", u128::from_le_bytes(random()?)));
+                let bytes = serde_json::to_vec(device)?;
+                #[cfg(windows)]
+                let mut file = File::create_new(&tmp)?;
+                #[cfg(target_os = "linux")]
+                let mut file = account::create_private(&tmp)?;
+                let saved = file.write_all(&bytes).and_then(|_| file.sync_all());
                 drop(file);
-                fs::rename(tmp, path)?;
+                if let Err(error) = saved.and_then(|_| fs::rename(&tmp, path)) {
+                    let _ = fs::remove_file(tmp);
+                    return Err(error);
+                }
                 let Stage::Pending { device, .. } = self.invite.take().unwrap().state else {
                     unreachable!()
                 };
@@ -346,6 +368,34 @@ mod tests {
     }
 
     #[test]
+    fn browsing_requires_an_unscoped_manager_even_with_a_matching_name() {
+        let mut grant = Grant {
+            device: Device {
+                name: "phone".into(),
+                key: [1; 32],
+                role: Role::Manage,
+                session: None,
+            },
+            revoked: AtomicBool::new(false),
+        };
+        for op in ["fs.roots", "fs.home", "fs.list", "fs.stat"] {
+            for req in [json!({"op":op}), json!({"op":op, "name":"WORK"})] {
+                for role in [Role::Observe, Role::Control, Role::Manage] {
+                    grant.device.role = role;
+                    grant.device.session = None;
+                    assert_eq!(grant.authorize(&req).is_ok(), role == Role::Manage);
+                    grant.device.session = Some("work".into());
+                    assert!(grant.authorize(&req).is_err());
+                }
+            }
+        }
+        grant.device.session = None;
+        assert!(grant.authorize(&json!({"op":"fs.read"})).is_err());
+        grant.revoked.store(true, Ordering::Release);
+        assert!(grant.authorize(&json!({"op":"fs.home"})).is_err());
+    }
+
+    #[test]
     fn pairing_and_revocation_survive_service_restarts() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "reconsole-devices-{:032x}",
@@ -354,7 +404,17 @@ mod tests {
         fs::create_dir(&root)?;
         let services = root.join(".reconsole").join("services");
         let account = services.join("work");
+        fs::create_dir_all(&account)?;
+        fs::create_dir(services.join("other"))?;
         let mut devices = Devices::load(&account)?;
+        assert!(
+            devices
+                .local(
+                    "work",
+                    &json!({"op":"pair","role":"manage","session":false})
+                )
+                .is_err()
+        );
         let offer = devices.local(
             "work",
             &json!({"op":"pair","role":"observe","session":"editor"}),
@@ -376,6 +436,16 @@ mod tests {
         assert!(devices.local("work", &approve).is_err());
         approve["confirmation"] = device::confirmation(&packet).into();
         devices.local("work", &approve)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let path = devices.path("phone");
+            assert_eq!(devices.directory.metadata()?.mode() & 0o777, 0o700);
+            assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            assert!(Devices::load(&account).is_err());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
         drop(devices);
 
         let mut devices = Devices::load(&account)?;

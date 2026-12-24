@@ -59,9 +59,14 @@ fn write_activity(out: &mut impl Write, host: &Value) -> io::Result<()> {
 fn list(out: &mut impl Write, result: &Value) -> io::Result<()> {
     let sessions = result.as_array().ok_or(io::ErrorKind::InvalidData)?;
     if sessions.is_empty() {
+        let shell = if cfg!(windows) {
+            "cmd.exe /d /q"
+        } else {
+            "/bin/sh"
+        };
         return writeln!(
             out,
-            "No sessions. Create one with: reconsole run -it --name work -- cmd.exe /d /q"
+            "No sessions. Create one with: reconsole run -it --name work -- {shell}"
         );
     }
     let width = sessions
@@ -239,7 +244,13 @@ pub fn request_error(cli: &Cli, error: io::Error) -> io::Error {
     let mut command = String::from("reconsole");
     for (flag, value) in cli.connection_args() {
         // Don't suggest pasting control characters or cmd.exe expansions.
-        if value.contains(char::is_control) || value.contains(['"', '%', '!']) {
+        if value.contains(char::is_control)
+            || value.contains(['"', '%', '!'])
+            || (cfg!(unix)
+                && value.contains([
+                    '$', '`', '\'', '\\', ';', '*', '?', '[', ']', '~', '#', '{', '}',
+                ]))
+        {
             return io::Error::new(
                 error.kind(),
                 format!(
@@ -323,7 +334,37 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         Resize { name, cols, rows } => writeln!(out, "Resized '{name}' to {cols}x{rows}."),
         Stop(s) => writeln!(out, "Stop requested for '{}'.", s.name),
         Forget(s) => writeln!(out, "Removed the record for '{}'.", s.name),
+        Fs(_) => {
+            if let Some(entries) = value["entries"].as_array() {
+                for entry in entries {
+                    writeln!(out, "{}", text(&entry["path"]))?;
+                }
+                if value["next"].is_string() {
+                    writeln!(
+                        out,
+                        "More directories available. Next cursor: {}",
+                        text(&value["next"])
+                    )?;
+                }
+                Ok(())
+            } else {
+                writeln!(out, "{}", text(&value["path"]))
+            }
+        }
         Service(action) => match action {
+            #[cfg(target_os = "linux")]
+            ServiceAction::SshEnable | ServiceAction::SshDisable | ServiceAction::SshStatus => {
+                writeln!(
+                    out,
+                    "Service '{}' SSH cold start: {}",
+                    cli.service(),
+                    if value["ssh_on_demand"] == true {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                )
+            }
             ServiceAction::Stop => writeln!(
                 out,
                 "Service '{}' stopped. Hosted programs are unaffected.",
@@ -361,6 +402,8 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         Devices {
             action: Some(DeviceAction::Revoke { name }),
         } => writeln!(out, "Revoked device '{name}'."),
-        Watch(_) | Bridge { .. } | Attach(_) | Open(_) | Direct(_) => Ok(()),
+        #[cfg(windows)]
+        Direct(_) => Ok(()),
+        Watch(_) | Bridge { .. } | Attach(_) | Open(_) => Ok(()),
     }
 }
