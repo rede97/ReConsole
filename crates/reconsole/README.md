@@ -6,17 +6,13 @@ Embed a persistent terminal in a Rust application without running a management s
 
 ## Add the dependency
 
-`reconsole` is not yet published on [crates.io](https://crates.io/). For now, run this in your application directory:
-
-```sh
-cargo add reconsole --git https://github.com/rede97/ReConsole.git
-```
-
-Once the crate is published on crates.io, use the shorter command instead:
+For the [crates.io release](https://crates.io/crates/reconsole), run this in your application directory:
 
 ```sh
 cargo add reconsole
 ```
+
+To track development on GitHub instead, use `cargo add reconsole --git https://github.com/rede97/ReConsole.git`.
 
 Cargo adds the library only. [Deploy the matching native host](#deploy-the-host) beside your executable before running the example.
 
@@ -69,7 +65,7 @@ Cargo builds the library, not the adjacent host. Install the host in a trusted d
 | Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT and native screen snapshot. Paged history and activity require negotiated extensions. |
 | Linux and macOS (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
 
-[ReConsole Releases](https://github.com/rede97/ReConsole/releases) provides `reconsole-windows-{x64,arm64}.zip` for portable Windows deployments and `reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz` for Unix. On Windows deploy `OpenConsole.exe` from the matching ZIP or installation with `LICENSE-Microsoft-Terminal`. For source builds see the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) and [Unix](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) hosts. The older persistent v0.1.0 host is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
+Build the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) or [Unix](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) host, or check [GitHub Releases](https://github.com/rede97/ReConsole/releases) for a matching `reconsole-windows-{x64,arm64}.zip` or `reconsole-tty-unix-{linux,macos}-{x64,arm64}.tar.gz`. On Windows deploy `OpenConsole.exe` with `LICENSE-Microsoft-Terminal`. The older persistent v0.1.0 host is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
 
 Linux releases target glibc 2.17 (CentOS 7 user space). To keep that baseline, link your final application and its native dependencies for the same target, e.g. `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17` or `aarch64-unknown-linux-gnu.2.17`. The SDK alone cannot set your executable's minimum glibc version.
 

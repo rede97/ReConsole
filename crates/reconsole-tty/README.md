@@ -6,6 +6,16 @@ Platform-neutral Rust interfaces and codecs for the **local terminal host protoc
 
 `SessionBackend` exposes native operations and returns typed `HostInfo` and `Snapshot` values. `Terminal` provides wire reads, input, resize and optional scrollback paging. The application owns registration and lifecycle policy. This crate does not create processes, open endpoints or emulate a screen.
 
+## Add the dependency
+
+For the [crates.io release](https://crates.io/crates/reconsole-tty), run:
+
+```sh
+cargo add reconsole-tty
+```
+
+The control message example below also uses `serde_json` (`cargo add serde_json`).
+
 ```rust
 use reconsole_tty::{read_request, write_request};
 use serde_json::json;
@@ -47,4 +57,4 @@ Request 1–128 rows at a time. `HistoryPage` returns them oldest first. The hos
 
 A download can race new output. Its boundary describes the download, **not** the current display. A stale cursor or generation returns an empty page with the host's current boundary. Ignore stale results, discard cached lines outside the live `first..next` range after a clear or eviction, and show a gap rather than joining generations. Without negotiated scrollback, paging returns `Unsupported`.
 
-[API](https://docs.rs/reconsole-tty) · [Windows v1 reference](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md) · Rust 1.89+ · MIT OR Apache-2.0
+[API](https://docs.rs/reconsole-tty) · [Local host protocol v1](https://github.com/rede97/ReConsole/blob/main/docs/architecture.md#公共本机终端协议-v1) · Rust 1.89+ · MIT OR Apache-2.0
