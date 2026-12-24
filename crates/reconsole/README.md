@@ -4,10 +4,23 @@ Embed a persistent terminal in a Rust application without running a management s
 
 [Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · The SDK uses `reconsole-tty` on every target, enabling its `unix` feature on Linux and macOS. On Windows it also uses `reconsole-platform-windows`. Neither the service nor the host is linked into your application.
 
-```toml
-[dependencies]
-reconsole = "0.1"
+## Add the dependency
+
+`reconsole` is not yet published on [crates.io](https://crates.io/). For now, run this in your application directory:
+
+```sh
+cargo add reconsole --git https://github.com/rede97/ReConsole.git
 ```
+
+Once the crate is published on crates.io, use the shorter command instead:
+
+```sh
+cargo add reconsole
+```
+
+Cargo adds the library only. [Deploy the matching native host](#deploy-the-host) beside your executable before running the example.
+
+## Open a terminal
 
 ```rust
 use reconsole::Runtime;

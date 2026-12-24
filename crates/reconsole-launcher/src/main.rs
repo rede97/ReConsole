@@ -1,4 +1,4 @@
-//! Current-user startup settings and windowless desktop / SSH supervision.
+//! Current-user startup settings and one-shot windowless desktop launch.
 #![windows_subsystem = "windows"]
 
 mod runtime;
@@ -24,8 +24,7 @@ const HELP: &str = "luncher [--service NAME] COMMAND
 
 #[derive(Debug, PartialEq)]
 enum Action {
-    Supervise,
-    SuperviseSsh,
+    Logon,
     Ssh(Option<bool>),
     Install { ssh: bool, enabled: bool },
     Enable(bool),
@@ -43,8 +42,7 @@ fn parse(args: &[&str]) -> io::Result<(String, Action)> {
         _ => ("default", args),
     };
     let action = match command {
-        ["supervise"] if args.len() == 3 => Action::Supervise,
-        ["supervise-ssh"] if args.len() == 3 => Action::SuperviseSsh,
+        ["logon"] if args.len() == 3 => Action::Logon,
         ["ssh-enable"] => Action::Ssh(Some(true)),
         ["ssh-disable"] => Action::Ssh(Some(false)),
         ["ssh-status"] => Action::Ssh(None),
@@ -74,26 +72,21 @@ fn parse(args: &[&str]) -> io::Result<(String, Action)> {
 fn execute(name: &str, action: Action) -> io::Result<Value> {
     use reconsole_platform_windows::account;
     let runtime = Runtime::new(name)?;
-    // SSH cold starts do not require a desktop registration or a sign-in.
-    match action {
-        Action::Ssh(change) => {
-            if let Some(enable) = change {
-                account::set_on_demand(name, enable)?;
-            }
-            return Ok(json!({"service":name,"ssh_on_demand":account::on_demand(name)?}));
+    // Configuring SSH opt-in doesn't require a desktop registration.
+    if let Action::Ssh(change) = action {
+        if let Some(enable) = change {
+            account::set_on_demand(name, enable)?;
         }
-        Action::SuperviseSsh => {
-            let _lease = account::lease(name)?;
-            return runtime.supervise(None).map(|()| Value::Null);
-        }
-        _ => {}
+        return Ok(json!({"service":name,"ssh_on_demand":account::on_demand(name)?}));
     }
     let startup = Startup::open(name)?;
     match action {
-        Action::Ssh(_) | Action::SuperviseSsh => unreachable!(),
-        Action::Supervise => {
-            let _lease = startup.lease()?;
-            runtime.supervise(Some(&startup))?;
+        Action::Ssh(_) => unreachable!(),
+        Action::Logon => {
+            // Windows may have queued the command before disable or uninstall.
+            if let Some(registration) = startup.registration()?.filter(|r| r.enabled) {
+                runtime.start(registration.allow_ssh)?;
+            }
         }
         Action::Install { ssh, enabled } => {
             runtime.status()?; // Verify the adjacent CLI before changing registration.
@@ -101,15 +94,15 @@ fn execute(name: &str, action: Action) -> io::Result<Value> {
         }
         Action::Enable(enabled) => startup.set_enabled(enabled)?,
         Action::Uninstall => startup.uninstall()?,
-        Action::Stop => runtime.stop(&startup)?,
+        Action::Stop => runtime.stop()?,
         Action::Start | Action::Restart => {
             let registration = startup.registration()?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "run luncher install first")
             })?;
             if action == Action::Restart {
-                runtime.stop(&startup)?;
+                runtime.stop()?;
             }
-            runtime.start(&registration)?;
+            runtime.start(registration.allow_ssh)?;
         }
         Action::Status => {
             let mut info = runtime.status()?;
@@ -123,7 +116,6 @@ fn execute(name: &str, action: Action) -> io::Result<Value> {
                     .map(|_| startup.name())
             );
             info["startup_allow_ssh"] = json!(registration.map(|r| r.allow_ssh));
-            info["supervisor_running"] = json!(startup.running()?);
             info["ssh_on_demand"] = json!(account::on_demand(name)?);
             return Ok(info);
         }
@@ -135,10 +127,10 @@ fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let parsed = parse(&args);
-    if let Ok((name, action @ (Action::Supervise | Action::SuperviseSsh))) = parsed {
-        return execute(&name, action).map(drop);
+    if let Ok((name, Action::Logon)) = parsed {
+        return execute(&name, Action::Logon).map(drop);
     }
-    // The supervisor must never allocate a console. CLI calls can borrow
+    // A sign-in launch must never allocate a console. CLI calls can borrow
     // the parent's console, but must not replace redirected output handles.
     if io::stdout().as_raw_handle().is_null() && io::stderr().as_raw_handle().is_null() {
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -166,21 +158,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_instance_commands_enter_supervision() {
+    fn only_the_registered_command_enters_windowless_startup() {
         assert_eq!(
-            parse(&["--service", "Work", "supervise"]).unwrap(),
-            ("work".into(), Action::Supervise)
-        );
-        assert_eq!(
-            parse(&["--service", "Work", "supervise-ssh"]).unwrap(),
-            ("work".into(), Action::SuperviseSsh)
+            parse(&["--service", "Work", "logon"]).unwrap(),
+            ("work".into(), Action::Logon)
         );
         for args in [
             &[][..],
             &["--service"],
             &["--service", "work"],
-            &["supervise"],
-            &["supervise-ssh"],
+            &["logon"],
+            &["--service", "work", "logon", "--allow-ssh"],
+            &["--service", "work", "supervise"],
+            &["--service", "work", "supervise-ssh"],
             &["--service", "../work"],
             &["--service", "work", "--allow-ssh"],
             &["--device", "key", "install"],

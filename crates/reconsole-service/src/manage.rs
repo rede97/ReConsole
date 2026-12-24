@@ -1,5 +1,6 @@
 //! Owner-only lifecycle commands. Device requests never reach this module.
 use crate::{background, cli::Service, client, server};
+use reconsole_platform_windows::account;
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -51,10 +52,20 @@ pub(super) fn run(service: &str, action: &Service) -> io::Result<Value> {
             Ok(Value::Bool(true))
         }
         Service::Run(options) => {
-            let _lease = reconsole_platform_windows::account::lease(service)?;
+            let _lease = account::lease(service)?;
             server::serve(service, options.allow_ssh, false).map(|()| Value::Null)
         }
-        Service::OnDemand => server::serve(service, true, true).map(|()| Value::Null),
+        Service::OnDemand => {
+            let _lease = account::lease(service)?;
+            // The owner may have disabled cold starts since the bridge checked.
+            if !account::on_demand(service)? {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "SSH cold start is disabled",
+                ));
+            }
+            server::serve(service, true, true).map(|()| Value::Null)
+        }
         Service::Start(options) => {
             if live(service)?.is_some() {
                 return Err(io::Error::new(

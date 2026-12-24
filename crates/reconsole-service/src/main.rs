@@ -27,20 +27,14 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn detached(
-    program: &str,
-    service: &str,
-    args: &str,
-    flags: u32,
-) -> io::Result<(OwnedHandle, u32)> {
+fn detached(service: &str, args: &str, flags: u32) -> io::Result<(OwnedHandle, u32)> {
     // Never retain an SSH channel or the launcher's redirected streams.
-    let exe: Vec<_> = std::env::current_exe()?
-        .with_file_name(program)
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect();
-    let mut command: Vec<_> = format!("{program} --service {service} {args}\0")
+    let path = std::env::current_exe()?;
+    let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    // A cold manager uses the installation directory, not the bridge's SSH cwd.
+    let cwd = (flags & CREATE_BREAKAWAY_FROM_JOB != 0).then(|| wide(path.parent().unwrap()));
+    let exe = wide(&path);
+    let mut command: Vec<_> = format!("reconsole.exe --service {service} {args}\0")
         .encode_utf16()
         .collect();
     let startup = STARTUPINFOW {
@@ -57,7 +51,7 @@ fn detached(
             0,
             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | flags,
             null(),
-            null(),
+            cwd.as_ref().map_or(null(), |path| path.as_ptr()),
             &startup,
             &mut process,
         )
@@ -75,18 +69,13 @@ fn detached(
 fn wake(service: &str) -> io::Result<reconsole_platform_windows::ipc::Stream> {
     // Win32-OpenSSH permits a child to opt out of its connection job.
     // If local policy forbids this, fail rather than claim persistence.
-    let (_launcher, _) = detached(
-        "luncher.exe",
-        service,
-        "supervise-ssh",
-        CREATE_BREAKAWAY_FROM_JOB,
-    )?;
+    detached(service, "service on-demand", CREATE_BREAKAWAY_FROM_JOB)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match reconsole_platform_windows::ipc::connect(service) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
-                // Another bridge may have won the lease, or the supervisor
-                // may be recovering the original manager in the same logon.
+                // Another bridge's manager may have won the lease. Wait for
+                // the authenticated endpoint rather than one particular PID.
                 std::thread::sleep(Duration::from_millis(50));
             }
             result => return result,
@@ -100,7 +89,7 @@ fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
     } else {
         "service run"
     };
-    let (child, pid) = detached("reconsole.exe", service, args, 0)?;
+    let (child, pid) = detached(service, args, 0)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == 0 {

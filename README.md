@@ -117,12 +117,12 @@ GUI 可以订阅一条 `watch` 流获取所有获准会话的状态；仅获单�
 
 安装包只管理 `default` 实例。在「任务管理器 → 启动应用」中可开关 **ReConsole**，下次登录生效。卸载会停止默认管理器、移除它注册的启动项、SSH 冷启动设置和安装器添加的 PATH 条目，保留用户配置和设备凭据。
 
-从旧版安装包原地升级时，安装器会核验旧启动器并移除原计划任务。旧便携版若手动注册过任务，请在替换文件前用旧目录的 `reconsole-login.exe stop` 和 `reconsole-login.exe uninstall` 清理，再用新版 `luncher.exe install` 注册。删除便携版时，先停止管理器、移除自启设置并确认宿主退出，再删除程序目录。
+从旧版安装包原地升级时，安装器会迁移本目录的登录启动项，或核验旧启动器并移除原计划任务。便携版若注册过 `luncher.exe`，先用旧版 `luncher.exe stop` 停止管理器及常驻启动器，再原地替换文件并重新执行 `luncher.exe install`（需要 SSH 时带 `--allow-ssh`）。更早的计划任务版本请先用旧目录的 `reconsole-login.exe stop` 和 `reconsole-login.exe uninstall` 清理。删除便携版前先停止管理器、移除自启设置并确认宿主退出。
 
 <details>
 <summary><strong>什么时候需要 luncher.exe？</strong></summary>
 
-`reconsole.exe` 处理会话和服务命令。`luncher.exe`（Cargo 包 `reconsole-launcher`）是无窗口启动器。它负责当前用户的登录启动、异常恢复和 SSH 冷启动。日常连接会话不用调用它。
+`luncher.exe`（Cargo 包 `reconsole-launcher`）负责当前用户的登录启动和配置。它无窗口启动 `reconsole.exe`，确认服务就绪后就退出。日常管理会话、手动启动服务和已授权的 SSH 冷启动都不依赖常驻启动器。
 
 在 `cmd.exe` 中使用 `start /wait` 等待工具退出并检查 `%ERRORLEVEL%`：
 
@@ -133,9 +133,9 @@ start "" /wait luncher.exe start
 ```
 
 - `install [--allow-ssh] [--disabled]` 注册或更新登录配置，不立即启动。`enable` / `disable` 添加或移除当前用户的启动项，不保存密码。`status` 的 `startup_entry` 表示已注册的启动项名称，是否允许它运行以任务管理器为准。
-- `start` / `stop` / `restart` 管理的是服务，**不是 Shell**。受监督的管理器异常退出时，启动器分别等待 1、2、4 秒再试；正常停止不触发恢复。`--disabled` 安装后手动启动的管理器不受监督。
+- `start` / `stop` / `restart` 管理的是服务，**不是 Shell**。管理器异常退出后不会自动重启。在原 Windows 登录中用 `luncher.exe start` 按已保存的设置重新启动服务，即可管理仍存活的宿主。
 - `uninstall` 移除桌面启动注册，不停止已有会话，也不删除程序。单独启用的 SSH 按需启动用 `ssh-disable` 关闭。
-- 两个程序都接受 `--service NAME`。配置位于 `%USERPROFILE%\.reconsole\service-<实例名>.json`。手动执行 `reconsole service start` 或 `service run` 不读取登录配置，也不启动监督器。
+- 两个程序都接受 `--service NAME`。配置位于 `%USERPROFILE%\.reconsole\service-<实例名>.json`。手动执行 `reconsole service start` 或 `service run` 不读取登录配置。
 
 </details>
 
@@ -195,7 +195,7 @@ start "" /wait luncher.exe ssh-enable
 start "" /wait luncher.exe ssh-status
 ```
 
-同一实例不要同时配置登录自启。`ssh-enable` 不安装 OpenSSH，也不添加桌面启动项。系统 SSH 服务必须已可用，`reconsole.exe`、`luncher.exe` 和持久版 `OpenConsole.exe` 须在同一目录。
+同一实例不要同时配置登录自启。`ssh-enable` 仅为同目录的 `reconsole.exe` 授权，不安装 OpenSSH，也不添加桌面启动项。配置完成后由 `reconsole.exe bridge` 直接拉起管理器，不执行 `luncher.exe`。托管会话的机器仍需部署持久版 `OpenConsole.exe`。
 
 在获准管理该名称的设备上，可以直接通过独立的 SSH 连接创建并接入会话：
 
@@ -204,7 +204,9 @@ reconsole --ssh user@server --device admin.rckey run -d --name work -- cmd.exe /
 reconsole --ssh user@server --device admin.rckey attach work
 ```
 
-第一条命令结束后，SSH 通道已关闭，宿主仍在运行。Windows 必须允许启动器脱离 SSH 作业；若主机策略禁止脱离，冷启动将失败。普通的 `ssh host reconsole service start` 不是这一保活机制。
+第一条命令结束后，SSH 通道已关闭，管理器和宿主仍在运行。Windows 必须允许新管理器脱离 SSH 作业；若主机策略禁止脱离，冷启动将失败。普通的 `ssh host reconsole service start` 不是这一保活机制。
+
+**断开 SSH 和管理器崩溃不同。** 连接断开不影响独立运行的管理器。若管理器本身崩溃，下一个获准的请求可以启动新管理器，但新 SSH 登录不能直接接管旧登录下的宿主。需要长期保留桌面会话时，建议使用桌面登录启动并允许配对设备访问。
 
 桥接程序先验证设备签名和请求权限，再启动该用户的管理器。管理器仍会独立认证。没有注册和活动连接时，按需启动的管理器空闲约 30 秒后退出；已退出但未 `forget` 的注册仍然计数。`ssh-disable` 只阻止以后的冷启动，不撤销授权或停止已有进程。
 
@@ -215,7 +217,19 @@ reconsole --ssh user@server --device admin.rckey attach work
 
 ## Rust SDK
 
-只需依赖 [`reconsole`](crates/reconsole/README.md) 并部署同架构宿主，不需要运行后台管理服务。源码开发时，可在相邻项目中使用 `reconsole = { path = "../ReConsole/crates/reconsole" }`。
+在 Rust 应用中使用 [`reconsole`](crates/reconsole/README.md)，无需安装管理服务。该库尚未发布到 [crates.io](https://crates.io/)，目前请在应用项目目录中从 GitHub 添加：
+
+```sh
+cargo add reconsole --git https://github.com/rede97/ReConsole.git
+```
+
+发布到 crates.io 后，直接运行：
+
+```sh
+cargo add reconsole
+```
+
+Cargo 只添加 Rust 库。运行前还需将同架构的[终端宿主](crates/reconsole/README.md#deploy-the-host)放在应用可执行文件旁：Windows 使用持久版 `OpenConsole.exe`，Linux 和 macOS 使用 `reconsole-pty`。
 
 ```rust
 use reconsole::Runtime;
@@ -250,7 +264,7 @@ fn main() -> io::Result<()> {
 | [reconsole](crates/reconsole) | Rust 应用与管理服务共用的会话 API |
 | [reconsole-tty](crates/reconsole-tty) · [Windows 宿主](hosts/reconsole-tty-windows) · [Unix 宿主](hosts/reconsole-tty-unix) | 本机终端协议与各平台的单会话进程 |
 | [reconsole-protocol](crates/reconsole-protocol) · [reconsole-service](crates/reconsole-service) | 客户端与服务之间的协议、授权、CLI 和 SSH 桥接 |
-| [reconsole-platform-windows](crates/reconsole-platform-windows) · [reconsole-launcher](crates/reconsole-launcher) | Windows 本机身份、凭据与管道，以及用户登录启动和管理器监督 |
+| [reconsole-platform-windows](crates/reconsole-platform-windows) · [reconsole-launcher](crates/reconsole-launcher) | Windows 本机身份、凭据与管道，以及用户登录启动与按需启动配置 |
 | [openconsole-rs](https://github.com/rede97/openconsole-rs) | Windows 原生控制台内核。其标准无头 `OpenConsole.exe` 和 ReConsole 持久版用途不同 |
 | [ConView](https://github.com/rede97/conview) | 基于 SDK 和 CPUI 的独立 Windows 图形客户端 |
 

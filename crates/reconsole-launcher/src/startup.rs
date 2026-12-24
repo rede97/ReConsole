@@ -1,7 +1,7 @@
 //! Desktop registration is per user. Windows owns the Task Manager toggle;
 //! never edit Explorer's private StartupApproved values or rewrite Run at logon.
 use reconsole_platform_windows::ipc;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use winreg::RegKey;
@@ -16,7 +16,13 @@ pub struct Startup {
     name: String,
     command: String,
     config: PathBuf,
-    lock: PathBuf,
+}
+
+#[derive(PartialEq, Eq)]
+enum Entry {
+    Missing,
+    Current,
+    Legacy,
 }
 
 pub struct Registration {
@@ -29,7 +35,7 @@ fn command_line(launcher: &Path, service: &str) -> io::Result<String> {
         .to_str()
         .filter(|p| !p.starts_with(r"\\") && !p.contains(['%', '"']))
         .ok_or_else(|| io::Error::other("install from a local Unicode path without %"))?;
-    let command = format!(r#""{path}" --service {service} supervise"#);
+    let command = format!(r#""{path}" --service {service} logon"#);
     if command.encode_utf16().count() > 260 {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -55,7 +61,6 @@ impl Startup {
             name,
             command: command_line(&std::env::current_exe()?, service)?,
             config: dir.join(format!("service-{service}.json")),
-            lock: dir.join(format!("desktop-{service}.lock")),
         })
     }
 
@@ -106,23 +111,35 @@ impl Startup {
 
     // Compare the complete REG_SZ, including executable and arguments. Never
     // execute a command read from the registry or adopt another installation.
-    fn matches(&self, key: &str) -> io::Result<bool> {
+    fn entry(&self, key: &str) -> io::Result<Entry> {
         let value = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(key, KEY_QUERY_VALUE)
             .and_then(|k| k.get_raw_value(&self.name));
         match value {
-            Ok(value) if value == self.command.to_reg_value() => Ok(true),
+            Ok(value) if value == self.command.to_reg_value() => Ok(Entry::Current),
+            // Recognize only the exact prior command for this instance and
+            // install path. Never run the old verb or adopt a modified value.
+            Ok(value)
+                if self.command.strip_suffix(" logon").is_some_and(|prefix| {
+                    value == format!("{prefix} supervise").to_reg_value()
+                }) =>
+            {
+                Ok(Entry::Legacy)
+            }
             Ok(_) => Err(io::Error::new(
                 ErrorKind::AlreadyExists,
                 "startup entry belongs to another installation or was modified",
             )),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Entry::Missing),
             Err(e) => Err(e),
         }
     }
 
     fn set(&self, key: &str, present: bool) -> io::Result<()> {
-        if self.matches(key)? == present {
+        if matches!(
+            (self.entry(key)?, present),
+            (Entry::Current, true) | (Entry::Missing, false)
+        ) {
             return Ok(());
         }
         let user = RegKey::predef(HKEY_CURRENT_USER);
@@ -137,22 +154,24 @@ impl Startup {
     }
 
     pub fn registration(&self) -> io::Result<Option<Registration>> {
-        if !self.matches(OWNERS)? {
+        if self.entry(OWNERS)? == Entry::Missing {
             return Ok(None);
         }
         Ok(Some(Registration {
-            enabled: self.matches(RUN)?,
+            enabled: self.entry(RUN)? == Entry::Current,
             allow_ssh: self.read_config()?,
         }))
     }
 
     pub fn install(&self, allow_ssh: bool, enabled: bool) -> io::Result<()> {
-        let installed = self.matches(OWNERS)?;
-        self.matches(RUN)?;
+        let owner = self.entry(OWNERS)?;
+        let run = self.entry(RUN)?;
+        // An old installation with no Run value had explicitly opted out.
+        let enabled = enabled && !(owner == Entry::Legacy && run == Entry::Missing);
         self.save_config(allow_ssh)?;
         self.set(OWNERS, true)?;
         if let Err(err) = self.set(RUN, enabled) {
-            if !installed {
+            if owner == Entry::Missing {
                 self.set(OWNERS, false)?;
             }
             return Err(err);
@@ -161,7 +180,7 @@ impl Startup {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
-        if !self.matches(OWNERS)? {
+        if self.entry(OWNERS)? == Entry::Missing {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 "service is not installed",
@@ -170,40 +189,17 @@ impl Startup {
         if enabled {
             self.read_config()?;
         }
+        self.entry(RUN)?;
+        self.set(OWNERS, true)?;
         self.set(RUN, enabled)
     }
 
     pub fn uninstall(&self) -> io::Result<()> {
-        if self.matches(OWNERS)? {
+        if self.entry(OWNERS)? != Entry::Missing {
             self.set(RUN, false)?;
             self.set(OWNERS, false)?;
         }
         Ok(())
-    }
-
-    // The desktop supervisor outlives individual managers. Its lock covers
-    // the crash backoff too, so stop and upgrade can wait for a clean exit.
-    pub fn lease(&self) -> io::Result<File> {
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock)?;
-        file.try_lock()?;
-        Ok(file)
-    }
-
-    pub fn running(&self) -> io::Result<bool> {
-        let file = match File::options().write(true).open(&self.lock) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        match file.try_lock() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(e)) => Err(e),
-        }
     }
 }
 
@@ -215,7 +211,7 @@ mod tests {
     fn sign_in_command_quotes_paths_and_honors_windows_utf16_limit() {
         assert_eq!(
             command_line(Path::new(r"C:\With space\luncher.exe"), "dev").unwrap(),
-            r#""C:\With space\luncher.exe" --service dev supervise"#
+            r#""C:\With space\luncher.exe" --service dev logon"#
         );
         assert!(command_line(Path::new(r"\\host\share\luncher.exe"), "dev").is_err());
         let path = |n| PathBuf::from(format!(r"C:\{}\luncher.exe", "a".repeat(n)));

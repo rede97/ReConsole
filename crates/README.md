@@ -13,7 +13,7 @@
 | 开发服务客户端，订阅会话列表和状态变化 | [reconsole-protocol](reconsole-protocol/README.md) | [服务帧](reconsole-protocol/src/lib.rs) · [设备签名](reconsole-protocol/src/device.rs) · [状态合并](reconsole-protocol/src/watch.rs) |
 | 处理 Windows 身份、命名管道与受保护的凭据 | [reconsole-platform-windows](reconsole-platform-windows/README.md) | [本机 IPC](reconsole-platform-windows/src/ipc.rs) · [宿主通道](reconsole-platform-windows/src/host.rs) · [凭据](reconsole-platform-windows/src/credential.rs) |
 | 修改 Windows CLI、服务、SSH 桥接或设备授权 | [reconsole-service](reconsole-service/README.md) → `reconsole.exe` | [命令行](reconsole-service/src/cli.rs) · [客户端](reconsole-service/src/client.rs) · [请求分发](reconsole-service/src/server/dispatch.rs) |
-| 修改 Windows 登录启动、SSH 冷启动和崩溃恢复 | [reconsole-launcher](reconsole-launcher/README.md) → `luncher.exe` | [命令入口](reconsole-launcher/src/main.rs) · [启动项](reconsole-launcher/src/startup.rs) · [监督器](reconsole-launcher/src/runtime.rs) |
+| 修改 Windows 登录启动和 SSH 冷启动设置 | [reconsole-launcher](reconsole-launcher/README.md) → `luncher.exe` | [命令入口](reconsole-launcher/src/main.rs) · [启动项](reconsole-launcher/src/startup.rs) · [无窗口启动](reconsole-launcher/src/runtime.rs) |
 
 ## Cargo 依赖
 
@@ -45,6 +45,6 @@ flowchart TD
 | Windows | [reconsole-tty-windows](../hosts/reconsole-tty-windows/README.md) | 持久版 `OpenConsole.exe` | 命名管道 |
 | Linux、macOS | [reconsole-tty-unix](../hosts/reconsole-tty-unix/README.md) | `reconsole-pty` | Unix 域套接字 |
 
-`luncher.exe` 通过进程启动和监督同目录的 `reconsole.exe`，不是把服务链接进启动器。SSH 访问由系统 OpenSSH 在远端调用 `reconsole.exe bridge SERVICE`，不需要 ReConsole 监听 TCP 端口。
+`luncher.exe` 启动同目录的 `reconsole.exe` 后退出，不链接服务，也不常驻。SSH 访问由系统 OpenSSH 在远端调用 `reconsole.exe bridge SERVICE`。桥接验证设备后可直接启动管理器，不需要额外的启动进程或 TCP 端口。
 
 在仓库根目录用 `cargo tree -p reconsole --depth 1` 查看当前目标的 SDK 依赖；用 `cargo tree -p reconsole-service -e features` 查看服务开启的功能。

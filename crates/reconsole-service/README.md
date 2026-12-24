@@ -12,7 +12,7 @@ Windows 应用包，产物是 **`reconsole.exe`**。同一程序既是命令行�
 2. [server.rs](src/server.rs) 区分本机所有者和签名设备。[devices.rs](src/devices.rs) 核验角色与名称范围，[server/dispatch.rs](src/server/dispatch.rs) 调用 SDK 创建并接入会话。
 3. 退出客户端只释放连接。持久版 `OpenConsole.exe` 继续持有 Shell。只读客户端可以用 [watch.rs](src/watch.rs) 提供的状态流，不占用交互席位。
 
-`direct` 走[直连路径](src/direct.rs)，不建立服务注册。管理器本身的启停在 [manage.rs](src/manage.rs)，登录启动和崩溃恢复由[启动器](../reconsole-launcher/)负责。
+`direct` 走[直连路径](src/direct.rs)，不建立服务注册。管理器本身的启停在 [manage.rs](src/manage.rs)。[启动器](../reconsole-launcher/)负责一次性桌面启动和 SSH 冷启动配置；通过验证的 SSH 桥接直接启动独立管理器，不经过启动器。
 
 ## 直接依赖
 

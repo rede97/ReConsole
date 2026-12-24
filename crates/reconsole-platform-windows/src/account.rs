@@ -65,7 +65,7 @@ pub fn set_on_demand(service: &str, enable: bool) -> io::Result<()> {
     save
 }
 
-/// Held across supervised manager restarts so two first requests don't
+/// Held by the running manager so concurrent desktop and SSH starts cannot
 /// establish separate host logons. Windows releases it on process exit.
 pub fn lease(service: &str) -> io::Result<File> {
     let dir = directory(service)?;

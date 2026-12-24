@@ -131,7 +131,7 @@ pub enum Command {
     /// Start, stop or inspect the local session manager
     #[command(
         subcommand,
-        after_help = "For Windows sign-in and automatic recovery, use the adjacent luncher.exe."
+        after_help = "Use luncher.exe to configure Windows sign-in or SSH cold starts. It exits after startup."
     )]
     Service(Service),
     /// Invite a device or request pairing
