@@ -15,9 +15,20 @@
 | 修改 Windows CLI、服务、SSH 桥接或设备授权 | [reconsole-service](reconsole-service/README.md) → `reconsole.exe` | [命令行](reconsole-service/src/cli.rs) · [客户端](reconsole-service/src/client.rs) · [请求分发](reconsole-service/src/server/dispatch.rs) |
 | 修改 Windows 登录启动和 SSH 冷启动设置 | [reconsole-launcher](reconsole-launcher/README.md) → `luncher.exe` | [命令入口](reconsole-launcher/src/main.rs) · [启动项](reconsole-launcher/src/startup.rs) · [无窗口启动](reconsole-launcher/src/runtime.rs) |
 
+## 从 crates.io 使用
+
+在消费项目中按需选择一个入口。应用一般只需要第一行，其余行分别面向宿主、管理服务客户端和 Windows 底层适配器开发者。
+
+| 用途 | 添加依赖 | 包与 API |
+| --- | --- | --- |
+| 嵌入会话 | `cargo add reconsole` | [crates.io](https://crates.io/crates/reconsole) · [docs.rs](https://docs.rs/reconsole) |
+| 实现本机宿主 | `cargo add reconsole-tty` | [crates.io](https://crates.io/crates/reconsole-tty) · [docs.rs](https://docs.rs/reconsole-tty) |
+| 对接管理服务 | `cargo add reconsole-protocol` | [crates.io](https://crates.io/crates/reconsole-protocol) · [docs.rs](https://docs.rs/reconsole-protocol) |
+| 直接使用 Windows 平台能力 | `cargo add reconsole-platform-windows` | [crates.io](https://crates.io/crates/reconsole-platform-windows) · [docs.rs](https://docs.rs/reconsole-platform-windows) |
+
 ## Cargo 依赖
 
-箭头从使用方指向**直接依赖**。仅画本目录内的包；构建工具、第三方库和测试依赖不在图中。上表前四个是库，后两个是 Windows 应用，不发布到 crates.io。
+箭头从使用方指向**直接依赖**。仅画本目录内的包；构建工具、第三方库和测试依赖不在图中。`reconsole-service` 和 `reconsole-launcher` 是 Windows 应用，不发布到 crates.io。
 
 ```mermaid
 flowchart TD

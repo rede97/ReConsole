@@ -217,19 +217,15 @@ reconsole --ssh user@server --device admin.rckey attach work
 
 ## Rust SDK
 
-在 Rust 应用中使用 [`reconsole`](crates/reconsole/README.md)，无需安装管理服务。该库尚未发布到 [crates.io](https://crates.io/)，目前请在应用项目目录中从 GitHub 添加：
-
-```sh
-cargo add reconsole --git https://github.com/rede97/ReConsole.git
-```
-
-发布到 crates.io 后，直接运行：
+在编辑器或其他 Rust 应用中嵌入持久终端，只需从 [crates.io](https://crates.io/crates/reconsole) 添加 `reconsole`，不必安装管理服务。最低 Rust 版本为 1.89。
 
 ```sh
 cargo add reconsole
 ```
 
-Cargo 只添加 Rust 库。运行前还需将同架构的[终端宿主](crates/reconsole/README.md#deploy-the-host)放在应用可执行文件旁：Windows 使用持久版 `OpenConsole.exe`，Linux 和 macOS 使用 `reconsole-pty`。
+[SDK API 文档](https://docs.rs/reconsole) · [接入示例](crates/reconsole/README.md) · [部署宿主](crates/reconsole/README.md#deploy-the-host)
+
+Cargo 只添加 Rust 库。运行前还需将同架构的终端宿主放在应用可执行文件旁：Windows 使用持久版 `OpenConsole.exe`，Linux 和 macOS 使用 `reconsole-pty`。
 
 ```rust
 use reconsole::Runtime;
@@ -257,7 +253,17 @@ fn main() -> io::Result<()> {
 
 `get_or_start()` 只在未注册时创建。`session.open()` 可重建已退出的注册；`session.attach()` 永远不启动程序。要绘制终端，请持续读取输出并转发输入和网格变化。需要彩色历史和活动事件时，用 [`attach_view()` 或 `open_view()`](crates/reconsole/README.md#rendering-and-scrollback) 协商能力，再用同一个解码器消费整条流。
 
-想修改某个组件？[六个 crate 的源码入口与依赖图](crates/README.md)区分了编译期依赖和运行时需要的程序。
+### 实现终端宿主或服务客户端
+
+开发自定义终端宿主或适配器时，使用 [reconsole-tty](https://crates.io/crates/reconsole-tty) 的[本机终端协议](https://docs.rs/reconsole-tty)。普通 SDK 应用不需要额外添加这个库。
+
+```sh
+cargo add reconsole-tty
+```
+
+如果要连接 ReConsole 管理服务或订阅 `watch`，使用 [reconsole-protocol](https://crates.io/crates/reconsole-protocol) 的[服务协议](https://docs.rs/reconsole-protocol)。[reconsole-platform-windows](https://crates.io/crates/reconsole-platform-windows) 提供 Windows 身份、管道和凭据支持，SDK 会在 Windows 上自动引入。
+
+[六个 crate 的源码入口与依赖图](crates/README.md)区分了编译期依赖和运行时需要的程序。
 
 | 项目 | 职责 |
 | --- | --- |
@@ -338,7 +344,7 @@ cargo test --release --locked -p reconsole --test smoke -- --ignored --nocapture
 
 平台测试见 [Windows 宿主](hosts/reconsole-tty-windows/README.md) 和 [Unix 工作流](.github/workflows/unix.yml)。[Windows 工作流](.github/workflows/windows.yml) 使用 `OPENCONSOLE_CORE_SDK_RUN` 指定可信的 Core SDK 构建。SDK 过期或编译器变化后需重新导出。匹配工作区版本的 `vX.Y.Z` 标签触发全平台打包，全部通过后才发布二进制和 `SHA256SUMS`。
 
-使用 Cargo 1.90+ 运行 `bash packaging/crates.sh` 演练四个 Rust 库的发布；有本地修改时用 `bash packaging/crates.sh dry-run --allow-dirty`。首次发布需确保匹配宿主已可下载，在干净版本标签上验证后通过 `cargo login` 和 `bash packaging/crates.sh publish` 依序发布。已有版本不能覆盖。后续使用 [Trusted Publishing](https://crates.io/docs/trusted-publishing)、`crates-io` 环境审批和手动触发的 [Rust crates 工作流](.github/workflows/crates.yml)。服务、登录工具和宿主不发布到 crates.io。
+维护者使用 Cargo 1.90+ 运行 `bash packaging/crates.sh` 演练四个 Rust 库的发布；有本地修改时用 `bash packaging/crates.sh dry-run --allow-dirty`。发布前确认匹配的宿主可用，并在干净版本标签上验证。已有版本不能覆盖。配置好 [Trusted Publishing](https://crates.io/docs/trusted-publishing) 和 `crates-io` 环境审批后，可手动触发 [Rust crates 工作流](.github/workflows/crates.yml)。服务、启动器和宿主不发布到 crates.io。
 
 </details>
 
