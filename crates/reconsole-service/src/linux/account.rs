@@ -1,9 +1,8 @@
 //! Persistent per-account policy, separate from the runtime socket directory.
-use std::ffi::{CStr, OsStr};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn uid() -> io::Result<u32> {
@@ -20,62 +19,13 @@ pub(crate) fn uid() -> io::Result<u32> {
 
 // Do not select an account or its device grants from an SSH-supplied HOME.
 pub(crate) fn home() -> io::Result<PathBuf> {
-    let uid = uid()?;
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result = std::ptr::null_mut();
-        // SAFETY: pwd and result point to writable storage and the strings
-        // returned by getpwuid_r remain valid until buf is dropped or resized.
-        let err = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if err == libc::ERANGE && buf.len() < 1024 * 1024 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err));
-        }
-        if result.is_null() || unsafe { (*result).pw_dir.is_null() } {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                "cannot resolve user home directory",
-            ));
-        }
-        let dir = unsafe { CStr::from_ptr((*result).pw_dir) };
-        let path = Path::new(OsStr::from_bytes(dir.to_bytes()));
-        if !path.is_absolute() {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        return Ok(path.to_owned());
-    }
+    uid()?;
+    reconsole::unix::account_home()
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
-    let uid = uid()?;
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => (),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e),
-    }
-    let m = path.symlink_metadata()?;
-    if !m.is_dir() || m.uid() != uid || m.mode() & 0o7777 != 0o700 {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "expected a private user-owned directory (0700): {}",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
+    uid()?;
+    reconsole::unix::private_dir(path)
 }
 
 fn private_file(path: &Path, options: &mut OpenOptions, exclusive: bool) -> io::Result<File> {
@@ -107,16 +57,8 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn directory(service: &str) -> io::Result<PathBuf> {
-    if !reconsole_protocol::valid_name(service) {
-        return Err(crate::invalid("invalid service name"));
-    }
-    let mut path = home()?.join(".reconsole");
-    private_dir(&path)?;
-    path.push("services");
-    private_dir(&path)?;
-    path.push(format!("service-{}", service.to_ascii_lowercase()));
-    private_dir(&path)?;
-    Ok(path)
+    uid()?;
+    reconsole::unix::account_directory(service)
 }
 
 pub(crate) fn lease(service: &str) -> io::Result<File> {

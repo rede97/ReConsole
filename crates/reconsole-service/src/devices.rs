@@ -61,12 +61,16 @@ impl Grant {
         {
             return Err(denied());
         }
+        let unnamed = req.get("name").is_none();
+        let unscoped_manage = self.device.session.is_none() && self.device.role == Role::Manage;
         let ok = match op {
             "list" => self.device.session.is_none(),
-            "fs.roots" | "fs.home" | "fs.list" | "fs.stat" => {
-                self.device.session.is_none() && self.device.role == Role::Manage
+            "fs.roots" | "fs.home" | "fs.list" | "fs.stat" => unscoped_manage,
+            "recent.list" | "recent.remove" | "recent.clear" | "recent.start" | "recent.run" => {
+                unscoped_manage && unnamed
             }
-            "watch" => req.get("name").is_none() || name.is_some(),
+            "start" | "run" if unnamed => unscoped_manage,
+            "watch" => unnamed || name.is_some(),
             "info" | "snapshot" => name.is_some(),
             "attach" | "detach" | "resize" => name.is_some() && self.device.role != Role::Observe,
             "start" | "run" | "restart" | "open" | "kill" | "forget" => {
@@ -335,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_operations_require_manage_and_a_valid_in_scope_name() {
+    fn only_unscoped_managers_can_omit_the_name_on_new_launches() {
         let mut grant = Grant {
             device: Device {
                 name: "phone".into(),
@@ -355,16 +359,60 @@ mod tests {
                 assert_eq!(grant.authorize(&req).is_ok(), role == Role::Manage);
             }
             assert!(grant.authorize(&json!({"op":op,"name":"other"})).is_err());
+            let unnamed = json!({"op":op});
+            assert!(grant.authorize(&unnamed).is_err());
             grant.device.session = None;
             grant.authorize(&req).unwrap();
-            for invalid in [json!({"op":op}), json!({"op":op,"name":"../work"})] {
-                assert!(grant.authorize(&invalid).is_err());
+            for role in [Role::Observe, Role::Control, Role::Manage] {
+                grant.device.role = role;
+                assert_eq!(
+                    grant.authorize(&unnamed).is_ok(),
+                    role == Role::Manage && matches!(op, "start" | "run")
+                );
+            }
+            for name in [Value::Null, json!(""), json!("../work"), json!(false)] {
+                assert!(grant.authorize(&json!({"op":op,"name":name})).is_err());
             }
             grant.device.session = Some("work".into());
         }
         grant.revoked.store(true, Ordering::Release);
         let open = json!({"op":"open","name":"work"});
         assert!(grant.authorize(&open).is_err());
+    }
+
+    #[test]
+    fn recent_launches_are_private_even_with_a_matching_session_name() {
+        let mut grant = Grant {
+            device: Device {
+                name: "phone".into(),
+                key: [1; 32],
+                role: Role::Manage,
+                session: None,
+            },
+            revoked: AtomicBool::new(false),
+        };
+        for op in [
+            "recent.list",
+            "recent.remove",
+            "recent.clear",
+            "recent.start",
+            "recent.run",
+        ] {
+            let req = json!({"op":op,"id":"work"});
+            let spoof = json!({"op":op,"id":"work","name":"WORK"});
+            for role in [Role::Observe, Role::Control, Role::Manage] {
+                grant.device.role = role;
+                grant.device.session = None;
+                assert_eq!(grant.authorize(&req).is_ok(), role == Role::Manage);
+                assert!(grant.authorize(&spoof).is_err());
+                grant.device.session = Some("work".into());
+                assert!(grant.authorize(&req).is_err());
+                assert!(grant.authorize(&spoof).is_err());
+            }
+        }
+        grant.device.session = None;
+        grant.revoked.store(true, Ordering::Release);
+        assert!(grant.authorize(&json!({"op":"recent.list"})).is_err());
     }
 
     #[test]

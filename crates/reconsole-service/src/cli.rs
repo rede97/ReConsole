@@ -10,9 +10,9 @@ const STYLES: Styles = Styles::styled()
     .literal(AnsiColor::Green.on_default().bold());
 
 #[cfg(windows)]
-const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it --name work -- cmd.exe /d /q\n  reconsole ps\n  reconsole attach work\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.";
+const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it -- cmd.exe /d /q\n  reconsole ps\n  reconsole recent\n\nPress Ctrl+] to detach, then use 'reconsole attach NAME' with the name from ps. Try 'reconsole help <command>'.";
 #[cfg(target_os = "linux")]
-const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it --name work -- /bin/sh\n  reconsole ps\n  reconsole attach work\n\nPress Ctrl+] to detach without stopping the program. Try 'reconsole help <command>'.";
+const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it -- /bin/sh\n  reconsole ps\n  reconsole recent\n\nPress Ctrl+] to detach, then use 'reconsole attach NAME' with the name from ps. Try 'reconsole help <command>'.";
 #[cfg(windows)]
 const SERVICE_HELP: &str =
     "Use luncher.exe to configure Windows sign-in or SSH cold starts. It exits after startup.";
@@ -56,32 +56,36 @@ pub struct Cli {
 pub enum Command {
     /// Create a session in the background (-d) or attach immediately (-it)
     #[command(
-        after_help = "Examples:\n  reconsole run -it --name work -w D:/projects -- cmd.exe /d /q\n  reconsole run -d --name agent -w /home/me/projects -- /bin/sh\n\nEverything after -- goes to the program. Arguments are recorded; do not put secrets there."
+        after_help = "Examples:\n  reconsole run -it -w D:/projects -- cmd.exe /d /q\n  reconsole run -d --name agent -w /home/me/projects -- /bin/sh\n\nWithout --name, each run gets a new name and its registration is removed after exit. Paired devices need unrestricted manage access for this mode.\nEverything after -- goes to the program. Even with --no-recent, session metadata includes arguments; do not put secrets there."
     )]
     Run {
-        /// Run in the background without attaching
-        #[arg(short, long, required_unless_present = "interactive", conflicts_with_all = ["interactive", "tty"])]
-        detach: bool,
-        /// Forward interactive input (use with -t)
-        #[arg(short, long, requires = "tty")]
-        interactive: bool,
-        /// Connect the terminal to this window (use with -i)
-        #[arg(short, long, requires = "interactive")]
-        tty: bool,
-        /// Session name (1-64 letters, digits, '-' or '_')
+        #[command(flatten)]
+        mode: LaunchMode,
+        /// Keep a restartable registration under this name (1-64 letters, digits, '-' or '_')
         #[arg(long, value_parser = name)]
-        name: String,
+        name: Option<String>,
+        /// Do not add or update this launch in 'recent'
+        #[arg(long)]
+        no_recent: bool,
         /// Working directory (use an absolute path on remote hosts)
         #[arg(short = 'w', long, value_name = "DIR")]
         cwd: Option<PathBuf>,
-        /// Scrollback budget in bytes, KiB or MiB (max 64MiB; 0 disables history)
+        /// Scrollback budget in bytes, KiB or MiB (max 64MiB; 0 disables scrollback)
         #[arg(long, value_name = "SIZE", default_value = "0", value_parser = history)]
         history: String,
         /// Executable followed by its arguments
         #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
         command: Vec<String>,
     },
-    /// Start an exited session from its saved settings without attaching
+    /// List, replay or remove recent launches on the service
+    #[command(
+        after_help = "Use 'reconsole recent' to find an ID, then 'reconsole recent run -it ID' to launch a new session. Removing entries never stops sessions. Paired devices need unrestricted manage access."
+    )]
+    Recent {
+        #[command(subcommand)]
+        action: Option<RecentAction>,
+    },
+    /// Start an exited named session from its saved settings without attaching
     #[command(
         name = "start",
         visible_alias = "restart",
@@ -163,6 +167,41 @@ pub enum Command {
         #[arg(value_parser = name)]
         instance: String,
     },
+}
+
+#[derive(Args)]
+pub struct LaunchMode {
+    /// Run in the background without attaching
+    #[arg(short, long, required_unless_present = "interactive", conflicts_with_all = ["interactive", "tty"])]
+    pub detach: bool,
+    /// Forward interactive input (use with -t)
+    #[arg(short, long, requires = "tty")]
+    interactive: bool,
+    /// Connect the terminal to this window (use with -i)
+    #[arg(short, long, requires = "interactive")]
+    tty: bool,
+}
+
+#[derive(Subcommand)]
+pub enum RecentAction {
+    /// List launches, most recent first
+    List,
+    /// Start a new unnamed session in the background (-d) or attach immediately (-it)
+    Run {
+        #[command(flatten)]
+        mode: LaunchMode,
+        /// Launch ID shown by 'recent'
+        #[arg(value_parser = identifier)]
+        id: String,
+    },
+    /// Remove a launch without affecting sessions
+    Rm {
+        /// Launch ID shown by 'recent'
+        #[arg(value_parser = identifier)]
+        id: String,
+    },
+    /// Clear recent launches without affecting sessions
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -275,11 +314,17 @@ pub enum DeviceAction {
     },
 }
 
-fn name(value: &str) -> Result<String, &'static str> {
+fn identifier(value: &str) -> Result<String, &'static str> {
     if !valid_name(value) {
         return Err("use 1-64 ASCII letters, digits, '-' or '_'");
     }
-    Ok(value.to_ascii_lowercase())
+    Ok(value.into())
+}
+
+fn name(value: &str) -> Result<String, &'static str> {
+    let mut name = identifier(value)?;
+    name.make_ascii_lowercase();
+    Ok(name)
 }
 
 fn confirmation(value: &str) -> Result<String, &'static str> {
@@ -346,6 +391,14 @@ impl Cli {
                 "--remote and --ssh-config require --ssh <USER@HOST>",
             ));
         }
+        let stream = match &self.command {
+            Attach(_) | Open(_) | Bridge { .. } => true,
+            Run { mode, .. }
+            | Recent {
+                action: Some(RecentAction::Run { mode, .. }),
+            } => !mode.detach,
+            _ => false,
+        };
         let message = match &self.command {
             Service(_) | Bridge { .. } | Devices { .. } if self.device.is_some() => {
                 "this command requires the local owner; omit --device and --ssh"
@@ -360,7 +413,7 @@ impl Cli {
                 "only 'pair request' takes --device; create or cancel invitations locally"
             }
             Ps { quiet: true, .. } if self.json => "--quiet prints names only; omit --json",
-            Attach(_) | Open(_) | Bridge { .. } | Run { detach: false, .. } if self.json => {
+            _ if self.json && stream => {
                 "--json cannot be used with an interactive or binary stream"
             }
             Run { command, .. } if command[0].is_empty() => {
@@ -396,6 +449,7 @@ mod tests {
             "--",
             "tool.exe",
             "--help",
+            "--no-recent",
             "--json",
             "--service",
             "different",
@@ -406,14 +460,23 @@ mod tests {
         .unwrap();
         assert_eq!(cli.service(), "dev");
         assert!(!cli.json);
-        let Command::Run { command, .. } = cli.command else {
+        let Command::Run {
+            command,
+            no_recent,
+            name,
+            ..
+        } = cli.command
+        else {
             panic!()
         };
+        assert_eq!(name.as_deref(), Some("work"));
+        assert!(!no_recent);
         assert_eq!(
             command,
             [
                 "tool.exe",
                 "--help",
+                "--no-recent",
                 "--json",
                 "--service",
                 "different",
@@ -429,18 +492,68 @@ mod tests {
     #[test]
     fn run_requires_one_mode_and_never_mixes_json_with_terminal_bytes() {
         for mode in ["-d", "-it", "-ti", "-i", "-t", "-dit"] {
-            let args = ["run", mode, "--name", "work", "--", "cmd.exe"];
-            assert_eq!(parse(&args).is_ok(), matches!(mode, "-d" | "-it" | "-ti"));
+            let valid = matches!(mode, "-d" | "-it" | "-ti");
+            assert_eq!(parse(&["run", mode, "--", "cmd.exe"]).is_ok(), valid);
+            assert_eq!(parse(&["recent", "run", mode, "Ab_1"]).is_ok(), valid);
         }
         for args in [
             &["run", "--name", "work", "--", "cmd.exe"][..],
-            &["run", "-d", "--", "cmd.exe"],
+            &["run", "-d", "--", ""],
+            &["run", "-d", "--name", "bad.name", "--", "cmd.exe"],
+            &["--json", "run", "-it", "--", "cmd.exe"],
+            &["recent", "run", "Ab_1"],
+            &["--json", "recent", "run", "-it", "Ab_1"],
+            &["recent", "run", "-it", "Ab_1", "--json"],
             &["--json", "run", "-it", "--name", "work", "--", "cmd.exe"],
             &["run", "-it", "--name", "work", "--json", "--", "cmd.exe"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
         parse(&["--json", "run", "-d", "--name", "work", "--", "cmd.exe"]).unwrap();
+        let cli = parse(&["run", "-d", "--no-recent", "--json", "--", "cmd.exe"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                name: None,
+                no_recent: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn recent_uses_opaque_ids_and_never_accepts_launch_overrides() {
+        for args in [
+            &["recent"][..],
+            &["recent", "list", "--json"],
+            &["--device", "key", "recent", "rm", "--", "-Id"],
+            &["--json", "recent", "clear"],
+        ] {
+            parse(args).unwrap();
+        }
+        let cli = parse(&[
+            "--ssh", "host", "recent", "run", "-d", "Ab_1", "--device", "key", "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Recent {
+                action: Some(RecentAction::Run { id, .. }),
+            } if id == "Ab_1"
+        ));
+        for args in [
+            &["--ssh", "host", "recent"][..],
+            &["recent", "rm", ""],
+            &["recent", "rm", "a.b"],
+            &["recent", "run", "-d"],
+            &["recent", "run", "-d", "id", "--name", "work"],
+            &["recent", "run", "-d", "id", "-w", "/"],
+            &["recent", "run", "-d", "id", "--", "other.exe"],
+            &["recent", "clear", "id"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

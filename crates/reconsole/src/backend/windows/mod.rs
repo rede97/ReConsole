@@ -40,6 +40,17 @@ impl WindowsBackend {
         })
     }
 
+    // Launches, unlike host credentials, survive another logon by the same user.
+    pub(crate) fn recent_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.directory.with_file_name(format!(
+            "recent.{}.{}",
+            self.scope.owner(),
+            self.scope.name()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
     fn key_path(&self, name: &str) -> io::Result<PathBuf> {
         self.scope.validate(name)?;
         Ok(self.directory.join(format!("session-{name}.rckey")))

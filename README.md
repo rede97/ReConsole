@@ -68,6 +68,27 @@ reconsole attach demo
 
 ## 会话管理
 
+**一次启动一个实例，一种启动方式一条历史。** 不指定 `--name` 时，ReConsole 为每次启动分配独立名称。即使在同一目录同时打开五个 `omp`，也只会有一条最近启动记录。`ps` 查看正在运行的实例，`attach NAME` 接回其中一个，`recent run` 则新开一个，不接管已有连接。
+
+```sh
+reconsole run -it -w D:/projects -- cmd.exe /d /q
+reconsole run -d --no-recent -- cmd.exe
+reconsole recent --json
+reconsole recent run -it ID
+reconsole recent run -d ID
+reconsole recent rm ID
+reconsole recent clear
+```
+
+- **普通实例**：分离后继续运行。程序自行退出或 `stop` 后，ReConsole 确认宿主退出才自动清理注册和凭据。服务停机期间退出的实例会在下次启动管理器或打开同一 SDK 命名空间时清理。通信失败和凭据缺失不等于退出。
+- **最近启动**：由服务端按账户和服务实例保存，最多 100 项、8 MiB，最近使用的在前。只比较初始绝对目录与完整命令数组（包括程序、参数顺序、空参数），不按标签标题、PID 或当前 Shell 目录区分。重放会沿用最近一次的回滚预算。`ID` 是列表提供的稳定标识，不是序号。删除或清空历史不影响任何运行中的会话。
+- **隐私**：`--no-recent` 不写入或更新最近启动，不影响会话注册，也不删除已有历史。历史不保存环境变量、宿主密钥或终端输出，**但会保存命令参数，不要把密码或令牌放在命令行里**。`--history` 只控制输出回滚，与启动历史无关。
+- **远程**：`reconsole --ssh user@server --device phone.rckey recent --json` 读取远端服务的列表。其他 `recent` 命令可使用相同连接参数。未命名启动和历史操作仅允许本机所有者和未限定会话的管理设备。客户端无需维护副本。
+
+### 保留可重启的具名会话
+
+指定 `--name work` 时，即使程序退出，也会保留原启动定义，适合固定工作区和脚本。新建具名会话默认也会更新最近启动；`--no-recent` 的选择随该定义保留。旧注册继续作为具名会话使用，不自动导入历史。`recent rm` 和 `forget` 分别操作历史和具名注册，互不替代。
+
 | 你想做什么 | 命令 | 程序已经退出时 |
 | --- | --- | --- |
 | 继续工作，必要时重新启动 | `reconsole open work` | 按原配置重建并接入 |
@@ -77,7 +98,7 @@ reconsole attach demo
 | 结束程序 | `reconsole stop work` | 注册仍保留 |
 | 释放名称 | `reconsole rm work` | 删除注册和凭据；运行中则拒绝。也可用 `forget` |
 
-`run` 创建新注册。`-d` 让程序在后台运行，`-it` 立即接入交互终端，两者必选其一。`--name` 指定会话名，`-w` / `--cwd` 指定工作目录。Windows 的 `--history` 接受字节、KiB 或 MiB，最大 64 MiB。`--` 后的参数原样交给程序。**程序和参数会写入注册记录，不要在命令行传入密钥或密码。**
+`run` 创建新注册。`-d` 让程序在后台运行，`-it` 立即接入交互终端，两者必选其一。`-w` / `--cwd` 指定工作目录。Windows 的 `--history` 接受字节、KiB 或 MiB，最大 64 MiB。`--` 后的参数原样交给程序。
 
 `start` 和 `open` 复用最初的程序、参数、工作目录和历史预算（旧注册未保存预算时为 0）。它们不会恢复已退出进程的变量或历史，也不会抢占已有连接。注册损坏、密钥缺失或宿主不可用时不会重建。启动失败后可修复原目录或程序再重试。旧脚本中创建会话的 `start NAME -- PROGRAM` 请改为 `run -d --name NAME -- PROGRAM`。`service start` 和 `direct start` 不变。
 
@@ -108,7 +129,7 @@ reconsole snapshot work
 reconsole watch
 ```
 
-`ps` 只列出运行中的会话，`ps -a` 和 `list` 包含已退出及暂不可用的注册。`-q` 仅输出名称，每行一个，可与 `-a` 组合。`info work` 显示摘要，`inspect work` 输出完整 JSON。要在脚本中读取列表，使用 `ps -a --json`。
+`ps` 只列出运行中的会话，`ps -a` 和 `list` 还包含已退出的具名注册及暂不可用的注册，不包含启动历史。`-q` 仅输出名称，每行一个，可与 `-a` 组合。`info work` 显示摘要，`inspect work` 输出完整 JSON。要在脚本中读取列表，使用 `ps -a --json`。
 
 GUI 可以订阅一条 `watch` 流获取所有获准会话的状态；仅获单个会话授权的设备使用 `watch work`。CLI 逐行输出 JSON。第一条 `initial` 是完整基线，后续 `change` 只包含变化的 `sessions` 和移除的名称 `removed`。`exited` 表示注册仍在。重新连接时丢弃旧基线。Rust 客户端可以直接使用 [状态订阅接口](crates/reconsole-protocol/README.md#watch) 合并事件，不必启动终端界面。[协议示例](docs/architecture.md#状态订阅已实现)
 

@@ -15,7 +15,7 @@ mod server;
 mod watch;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command, DeviceAction, FsAction, PairAction, Scope};
+use cli::{Cli, Command, DeviceAction, FsAction, PairAction, RecentAction, Scope};
 use platform::connect_bridge;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -91,13 +91,26 @@ fn run(cli: &Cli) -> io::Result<()> {
                 req
             }
         },
+        Recent { action } => match action {
+            None | Some(RecentAction::List) => json!({"op":"recent.list"}),
+            Some(RecentAction::Run { mode, id }) => {
+                let op = if mode.detach {
+                    "recent.start"
+                } else {
+                    "recent.run"
+                };
+                json!({"op":op,"id":id})
+            }
+            Some(RecentAction::Rm { id }) => json!({"op":"recent.remove","id":id}),
+            Some(RecentAction::Clear) => json!({"op":"recent.clear"}),
+        },
         Run {
             name,
             cwd,
             history,
             command,
-            detach,
-            ..
+            mode,
+            no_recent,
         } => {
             let cwd = if ssh.is_some() {
                 cwd.as_deref().map(std::borrow::Cow::Borrowed)
@@ -114,8 +127,15 @@ fn run(cli: &Cli) -> io::Result<()> {
                 })
                 .transpose()?;
             // Service v1's start operation already means detached creation.
-            let op = if *detach { "start" } else { "run" };
-            json!({"op":op,"name":name,"cwd":cwd,"history":history,"command":command})
+            let op = if mode.detach { "start" } else { "run" };
+            let mut req = json!({"op":op,"cwd":cwd,"history":history,"command":command});
+            if let Some(name) = name {
+                req["name"] = json!(name);
+            }
+            if *no_recent {
+                req["remember"] = Value::Bool(false);
+            }
+            req
         }
         Restart(s) => json!({"op":"restart","name":s.name}),
         Info(s) | Inspect(s) => json!({"op":"info","name":s.name}),

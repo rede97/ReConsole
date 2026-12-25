@@ -112,15 +112,111 @@ fn display_stream(session: &Session) -> io::Result<()> {
 struct Cleanup(Runtime);
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Ok(session) = self.0.get("work") {
-            let _ = session.terminate();
-            if wait_for(&session, Status::Exited).is_ok() {
-                let _ = session.forget();
+        for info in self.0.sessions().unwrap_or_default() {
+            if let Ok(session) = self.0.get(&info.name) {
+                let _ = session.terminate();
+                if wait_for(&session, Status::Exited).is_ok() {
+                    let _ = session.forget();
+                }
             }
         }
+        let _ = self.0.clear_recent();
         let _ = std::fs::remove_file(self.0.directory().join("registry.lock"));
         let _ = std::fs::remove_dir(self.0.directory());
     }
+}
+
+// Exercise actual host identity, the exclusive interactive seat, and cleanup
+// without a manager. A list or watch request must not be needed for collection.
+fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
+    runtime.clear_recent()?;
+    let cwd = runtime.directory().join("project with spaces");
+    std::fs::create_dir(&cwd)?;
+    let launch = || runtime.launch().cwd(&cwd).start(SHELL.0, SHELL.1);
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(launch);
+        (launch(), other.join().unwrap())
+    });
+    let (first, second) = (first?, second?);
+    assert_ne!(first.name(), second.name());
+    assert!(first.info()?.auto_remove);
+    assert!(first.info()?.remember);
+    assert_ne!(
+        first.info()?.host.unwrap().pid,
+        second.info()?.host.unwrap().pid
+    );
+    let recent = Runtime::open(namespace)?.recent()?;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].cwd, cwd);
+    let id = &recent[0].id;
+    assert!(
+        runtime
+            .launch()
+            .start("reconsole-does-not-exist-test", &[])
+            .is_err()
+    );
+    let after_failure = runtime.recent()?;
+    assert_eq!(after_failure.len(), 1);
+    assert_eq!(&after_failure[0].id, id);
+    assert_eq!(after_failure[0].last_used_ms, recent[0].last_used_ms);
+
+    let private = runtime.launch().remember(false).start(SHELL.0, SHELL.1)?;
+    assert_eq!(runtime.recent()?.len(), 1);
+    assert!(!runtime.get(private.name())?.info()?.remember);
+    let different = runtime.launch().start(SHELL.0, SHELL.1)?;
+    assert_eq!(runtime.recent()?.len(), 2);
+    let replay = runtime.replay(id)?;
+    assert_ne!(replay.name(), first.name());
+    assert_eq!(replay.info()?.cwd.as_ref(), Some(&cwd));
+    assert_eq!(replay.info()?.command, first.info()?.command);
+    assert_eq!(runtime.recent()?[0].id, *id);
+    assert_eq!(runtime.sessions()?.len(), 5);
+
+    let mut tty = first.attach()?;
+    interact(&mut tty)?;
+    first.detach()?;
+    drop(tty);
+    wait_for(&first, Status::Detached)?;
+    runtime.forget_recent(id)?;
+    assert_eq!(
+        runtime.replay(id).err().unwrap().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(runtime.recent()?.len(), 1);
+    runtime.clear_recent()?;
+    assert!(runtime.recent()?.is_empty());
+    assert!(runtime.get(first.name())?.info()?.remember);
+    let mut tty = first.attach()?;
+    interact(&mut tty)?;
+    tty.write_all(b"exit\r")?;
+    drop(tty);
+    for session in [&second, &private, &different, &replay] {
+        session.terminate()?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !runtime.is_empty()? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "instances not reclaimed",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for session in [first, second, private, different, replay] {
+        assert!(
+            !runtime
+                .directory()
+                .join(format!("session-{}.rckey", session.name()))
+                .exists()
+        );
+        assert_eq!(
+            runtime.get(session.name()).err().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+    }
+    assert!(runtime.recent()?.is_empty());
+    std::fs::remove_dir(cwd)
 }
 
 #[test]
@@ -225,6 +321,8 @@ fn persistent_shell() -> io::Result<()> {
     let runtime = Runtime::open(&namespace.to_ascii_uppercase())?;
     let session = runtime.get("WORK")?;
     assert_eq!(session.name(), "work");
+    assert!(!session.info()?.auto_remove);
+    assert_eq!(runtime.recent()?.len(), 1);
     let pid = session.info()?.host.unwrap().pid;
     assert!(session.forget().is_err());
     assert_eq!(
@@ -378,5 +476,60 @@ fn persistent_shell() -> io::Result<()> {
         runtime.get("work").err().unwrap().kind(),
         ErrorKind::NotFound
     );
+    assert_eq!(runtime.recent()?.len(), 1);
+    independent_instances(&runtime, &namespace)?;
+    legacy_instances(&runtime, &namespace)
+}
+
+fn legacy_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
+    let old = runtime
+        .session("generated-old")
+        .remember(false)
+        .start(SHELL.0, SHELL.1)?;
+    let named = runtime
+        .session("generated-named")
+        .remember(false)
+        .start(SHELL.0, SHELL.1)?;
+    let path = runtime.directory().join("session-generated-old.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for key in ["auto_remove", "remember"] {
+        record.as_object_mut().unwrap().remove(key);
+    }
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let upgraded =
+        Runtime::open_with_legacy_instances(namespace, |name| name.starts_with("generated-"))?;
+    assert_eq!(upgraded.sessions()?.len(), 2);
+    let mut tty = old.attach()?;
+    interact(&mut tty)?;
+    assert_eq!(upgraded.get(old.name())?.info()?.status, Status::Attached);
+    drop(tty);
+    wait_for(&old, Status::Detached)?;
+    named.terminate()?;
+    wait_for(&named, Status::Exited)?;
+    assert_eq!(upgraded.sessions()?.len(), 2);
+    old.terminate()?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while upgraded.sessions()?.len() > 1 {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "legacy instance not collected",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        upgraded.get(old.name()).err().unwrap().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(
+        !runtime
+            .directory()
+            .join("session-generated-old.rckey")
+            .exists()
+    );
+    assert!(!upgraded.get(named.name())?.info()?.auto_remove);
+    named.forget()?;
+    assert!(upgraded.recent()?.is_empty());
     Ok(())
 }

@@ -1,6 +1,9 @@
 //! Per-user session registry. Platform backends own process creation, identity,
 //! credential storage, and the terminal stream; the registry never owns a PTY.
-use crate::Backend;
+use crate::{
+    Backend, SessionBuilder,
+    recent::{self, Recent},
+};
 use reconsole_tty::{HostInfo, MAX_HISTORY_BYTES, SessionBackend, valid_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Interactive connection state, independent of activity inside the terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -41,6 +46,11 @@ pub struct SessionInfo {
     pub name: String,
     /// Last observation of the host and its interactive seat.
     pub status: Status,
+    /// True for generated instances which are reclaimed on confirmed exit.
+    pub auto_remove: bool,
+    /// Whether launches of this registration participate in recent history.
+    /// This is independent of whether the user has since removed that entry.
+    pub remember: bool,
     /// Launch directory, absent for unreadable registrations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
@@ -59,6 +69,16 @@ pub struct SessionInfo {
 pub struct Name(String);
 
 impl Name {
+    fn instance() -> io::Result<Self> {
+        Ok(Self(format!("run-{}", recent::unique_id()?)))
+    }
+
+    // A fast directory filter only. The registration, not its spelling,
+    // authorizes cleanup; a legacy named session may share the prefix.
+    fn candidate(&self) -> bool {
+        self.0.len() == 36 && self.0.starts_with("run-")
+    }
+
     pub fn new(name: &str) -> io::Result<Self> {
         if !valid_name(name) {
             return Err(invalid("invalid session name"));
@@ -81,6 +101,11 @@ struct Record {
     // Registrations created before restart support did not store this budget.
     #[serde(default)]
     history: usize,
+    // Missing in old records; explicitly false always means a persistent name.
+    auto_remove: Option<bool>,
+    // Old registrations never opted in to storing commands outside the registry.
+    #[serde(default)]
+    remember: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +114,8 @@ struct NewRecord<'a> {
     cwd: &'a Path,
     command: &'a [&'a str],
     history: usize,
+    auto_remove: bool,
+    remember: bool,
 }
 
 impl NewRecord<'_> {
@@ -113,6 +140,8 @@ impl NewRecord<'_> {
 
 pub(super) struct Registry {
     pub backend: Backend,
+    reaping: Mutex<bool>,
+    legacy_instance: fn(&str) -> bool,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -127,9 +156,23 @@ fn registered() -> io::Error {
 }
 
 impl Registry {
-    pub fn new(backend: Backend) -> io::Result<Self> {
+    pub fn new(backend: Backend, legacy_instance: fn(&str) -> bool) -> io::Result<Self> {
         fs::create_dir_all(backend.directory())?;
-        Ok(Self { backend })
+        Ok(Self {
+            backend,
+            reaping: Mutex::new(false),
+            legacy_instance,
+        })
+    }
+
+    fn candidate(&self, name: &Name) -> bool {
+        name.candidate() || (self.legacy_instance)(name.as_str())
+    }
+
+    fn automatic(&self, record: &Record) -> bool {
+        record
+            .auto_remove
+            .unwrap_or_else(|| (self.legacy_instance)(&record.name))
     }
 
     fn path(&self, name: &Name) -> PathBuf {
@@ -181,51 +224,97 @@ impl Registry {
     }
 
     pub fn start(
-        &self,
-        name: &Name,
-        cwd: Option<&Path>,
+        self: &Arc<Self>,
+        builder: &SessionBuilder<'_>,
         program: &str,
         args: &[&str],
-        history: usize,
         reuse: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Name> {
+        let name = match builder.name {
+            Some(name) => Name::new(name)?,
+            None => Name::instance()?,
+        };
         let _guard = self.mutation()?;
-        if reuse {
-            match self.lookup(name) {
+        if reuse && builder.name.is_some() {
+            match self.lookup(&name) {
                 Ok(()) => {
-                    self.record(name)?;
-                    // Only absence of registration permits creation. In particular,
-                    // a missing key is also NotFound but must never trigger startup.
+                    self.record(&name)?;
+                    // Only absence of registration permits creation. A missing
+                    // credential is not evidence of a vacant name.
                     self.backend.info(name.as_str())?.ok_or_else(registered)?;
-                    return Ok(());
+                    return Ok(name);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
         let current;
-        let cwd = match cwd {
+        let cwd = match builder.cwd.as_deref() {
             Some(path) => path,
             None => {
                 current = std::env::current_dir()?;
                 &current
             }
         };
-        let name_str = name.as_str();
         let mut command = Vec::with_capacity(args.len() + 1);
         command.push(program);
         command.extend_from_slice(args);
         let launch = NewRecord {
-            name: name_str,
+            name: name.as_str(),
             cwd,
             command: &command,
-            history,
+            history: builder.history,
+            auto_remove: builder.name.is_none(),
+            remember: builder.remember,
         };
         launch.validate()?;
+        if launch.auto_remove {
+            self.ensure_cleanup()?;
+        }
+        self.remember(&launch, || self.create(&name, &launch))?;
+        Ok(name)
+    }
+
+    // Lock order: runtime registry, then the account-wide recent list.
+    // Resolve and replay under the same locks as removal and clear.
+    pub fn replay(self: &Arc<Self>, id: &str) -> io::Result<Name> {
+        let name = Name::instance()?;
+        let _guard = self.mutation()?;
+        let recent = Recent::lock(&self.backend)?;
+        self.ensure_cleanup()?;
+        recent.replay(id, |entry| {
+            let command: Vec<_> = entry.command.iter().map(String::as_str).collect();
+            let launch = NewRecord {
+                name: name.as_str(),
+                cwd: &entry.cwd,
+                command: &command,
+                history: entry.history,
+                auto_remove: true,
+                remember: true,
+            };
+            launch.validate()?;
+            self.create(&name, &launch)
+        })?;
+        Ok(name)
+    }
+
+    fn remember(
+        &self,
+        launch: &NewRecord<'_>,
+        start: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !launch.remember {
+            return start();
+        }
+        Recent::lock(&self.backend)?.record(launch.cwd, launch.command, launch.history, start)
+    }
+
+    fn create(&self, name: &Name, launch: &NewRecord<'_>) -> io::Result<()> {
+        let name_str = name.as_str();
         if self.backend.has_credential(name_str)? {
             return Err(registered());
         }
-        let data = serde_json::to_vec(&launch)?;
+        let data = serde_json::to_vec(launch)?;
         let record = self.path(name);
         let mut file = File::create_new(&record).map_err(|e| {
             if e.kind() == ErrorKind::AlreadyExists {
@@ -236,7 +325,10 @@ impl Registry {
         })?;
         let save = file.write_all(&data).and_then(|_| file.sync_all());
         drop(file);
-        if let Err(e) = save.and_then(|_| self.backend.start(name_str, cwd, &command, history)) {
+        if let Err(e) = save.and_then(|_| {
+            self.backend
+                .start(name_str, launch.cwd, launch.command, launch.history)
+        }) {
             // A short-lived child can exit after the host commits its key but
             // before our readiness probe. Preserve the record for `forget`.
             if !self.backend.has_credential(name_str)? {
@@ -245,6 +337,83 @@ impl Registry {
             return Err(e);
         }
         Ok(())
+    }
+
+    // An embedding application may run with no manager. One weak worker is
+    // sufficient while this runtime has generated instances. If the owner
+    // exits first, the next SDK/manager open resumes collection.
+    pub fn resume_cleanup(self: &Arc<Self>) -> io::Result<()> {
+        for name in self.names()? {
+            if self.candidate(&name?) {
+                self.ensure_cleanup()?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_cleanup(self: &Arc<Self>) -> io::Result<()> {
+        let mut running = self.reaping.lock().unwrap();
+        if *running {
+            return Ok(());
+        }
+        let registry = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("session-cleanup".into())
+            .spawn(move || {
+                while let Some(registry) = registry.upgrade() {
+                    match registry.sweep() {
+                        Ok(false) => return,
+                        Ok(true) => {}
+                        Err(error) => eprintln!("ReConsole: session cleanup failed: {error}"),
+                    }
+                    drop(registry);
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            })?;
+        *running = true;
+        Ok(())
+    }
+
+    fn sweep(&self) -> io::Result<bool> {
+        let mut pending = Vec::new();
+        {
+            // Serialize the decision to stop with ensure_cleanup + registration.
+            // Never hold this lock while sampling potentially slow live hosts.
+            let _guard = self.mutation()?;
+            for name in self.names()? {
+                let name = name?;
+                if self.candidate(&name) {
+                    pending.push(name);
+                }
+            }
+            if pending.is_empty() {
+                *self.reaping.lock().unwrap() = false;
+                return Ok(false);
+            }
+        }
+        for name in pending {
+            if matches!(self.backend.info(name.as_str()), Ok(None)) {
+                self.collect(&name)?;
+            }
+        }
+        Ok(true)
+    }
+
+    // Only called after observing a confirmed exit. Another process might have
+    // collected it or registered the name again before we acquired the lock.
+    fn collect(&self, name: &Name) -> io::Result<bool> {
+        let _guard = self.mutation()?;
+        let record = match self.record(name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+            result => result?,
+        };
+        if !self.automatic(&record) || !matches!(self.backend.info(name.as_str()), Ok(None)) {
+            return Ok(false);
+        }
+        self.backend.forget(name.as_str())?;
+        fs::remove_file(self.path(name))?;
+        Ok(true)
     }
 
     // Serialize the exit check, relaunch and seat acquisition with start and
@@ -279,16 +448,26 @@ impl Registry {
     fn relaunch(&self, name: &Name) -> io::Result<()> {
         self.lookup(name)?;
         let record = self.record(name)?;
+        if self.automatic(&record) {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "instance exited; launch a new instance from recent history",
+            ));
+        }
         let command: Vec<_> = record.command.iter().map(String::as_str).collect();
         let launch = NewRecord {
             name: name.as_str(),
             cwd: &record.cwd,
             command: &command,
             history: record.history,
+            auto_remove: false,
+            remember: record.remember,
         };
         launch.validate()?;
-        self.backend
-            .restart(launch.name, launch.cwd, launch.command, launch.history)
+        self.remember(&launch, || {
+            self.backend
+                .restart(launch.name, launch.cwd, launch.command, launch.history)
+        })
     }
 
     pub fn forget(&self, name: &Name) -> io::Result<()> {
@@ -306,10 +485,20 @@ impl Registry {
         let (status, host, error) = match self.backend.info(name.as_str()) {
             Ok(Some(host)) => (Status::live(&host), Some(host), None),
             Ok(None) => (Status::Exited, None, None),
-            Err(e) => (Status::Unavailable, None, Some(e.to_string())),
+            Err(e) => {
+                // A collector may have unlinked the credential between reading
+                // the record and probing the host. Don't publish a phantom row.
+                if e.kind() == ErrorKind::NotFound && self.automatic(&record) {
+                    let _guard = self.mutation()?;
+                    self.lookup(name)?;
+                }
+                (Status::Unavailable, None, Some(e.to_string()))
+            }
         };
         Ok(SessionInfo {
+            auto_remove: self.automatic(&record),
             name: record.name,
+            remember: record.remember,
             cwd: Some(record.cwd),
             command: record.command,
             status,
@@ -361,6 +550,7 @@ impl Registry {
                     }
                     row
                 }
+                Ok(None) if self.candidate(&name) && self.collect(&name)? => continue,
                 Ok(None) => json!({"status":Status::Exited}),
                 Err(_) => json!({"status":Status::Unavailable}),
             };
@@ -374,14 +564,27 @@ impl Registry {
         let mut entries = Vec::new();
         for name in self.names()? {
             let name = name?;
-            entries.push(self.info(&name).unwrap_or_else(|e| SessionInfo {
-                name: name.0,
-                status: Status::Unavailable,
-                error: Some(e.to_string()),
-                cwd: None,
-                command: Vec::new(),
-                host: None,
-            }));
+            match self.info(&name) {
+                Ok(info)
+                    if info.auto_remove
+                        && info.status == Status::Exited
+                        && self.collect(&name)? =>
+                {
+                    continue;
+                }
+                Ok(info) => entries.push(info),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => entries.push(SessionInfo {
+                    name: name.0,
+                    status: Status::Unavailable,
+                    auto_remove: false,
+                    remember: false,
+                    error: Some(e.to_string()),
+                    cwd: None,
+                    command: Vec::new(),
+                    host: None,
+                }),
+            }
         }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)

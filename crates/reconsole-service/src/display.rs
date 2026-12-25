@@ -1,5 +1,5 @@
 //! Human-readable CLI responses. Stream commands own stdout themselves.
-use crate::cli::{Cli, Command, DeviceAction, PairAction, Service as ServiceAction};
+use crate::cli::{Cli, Command, DeviceAction, PairAction, RecentAction, Service as ServiceAction};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
@@ -66,7 +66,7 @@ fn list(out: &mut impl Write, result: &Value) -> io::Result<()> {
         };
         return writeln!(
             out,
-            "No sessions. Create one with: reconsole run -it --name work -- {shell}"
+            "No sessions. Create one with: reconsole run -it -- {shell}"
         );
     }
     let width = sessions
@@ -98,6 +98,29 @@ fn list(out: &mut impl Write, result: &Value) -> io::Result<()> {
             write!(out, "{:>7}  {:>8}  ", "-", "-")?;
         }
         write_activity(out, host)?;
+    }
+    Ok(())
+}
+
+fn recent(out: &mut impl Write, result: &Value) -> io::Result<()> {
+    let launches = result.as_array().ok_or(io::ErrorKind::InvalidData)?;
+    if launches.is_empty() {
+        return writeln!(out, "No recent launches.");
+    }
+    for launch in launches {
+        let command = launch["command"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        write!(out, "{}", text(&launch["id"]))?;
+        for arg in command {
+            // Quote argument boundaries and escape terminal controls, including C1.
+            write!(
+                out,
+                " {:?}",
+                arg.as_str().ok_or(io::ErrorKind::InvalidData)?
+            )?;
+        }
+        writeln!(out, "\n  Directory: {}", text(&launch["cwd"]))?;
     }
     Ok(())
 }
@@ -308,17 +331,25 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         List | Ps { .. } => list(&mut out, value),
         Info(_) => info(&mut out, value),
         Inspect(_) => writeln!(out, "{value:#}"),
-        Run { name, .. } => writeln!(
-            out,
-            "Session '{name}' started ({}).",
-            text(&value["status"])
-        ),
-        Restart(s) => writeln!(
+        Run { .. }
+        | Restart(_)
+        | Recent {
+            action: Some(RecentAction::Run { .. }),
+        } => writeln!(
             out,
             "Session '{}' started ({}).",
-            s.name,
+            text(&value["name"]),
             text(&value["status"])
         ),
+        Recent {
+            action: None | Some(RecentAction::List),
+        } => recent(&mut out, value),
+        Recent {
+            action: Some(RecentAction::Rm { id }),
+        } => writeln!(out, "Removed recent launch '{id}'."),
+        Recent {
+            action: Some(RecentAction::Clear),
+        } => writeln!(out, "Cleared recent launches."),
         Snapshot(_) => {
             let screen = value["text"].as_str().ok_or(io::ErrorKind::InvalidData)?;
             for line in screen.lines() {
@@ -405,5 +436,25 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         #[cfg(windows)]
         Direct(_) => Ok(()),
         Watch(_) | Bridge { .. } | Attach(_) | Open(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_keeps_argument_boundaries_without_emitting_terminal_controls() {
+        let launches = serde_json::json!([{
+            "id": "Ab_1",
+            "cwd": "/tmp/\x1b[2J",
+            "command": ["tool", "two words", "", "\u{9b}2J", "a\nb"],
+        }]);
+        let mut out = Vec::new();
+        recent(&mut out, &launches).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains(r#"Ab_1 "tool" "two words" """#));
+        assert!(!output.contains(['\x1b', '\u{9b}']));
+        assert_eq!(output.lines().count(), 2);
     }
 }

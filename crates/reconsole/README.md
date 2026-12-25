@@ -16,6 +16,14 @@ To track development on GitHub instead, use `cargo add reconsole --git https://g
 
 Cargo adds the library only. [Deploy the matching native host](#deploy-the-host) beside your executable before running the example.
 
+## Independent instances and recent launches
+
+Use `runtime.launch().cwd(dir).start(program, args)?` for an ordinary tab. Every successful call creates a distinct live session, even for the same launch. Use its generated `session.name()` to attach again after disconnecting. Once the host is confirmed gone, the runtime collects the registration and credential automatically. If the last SDK client or service stopped first, the next runtime opening that namespace resumes cleanup. `Unavailable` is not an exit.
+
+`runtime.recent()?` returns up to 100 `LaunchInfo` entries (8 MiB total), newest first. Identity is the initial absolute `cwd` and the full program/argument vector. The latest scrollback budget and timestamp are metadata. `runtime.replay(&entry.id)?` starts a **new** instance; it cannot take over a running process. `runtime.forget_recent(&entry.id)?` and `runtime.clear_recent()?` remove only launch history. Do not treat a cached list index as an ID.
+
+Both generated and explicitly named launches are remembered by default. Use `.remember(false)` to opt out, including on future restarts of that named registration. This does not suppress live registration metadata. Do not put secrets in arguments. No environment, host credentials or terminal output is saved in this list.
+
 ## Open a terminal
 
 ```rust
@@ -38,7 +46,9 @@ fn main() -> io::Result<()> {
 }
 ```
 
-An interactive application should keep reading VT bytes, render them, and forward input and resize events. `get_or_start` starts only unregistered names. Inspect `runtime.sessions()` and `session.info()` for existing registrations. `terminate()` requests shutdown, not deletion.
+An interactive application should keep reading VT bytes, render them, and forward input and resize events. `get_or_start` starts only unregistered names. Inspect `runtime.sessions()` and `session.info()` for existing registrations. `terminate()` requests shutdown; only named registrations survive confirmed exit. Existing registrations created before launch history support stay named by default and are not imported into the recent list.
+
+Applications that previously generated their own instance names can opt into `Runtime::open_with_legacy_instances(namespace, predicate)`. Match only the exact legacy naming scheme. The runtime rechecks host exit under the registry lock before removing a matching old record and its credential. Explicit lifecycle flags always take precedence.
 
 For a known registration, `runtime.get("build")?.open()?` connects to the running host or, after a confirmed exit, launches a new process and connects. `open_sized(cols, rows)` and `open_view(cols, rows)` apply the same policy to sized terminals and display views. They never steal an occupied seat. Use `restart()` to relaunch in the background without attaching; it refuses to stop a live program.
 

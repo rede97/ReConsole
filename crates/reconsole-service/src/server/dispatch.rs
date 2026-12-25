@@ -1,10 +1,12 @@
 //! Service RPC boundary. Neither the SDK nor the host understands service requests.
 use super::fs;
 use crate::invalid;
-use reconsole::{Runtime, Terminal};
+use reconsole::{Runtime, Session, Terminal};
+use reconsole_protocol::valid_name;
 use serde::Serialize;
 use serde_json::Value;
 use std::io;
+use std::path::Path;
 
 pub(super) enum Reply {
     Data(Vec<u8>),
@@ -41,29 +43,97 @@ fn grid(req: &Value) -> io::Result<(u16, u16)> {
     Ok((cols, rows))
 }
 
-fn start(runtime: &Runtime, name: &str, req: &Value) -> io::Result<reconsole::Session> {
-    let command = req["command"]
-        .as_array()
-        .ok_or_else(|| invalid("expected command array"))?;
-    let (program, args) = command
-        .split_first()
-        .ok_or_else(|| invalid("missing program"))?;
-    let program = program.as_str().ok_or_else(|| invalid("missing program"))?;
-    let args = args
-        .iter()
-        .map(|v| v.as_str().ok_or_else(|| invalid("invalid argument")))
-        .collect::<io::Result<Vec<_>>>()?;
-    let history = reconsole::parse_history(string(req, "history")?)?;
-    let mut builder = runtime.session(name).history(history);
-    if !req["cwd"].is_null() {
-        builder = builder.cwd(string(req, "cwd")?);
+fn recent_id(req: &Value) -> io::Result<&str> {
+    req["id"]
+        .as_str()
+        .filter(|id| valid_name(id))
+        .ok_or_else(|| invalid("invalid recent launch ID"))
+}
+
+struct Launch<'a> {
+    name: Option<&'a str>,
+    cwd: Option<&'a str>,
+    remember: bool,
+    history: usize,
+    program: &'a str,
+    args: Vec<&'a str>,
+}
+
+impl<'a> Launch<'a> {
+    fn parse(req: &'a Value) -> io::Result<Self> {
+        let name = match req.get("name") {
+            None => None,
+            Some(Value::String(name)) if valid_name(name) => Some(name.as_str()),
+            _ => return Err(invalid("invalid session name")),
+        };
+        let remember = match req.get("remember") {
+            None => true,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(invalid("remember must be a boolean")),
+        };
+        // Older SSH clients send null when no working directory is selected.
+        let cwd = match &req["cwd"] {
+            Value::Null => None,
+            Value::String(path) if Path::new(path).is_absolute() && !path.contains('\0') => {
+                Some(path.as_str())
+            }
+            _ => return Err(invalid("expected an absolute working directory on server")),
+        };
+        let history = reconsole::parse_history(string(req, "history")?)?;
+        let command = req["command"]
+            .as_array()
+            .ok_or_else(|| invalid("expected command array"))?;
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| invalid("missing program"))?;
+        let program = program
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("missing program"))?;
+        let args = args
+            .iter()
+            .map(|v| v.as_str().ok_or_else(|| invalid("invalid argument")))
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            name,
+            cwd,
+            remember,
+            history,
+            program,
+            args,
+        })
     }
-    builder.start(program, &args)
+
+    fn start(self, runtime: &Runtime) -> io::Result<Session> {
+        let mut builder = match self.name {
+            Some(name) => runtime.session(name),
+            None => runtime.launch(),
+        };
+        if let Some(cwd) = self.cwd {
+            builder = builder.cwd(cwd);
+        }
+        builder
+            .remember(self.remember)
+            .history(self.history)
+            .start(self.program, &self.args)
+    }
 }
 
 pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
     let op = string(req, "op")?;
+    if op.starts_with("recent.") && req.get("name").is_some() {
+        return Err(invalid("recent operations do not accept a session name"));
+    }
     match op {
+        "recent.list" => return Reply::data(runtime.recent()?),
+        "recent.remove" => {
+            runtime.forget_recent(recent_id(req)?)?;
+            return Reply::data(true);
+        }
+        "recent.clear" => {
+            runtime.clear_recent()?;
+            return Reply::data(true);
+        }
         "fs.roots" => return fs::roots(),
         "fs.home" => return fs::home(),
         "fs.list" => return fs::list(string(req, "path")?, req),
@@ -72,32 +142,33 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         "watch" if req.get("name").is_none() => return Ok(Reply::Watch(None)),
         _ => {}
     }
-    let name = string(req, "name")?;
-    // A subscription may precede registration; do not look up a host here.
-    if op == "watch" {
-        if !reconsole_protocol::valid_name(name) {
-            return Err(invalid("invalid session name"));
-        }
-        return Ok(Reply::Watch(Some(name.to_ascii_lowercase())));
-    }
-    if op == "start" {
-        return Reply::data(start(runtime, name, req)?.info()?);
-    }
-    if matches!(op, "run" | "attach" | "open") {
+    if matches!(
+        op,
+        "start" | "run" | "recent.start" | "recent.run" | "attach" | "open"
+    ) {
         let sized = req.get("cols").is_some() || req.get("rows").is_some();
         let size = sized.then(|| grid(req)).transpose()?;
-        let session = if op == "run" {
-            start(runtime, name, req)?
-        } else {
-            runtime.get(name)?
+        let session = match op {
+            "start" | "run" => Launch::parse(req)?.start(runtime)?,
+            "recent.start" | "recent.run" => runtime.replay(recent_id(req)?)?,
+            _ => runtime.get(string(req, "name")?)?,
         };
         let terminal = match (op, size) {
+            ("start" | "recent.start", _) => return Reply::data(session.info()?),
             ("open", Some((cols, rows))) => session.open_sized(cols, rows)?,
             ("open", None) => session.open()?,
             (_, Some((cols, rows))) => session.attach_sized(cols, rows)?,
             (_, None) => session.attach()?,
         };
         return Ok(Reply::Attached(terminal));
+    }
+    let name = string(req, "name")?;
+    // A subscription may precede registration; do not look up a host here.
+    if op == "watch" {
+        if !valid_name(name) {
+            return Err(invalid("invalid session name"));
+        }
+        return Ok(Reply::Watch(Some(name.to_ascii_lowercase())));
     }
     let session = runtime.get(name)?;
     match op {
@@ -123,6 +194,56 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn omitted_name_creates_a_new_instance_but_null_is_not_a_name() {
+        let mut req = json!({"command":["tool", "", "two words"], "history":"0"});
+        let launch = Launch::parse(&req).unwrap();
+        assert_eq!(launch.name, None);
+        assert!(launch.remember);
+        assert_eq!(launch.args, ["", "two words"]);
+        for name in [Value::Null, json!(""), json!("../work"), json!(false)] {
+            req["name"] = name;
+            assert!(Launch::parse(&req).is_err());
+        }
+        req["name"] = json!("work");
+        req["cwd"] = Value::Null;
+        let named = Launch::parse(&req).unwrap();
+        assert_eq!(named.name, Some("work"));
+        assert_eq!(named.cwd, None);
+        assert!(named.remember);
+    }
+
+    #[test]
+    fn launch_opt_out_is_boolean_and_independent_of_scrollback() {
+        let mut req = json!({"command":["tool"], "history":"1MiB", "remember":false});
+        let launch = Launch::parse(&req).unwrap();
+        assert!(!launch.remember);
+        assert_eq!(launch.history, 1024 * 1024);
+        for bad in [Value::Null, json!(0), json!("false")] {
+            req["remember"] = bad;
+            assert!(Launch::parse(&req).is_err());
+        }
+        req["remember"] = json!(true);
+        for bad in [json!(""), json!("relative"), json!(false)] {
+            req["cwd"] = bad;
+            assert!(Launch::parse(&req).is_err());
+        }
+    }
+
+    #[test]
+    fn recent_ids_are_opaque_strings_not_indices_or_paths() {
+        assert_eq!(recent_id(&json!({"id":"A_b-2"})).unwrap(), "A_b-2");
+        for id in [
+            Value::Null,
+            json!(1),
+            json!(""),
+            json!("../x"),
+            json!("a".repeat(65)),
+        ] {
+            assert!(recent_id(&json!({"id":id})).is_err());
+        }
+    }
 
     #[test]
     fn rejects_overflowing_or_incomplete_dimensions() {

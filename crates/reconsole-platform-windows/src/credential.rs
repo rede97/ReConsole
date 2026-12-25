@@ -20,10 +20,10 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TYPE_DISK, FileDispositionInfo,
-    GetDriveTypeW, GetFileType, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-    OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SetFileInformationByHandle,
-    VOLUME_NAME_GUID,
+    FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_TYPE_DISK,
+    FileDispositionInfo, GetDriveTypeW, GetFileType, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    SetFileInformationByHandle, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE};
@@ -73,7 +73,13 @@ impl Drop for Output {
     }
 }
 
-fn open(path: &Path, security: Option<&SECURITY_ATTRIBUTES>) -> io::Result<File> {
+enum Access<'a> {
+    Create(&'a SECURITY_ATTRIBUTES),
+    ReadHost,
+    ReadDevice,
+}
+
+fn open(path: &Path, access: Access<'_>) -> io::Result<File> {
     let path = absolute(path)?;
     let [drive, b':', b'\\', rest @ ..] = path.as_os_str().as_encoded_bytes() else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -90,21 +96,29 @@ fn open(path: &Path, security: Option<&SECURITY_ATTRIBUTES>) -> io::Result<File>
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let (access, share, disposition) = if security.is_some() {
-        (
+    let (access, share, disposition, security) = match access {
+        Access::Create(security) => (
             FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
             0,
             CREATE_NEW,
-        )
-    } else {
-        (FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING)
+            std::ptr::from_ref(security),
+        ),
+        // A concurrent registry sweep may unlink a confirmed-exited host's
+        // capability. The reader still owns the original handle, not its path.
+        Access::ReadHost => (
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            OPEN_EXISTING,
+            null(),
+        ),
+        Access::ReadDevice => (FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, null()),
     };
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
             access,
             share,
-            security.map_or(null(), std::ptr::from_ref),
+            security,
             disposition,
             FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             null_mut(),
@@ -137,7 +151,7 @@ fn regular_file(file: &File) -> io::Result<Metadata> {
 
 fn create(path: &Path) -> io::Result<File> {
     let security = Security::owner_only()?;
-    open(path, Some(&security.attributes()))
+    open(path, Access::Create(&security.attributes()))
 }
 
 fn write(file: &mut File, data: &[u8]) -> io::Result<()> {
@@ -261,13 +275,21 @@ pub fn load_host(path: &Path, context: &[u8]) -> io::Result<Secret> {
 }
 
 pub(super) fn load(path: &Path, context: &[u8], host: bool) -> io::Result<Secret> {
-    let mut file = open(path, None)?;
+    let mut file = open(
+        path,
+        if host {
+            Access::ReadHost
+        } else {
+            Access::ReadDevice
+        },
+    )?;
     let len = regular_file(&file)?.len();
     if !(1..=MAX_BLOB as u64).contains(&len) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut data = vec![0; len as usize];
     file.read_exact(&mut data)?;
+    drop(file);
     let wrapped = host && data.starts_with(LOGON_MAGIC);
     let blob = if wrapped {
         &data[LOGON_MAGIC.len()..]
@@ -302,4 +324,18 @@ pub(super) fn load(path: &Path, context: &[u8], host: bool) -> io::Result<Secret
         }
     }
     Ok(key)
+}
+
+#[test]
+fn collecting_an_exited_host_does_not_race_a_status_reader() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("rc-reader-{}.rckey", std::process::id()));
+    save_host(&path, &generate_key()?, b"test-reader")?;
+    let mut reader = open(&path, Access::ReadHost)?;
+    std::fs::remove_file(&path)?;
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data)?;
+    assert!(!data.is_empty());
+    drop(reader);
+    assert!(!path.try_exists()?);
+    Ok(())
 }

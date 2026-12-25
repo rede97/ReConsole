@@ -13,7 +13,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -86,7 +86,88 @@ fn grid(cols: u16, rows: u16) -> io::Result<Value> {
     Ok(json!({"cols":cols,"rows":rows}))
 }
 
+/// Resolve the current account's home independently of an SSH-supplied HOME.
+pub fn account_home() -> io::Result<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let uid = unsafe { libc::geteuid() };
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: pwd and result point to writable storage and the strings
+        // returned by getpwuid_r remain valid until buf is dropped or resized.
+        let err = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if err == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        if result.is_null() || unsafe { (*result).pw_dir.is_null() } {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "cannot resolve user home directory",
+            ));
+        }
+        let dir = unsafe { CStr::from_ptr((*result).pw_dir) };
+        let path = Path::new(OsStr::from_bytes(dir.to_bytes()));
+        if !path.is_absolute() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        return Ok(path.to_owned());
+    }
+}
+
+/// Create a private account directory, rejecting links and foreign owners.
+pub fn private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let m = path.symlink_metadata()?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "expected a private user-owned directory (0700): {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Persistent state outside the runtime directory containing the PTY sockets.
+pub fn account_directory(service: &str) -> io::Result<PathBuf> {
+    if !reconsole_tty::valid_name(service) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut path = account_home()?.join(".reconsole");
+    private_dir(&path)?;
+    path.push("services");
+    private_dir(&path)?;
+    path.push(format!("service-{}", service.to_ascii_lowercase()));
+    private_dir(&path)?;
+    Ok(path)
+}
+
 impl UnixBackend {
+    pub(crate) fn recent_dir(&self) -> io::Result<PathBuf> {
+        account_directory(self.scope.name())
+    }
+
     /// Open a private namespace without creating a host or listening socket.
     pub fn new(service: &str) -> io::Result<Self> {
         Ok(Self {

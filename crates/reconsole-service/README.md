@@ -4,6 +4,27 @@
 
 Windows 和 Linux 应用包，产物是 **`reconsole.exe`** 或 **`reconsole`**。同一程序既是命令行客户端，也是当前用户的会话管理服务和 SSH 桥接入口。它不注册系统服务，也不持有控制台或 PTY。
 
+## 启动和最近使用
+
+```cmd
+reconsole run -it -w D:/projects -- cmd.exe /d /q
+reconsole run -d --name work -- cmd.exe /d /q
+reconsole run -d --no-recent --history 1MiB -- cmd.exe
+reconsole recent
+reconsole recent run -it ID
+reconsole recent run -d ID
+reconsole recent rm ID
+reconsole recent clear
+```
+
+不指定 `--name` 时，每次启动都是独立会话。用 `ps` 查看服务分配的名称，用 `attach NAME` 接回运行中的会话。按 Ctrl+] 分离不会停止程序；程序退出后服务自动清理未命名会话的注册和凭据。指定 `--name work` 则保留注册，退出后可用 `start work` 重启或 `open work` 重启并接入。
+
+`recent`（等同于 `recent list`）按最近使用顺序列出当前用户在所选服务上成功新建的启动项，包括指定名称的启动。相同的初始绝对工作目录、程序和完整参数只占一项。把上例中的 `ID` 换成列表中的启动项 ID，不是行号或会话名。`recent run` 使用已保存的设置启动新的未命名会话并将原项移到最前，不会接入已有会话。`recent rm` 和 `recent clear` 不影响会话或具名注册。
+
+`--no-recent` 只阻止本次启动写入或更新列表，不删除旧项，不影响 `--history` 控制的终端回滚，也不会隐藏会话元数据中的参数。不要把密钥写进命令行。
+
+可用 `--service` 选择实例，或用 `reconsole --ssh user@host --device phone.rckey recent --json` 查询远端列表。非交互命令支持 `--json`。未命名启动和最近使用命令仅限本机所有者或未限定会话的管理设备。
+
 ## 从一条命令看调用路径
 
 以 `reconsole run -it --name work -- cmd.exe /d /q` 为例：

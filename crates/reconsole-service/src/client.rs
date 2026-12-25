@@ -30,7 +30,7 @@ enum Mode {
 impl Mode {
     fn for_request(request: &Value) -> Self {
         match request["op"].as_str() {
-            Some("attach" | "open" | "run") => Self::Attach,
+            Some("attach" | "open" | "run" | "recent.run") => Self::Attach,
             Some("watch") => Self::Watch,
             _ => Self::Call,
         }
@@ -175,13 +175,14 @@ fn begin(
     }
     let mut response: Value = serde_json::from_slice(&read_frame(&mut reader, MAX_REPLY)?)?;
     if let Some(message) = response["error"].as_str() {
+        let message = message.replace(char::is_control, " ");
         if response["code"] == "session_exited" {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                SessionExited(message.to_owned()),
+                SessionExited(message),
             ));
         }
-        return Err(io::Error::other(message.to_owned()));
+        return Err(io::Error::other(message));
     }
     let Some(result) = response.get_mut("ok") else {
         return Err(io::Error::new(

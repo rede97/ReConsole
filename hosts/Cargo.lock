@@ -387,6 +387,7 @@ name = "reconsole"
 version = "0.1.0"
 dependencies = [
  "close_fds",
+ "getrandom",
  "libc",
  "reconsole-platform-windows",
  "reconsole-tty",

@@ -16,13 +16,37 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Each frame starts with a little-endian `u32` length. Ordinary requests are limited to 64 KiB and replies to 16 MiB. After `run`, `attach` or `open`, output is raw VT. Client input remains framed: decode it with `Input::decode`. An empty input frame detaches; an empty watch frame is a heartbeat.
+Each frame starts with a little-endian `u32` length. Ordinary requests are limited to 64 KiB and replies to 16 MiB. After `run`, `recent.run`, `attach` or `open` succeeds with `{"ok":true}`, output is raw VT. Client input remains framed: decode it with `Input::decode`. An empty input frame detaches; an empty watch frame is a heartbeat.
 
-CLI names and service v1 operations differ. `run -d --name work -- cmd.exe` uses the existing `start` request, which creates a registration and returns session info. `run -it` sends `{"op":"run","name":"work","command":["cmd.exe"],"history":"0"}` and enters the `attach` stream on success. It accepts optional `cwd`, `cols` and `rows`. CLI `start work` sends `{"op":"restart","name":"work"}` to relaunch an exited registration without attaching. `{"op":"open","name":"work"}` relaunches only if exited, then follows the `attach` handshake. All operations that can launch a process require manage access.
+## Launching sessions
+
+CLI `run -d --name work -- cmd.exe` sends `{"op":"start","name":"work","command":["cmd.exe"],"history":"0"}` and gets session info. Use `"op":"run"` for `run -it` to enter the `attach` stream instead. `command` is the program followed by exact string arguments. `history` is a scrollback budget string (for example `"0"` or `"1MiB"`). Supply an existing absolute server directory as `cwd`; absent or null uses the service's working directory. Interactive requests can supply `cols` and `rows` together.
+
+Omit `name` (do not send null) to create a fresh, independently addressable session on every launch. Its generated name is available in session info and `list`. The service removes the registration after confirmed exit. An explicit `name` creates a persistent registration and must be free. CLI `start work` sends `{"op":"restart","name":"work"}` to relaunch an exited registration without attaching. `{"op":"open","name":"work"}` relaunches only if exited, then follows the `attach` handshake.
+
+Device launches require **manage** access. A scoped manager can operate only on its authorized name. Only the local owner and approved **unscoped manage** devices may omit the name on `start` or `run`, or use any `recent.*` operation.
 
 `attach` and `detach` never start a process. Their error response includes `"code":"session_exited"` on confirmed exit; do not infer exit from a broken connection.
 
 For remote use, authenticate the SSH host and account first. Use the fixed `reconsole bridge SERVICE` command (`reconsole.exe` on Windows) with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
+
+## Recent launches
+
+Successful new `start` and `run` requests, including named ones, are remembered per user and service. Pass the optional boolean `"remember":false` (CLI `--no-recent`) to skip this update. This does not hide live session metadata, disable named restart or change scrollback. Avoid secrets in arguments. Failed launches do not add entries, and upgrading does not import existing registrations.
+
+Send no session `name` on these requests. An `id` is an opaque string of 1–64 ASCII letters, digits, hyphens or underscores, not a list position. Use the exact ID returned by `recent.list`.
+
+| Request | `ok` payload |
+| --- | --- |
+| `{"op":"recent.list"}` | Newest first, e.g. `[{"id":"A_b-2","cwd":"/srv/app","command":["tool","two words",""],"history":1048576,"last_used_ms":1767225600000}]` |
+| `{"op":"recent.start","id":"A_b-2"}` | New detached session info |
+| `{"op":"recent.run","id":"A_b-2","cols":100,"rows":30}` | `true`, then the `attach` stream; omit both dimensions for the default grid |
+| `{"op":"recent.remove","id":"A_b-2"}` | `true` or a not-found error for a missing entry |
+| `{"op":"recent.clear"}` | `true` |
+
+One entry represents the initial absolute directory and exact program/argument array, regardless of session name or number of instances. `history` in the response is the scrollback budget in bytes; `last_used_ms` is Unix time in milliseconds. Replay starts a **new unnamed session**, never attaches to an existing one, and moves the same ID to the front on success. Removing or clearing entries never stops sessions or deletes named registrations.
+
+`info` and `list` include `auto_remove` (generated instance) and `remember` (launch history policy). Clearing the recent list does not change either flag. A legacy registration defaults to false for both.
 
 ## Directory picker
 
