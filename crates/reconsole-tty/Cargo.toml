@@ -16,7 +16,7 @@ categories = ["command-line-interface", "encoding"]
 unix = ["dep:nix"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-nix = { version = "0.31", features = ["socket", "user"], optional = true }
+nix = { version = "0.31", features = ["poll", "socket", "user"], optional = true }
 
 [dependencies]
 getrandom = "0.4"

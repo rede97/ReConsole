@@ -2,10 +2,13 @@
 //! Available with the `unix` feature. Both ends must use the same runtime
 //! directory, independent of the hosted program's working directory.
 use crate::valid_name;
-use nix::sys::socket::{getsockopt, sockopt};
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::socket::{MsgFlags, getsockopt, recv, send, sockopt};
 use nix::unistd::{geteuid, getuid};
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -171,8 +174,8 @@ pub struct Timed<'a> {
 }
 
 impl<'a> Timed<'a> {
-    /// Start a budget on a blocking stream. Each operation sets the socket's
-    /// corresponding timeout to the remaining budget.
+    /// Start one budget for a blocking or nonblocking stream. Neither the
+    /// socket timeouts nor the blocking mode of other descriptors are changed.
     pub fn new(stream: &'a UnixStream, timeout: Duration) -> Self {
         Self {
             stream,
@@ -191,29 +194,82 @@ impl<'a> Timed<'a> {
             .filter(|d| !d.is_zero())
             .ok_or_else(|| ErrorKind::TimedOut.into())
     }
-}
 
-fn timeout(e: io::Error) -> io::Error {
-    if e.kind() == ErrorKind::WouldBlock {
-        ErrorKind::TimedOut.into()
-    } else {
-        e
+    // BSD accept can inherit O_NONBLOCK, and Darwin rejects setsockopt after
+    // peer shutdown even when a final reply is buffered. Attempt I/O first;
+    // only wait for readiness if the operation would actually block.
+    fn transfer(
+        &self,
+        events: PollFlags,
+        mut operation: impl FnMut(RawFd) -> nix::Result<usize>,
+    ) -> io::Result<usize> {
+        let fd = self.stream.as_fd();
+        loop {
+            self.remaining()?;
+            match operation(fd.as_raw_fd()) {
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => {}
+                result => return Ok(result?),
+            }
+            let millis = self.remaining()?.as_nanos().div_ceil(1_000_000);
+            let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX);
+            // On hangup the next recv drains remaining bytes or returns EOF.
+            match poll(&mut [PollFd::new(fd, events)], timeout) {
+                Ok(_) | Err(Errno::EINTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }
 
 impl Read for Timed<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(buf).map_err(timeout)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.transfer(PollFlags::POLLIN, |fd| {
+            recv(fd, buf, MsgFlags::MSG_DONTWAIT)
+        })
     }
 }
 
 impl Write for Timed<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(buf).map_err(timeout)
+        // nix exposes the MSG_NOSIGNAL constant on Linux but not Darwin.
+        let flags = MsgFlags::MSG_DONTWAIT | MsgFlags::from_bits_retain(nix::libc::MSG_NOSIGNAL);
+        self.transfer(PollFlags::POLLOUT, |fd| send(fd, buf, flags))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_reply_survives_peer_close_then_reports_eof() -> io::Result<()> {
+        let (reader, mut writer) = UnixStream::pair()?;
+        writer.write_all(b"done")?;
+        drop(writer);
+        let mut stream = Timed::new(&reader, TIMEOUT);
+        let mut reply = [0; 4];
+        stream.read_exact(&mut reply)?;
+        assert_eq!(&reply, b"done");
+        assert_eq!(stream.read(&mut reply)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nonblocking_stream_waits_until_the_original_deadline() -> io::Result<()> {
+        let (reader, _writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let mut stream = Timed::new(&reader, Duration::from_millis(20));
+        let error = stream.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(Instant::now() >= stream.deadline);
+        assert_eq!(reader.read_timeout()?, None);
+        Ok(())
     }
 }

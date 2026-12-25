@@ -44,7 +44,7 @@ jobs:
           cargo build --release --locked -p reconsole-service -p reconsole-launcher
       - name: Test SDK, service, launcher and protocols
         run: cargo test --release --locked -p reconsole -p reconsole-tty -p reconsole-service -p reconsole-launcher -p reconsole-protocol
-      - name: Verify older v1 sessions against the pinned release
+      - name: Build the pinned v0.1.0 host and verify older sessions
         run: |
           bash packaging/windows/legacy-host.sh ${{ matrix.arch }}
           export RECONSOLE_TEST_HOST="$GITHUB_WORKSPACE/target/legacy-host/OpenConsole.exe"
