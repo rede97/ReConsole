@@ -222,6 +222,10 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     let mut tty = first.attach()?;
     interact(&mut tty)?;
     tty.write_all(b"exit\r")?;
+    // A successful write does not mean the host has consumed the command.
+    // Wait for the shell to close its stream before testing registry cleanup.
+    let mut buf = [0; 4096];
+    while tty.read(&mut buf, 5000)? != 0 {}
     drop(tty);
     for session in [&second, &private, &different, &replay, &from_profile] {
         session.terminate()?;

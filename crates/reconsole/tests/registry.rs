@@ -4,17 +4,18 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn isolated_runtime() -> io::Result<Runtime> {
+fn isolated_runtime(case: &str) -> io::Result<Runtime> {
+    // Parallel tests share a PID and can start in the same clock tick.
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    Runtime::open(&format!("test-{}-{nonce:x}", std::process::id()))
+    Runtime::open(&format!("test-{case}-{}-{nonce:x}", std::process::id()))
 }
 
 #[test]
 fn rejects_unsafe_names_and_launch_options_before_registration() -> io::Result<()> {
-    let runtime = isolated_runtime()?;
+    let runtime = isolated_runtime("invalid")?;
     for name in [
         "",
         "../other",
@@ -65,7 +66,7 @@ fn rejects_unsafe_names_and_launch_options_before_registration() -> io::Result<(
 
 #[test]
 fn missing_credentials_and_corrupt_metadata_are_not_vacant_names() -> io::Result<()> {
-    let runtime = isolated_runtime()?;
+    let runtime = isolated_runtime("corrupt")?;
     let broken = runtime.directory().join("session-broken.json");
     let missing = runtime.directory().join("session-missing.json");
     fs::write(&broken, b"{")?;
