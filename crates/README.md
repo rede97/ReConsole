@@ -1,6 +1,6 @@
 # ReConsole 项目导览
 
-[项目首页](../README.md) · [构建与部署](../README.md#从源码构建) · [架构与安全](../docs/architecture.md) · [独立宿主](../hosts/)
+[项目首页](../README.zh-CN.md) · [构建](../docs/building.md) · [部署](../docs/guide.zh-CN.md#安装与卸载) · [架构与安全](../docs/architecture.md) · [独立宿主](../hosts/)
 
 **给应用加一个可重连的终端，从 [`reconsole`](reconsole/) 开始。** 只有需要管理服务的客户端才需要理解服务协议；只有实现本机终端适配器或宿主时，才需要直接使用 `reconsole-tty`。
 

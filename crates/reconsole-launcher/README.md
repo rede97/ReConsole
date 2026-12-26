@@ -1,6 +1,6 @@
 # reconsole-launcher
 
-[项目导览](../README.md) · [安装与卸载](../../README.md#安装与卸载) · [SSH 按需启动](../../docs/architecture.md#ssh-按需启动)
+[项目导览](../README.md) · [安装与卸载](../../docs/guide.zh-CN.md#安装与卸载) · [SSH 按需启动](../../docs/architecture.md#ssh-按需启动)
 
 Windows 无窗口启动器。Cargo 包名是 `reconsole-launcher`，安装后的程序名是 **`luncher.exe`**，避免输入 `reconsole` 时出现多个补全候选。它在桌面登录时启动管理器，确认就绪后退出。它不创建终端会话，也不持有宿主密钥。
 

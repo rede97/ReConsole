@@ -54,7 +54,7 @@ src=$work/payload
 mkdir -p "$src/assets"
 cp assets/banner.png "$src/assets/"
 release=${RELEASE_DIR:-target/release}
-cp "$release/reconsole.exe" "$release/luncher.exe" README.md "$src/"
+cp "$release/reconsole.exe" "$release/luncher.exe" README.md README.zh-CN.md "$src/"
 check_pe "$src/reconsole.exe" "$machine"
 check_pe "$src/luncher.exe" "$machine"
 
@@ -66,7 +66,7 @@ check_pe "$src/OpenConsole.exe" "$machine"
 zip=reconsole-windows-$arch.zip
 setup=reconsole-setup-$arch.exe
 "$bsdtar" -a -cf "$work/$zip" -C "$src" \
-    reconsole.exe luncher.exe OpenConsole.exe README.md assets/banner.png LICENSE-Microsoft-Terminal
+    reconsole.exe luncher.exe OpenConsole.exe README.md README.zh-CN.md assets/banner.png LICENSE-Microsoft-Terminal
 MSYS2_ARG_CONV_EXCL='*' "$ISCC" \
     "/DArch=$arch" "/DVersion=$version" "/DSourceDir=$(cygpath -aw "$src")" \
     "/O$(cygpath -aw "$work")" packaging/windows/setup.iss

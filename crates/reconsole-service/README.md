@@ -1,8 +1,8 @@
 # reconsole-service
 
-[项目导览](../README.md) · [会话命令](../../README.md#会话管理) · [远程接入](../../README.md#远程接入)
+[项目导览](../README.md) · [会话命令](../../docs/guide.zh-CN.md#会话管理) · [远程接入](../../docs/guide.zh-CN.md#远程接入)
 
-Windows 和 Linux 应用包，产物是 **`reconsole.exe`** 或 **`reconsole`**。同一程序既是命令行客户端，也是当前用户的会话管理服务和 SSH 桥接入口。它不注册系统服务，也不持有控制台或 PTY。
+Windows 和 Linux 应用包，产物是 **`reconsole.exe`** 或 **`reconsole`**。同一程序提供命令行客户端、用户级会话管理器和 SSH 桥接入口。每个会话由独立进程持有控制台或 PTY。Linux 的 `single-binary` 构建由同一可执行文件启动这些宿主进程。
 
 ## 启动和最近使用
 
@@ -79,4 +79,4 @@ cargo build --release --locked -p reconsole-service
 cargo test --release --locked -p reconsole-service
 ```
 
-运行本机会话前，将 [Windows](../../hosts/reconsole-tty-windows/README.md) 或 [Linux](../../hosts/reconsole-tty-unix/README.md) 宿主放到 `target/release/`。只作为 SSH 客户端时，本机不需要宿主。
+默认构建需将 [Windows](../../hosts/reconsole-tty-windows/README.md) 或 [Linux](../../hosts/reconsole-tty-unix/README.md) 宿主放到 `target/release/`。只作为 SSH 客户端时，本机不需要宿主。Linux 还可选择[单文件构建](../../docs/building.md#linux)，不需要另放 `reconsole-pty`。

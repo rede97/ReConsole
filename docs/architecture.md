@@ -1,6 +1,6 @@
 # ReConsole 架构与安全设计
 
-ReConsole 的目标是让前端可以退出，而原来的控制台应用继续工作。判断重连成功的依据是同一个 Shell / Agent 仍在运行、可继续输入，并能从一致的屏幕状态切换到实时输出。重启命令再显示旧日志不算重连。
+ReConsole 将终端会话的生命周期与客户端分开。重连的依据是原来的应用进程仍在运行，能继续处理输入。Windows 可读回当前屏幕，Linux 接回实时 PTY 字节流。重新执行命令再显示旧日志不算重连。
 
 ## 1. 设计动机与项目边界
 
@@ -20,11 +20,11 @@ Windows 上，分离的是宿主与前端的生命周期，不是把同一份屏
 
 另一次预研中，使用 `alacritty_terminal` 的早期 `reconsole-view` 在 1350 × 810 的窗口接入一个刚启动的 `omp` 会话，三轮测得客户端私有提交中位数约 14.7 MiB，工作集约 28.2 MiB。两次测量的窗口、负载、运行时长和内存口径不同，不能据此计算节省比例或断言存在泄漏。选择分离架构的理由是无人查看时根本不必保留窗口，而非某个框架在一次测试中胜出。
 
-图形客户端已独立为 [ConView](https://github.com/rede97/conview)，采用 GPL-3.0-or-later。它在自己的窗口进程中使用 Winc 终端库和 CPUI，关闭窗口即释放显示状态，重连仍以宿主快照为准。ReConsole 不编译或链接图形客户端，服务、协议和单会话宿主的许可不因此改变。
+[TerraTerm](https://github.com/rede97/TerraTerm) 是独立的桌面客户端，负责窗口、标签、终端渲染和服务配置。ReConsole 不编译或链接图形客户端。窗口进程退出后可以释放显示资源，宿主进程继续运行。
 
 ### 当前实现与规划
 
-ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普通用户运行的服务进程。Windows 的单会话运行环境由独立的 [openconsole-rs](https://github.com/rede97/openconsole-rs) 提供。它不依赖 ReConsole 才能保活，也不需要 ReConsole 为它维护第二份终端状态。ConView 直接创建的本地会话不自动接入服务注册表。
+Windows 和 Linux 使用相同的用户级会话管理模型。`reconsole` 按调用方式作为管理器、CLI 或 SSH 桥接运行。Windows 使用基于 [openconsole-rs](https://github.com/rede97/openconsole-rs) 的持久控制台宿主，Linux 使用独立的 PTY 宿主进程。管理器负责发现会话和授权，宿主不依赖管理器常驻。
 
 ### 设计原则：会话是资源，布局属于客户端
 
@@ -122,6 +122,14 @@ flowchart LR
 
 ## 3. 用户级服务与 SSH 接入
 
+### 每个账户、每个实例名一个管理器
+
+服务名按 ASCII 小写规范化，默认是 `default`。Windows 以用户令牌解析配置文件目录，Linux 按 UID 从系统账户数据库解析主目录。在两端，管理器都对该目录下的 `.reconsole/services/service-<name>/manager.lock` 持有操作系统排他锁。实例名不同可并行；一个管理器可同时服务多个客户端、管理多个独立终端。
+
+普通启动和 SSH 按需启动都在监听之前取得锁，直到管理器退出。查询现有端点只用于提前报告状态，不作为并发互斥手段。临时目录和运行时套接字路径可能因登录环境不同而变化，所以锁不放在 `%TEMP%`、`$TMPDIR` 或 `$XDG_RUNTIME_DIR`。进程退出后系统释放锁，文件可以保留；不要用文件是否存在判断服务状态，也不要删除持锁中的文件。
+
+### Windows 登录启动
+
 独立的 `reconsole-launcher` 包生成 `luncher.exe`。它负责当前用户的登录配置、一次性无窗口启动和 SSH 按需启动设置。安装程序只通过这个工具管理默认实例。手动执行 `reconsole service start` 或 `service run` 不需要启动器。启动器按绝对路径调用同目录的 `reconsole.exe` 查询和停止服务，不新增管道身份，不接触会话密钥、终端数据或设备授权。
 
 桌面版通过 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 运行 `luncher.exe --service NAME logon`，无需管理员权限或账户密码。启动器确认注册仍启用后，通过无窗口的 `reconsole.exe service start` 启动独立管理器，收到就绪结果后退出。启动器只管理与本安装目录和实例精确匹配的值，不改写 Windows [任务管理器的启动应用](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows)开关。旧版安装包升级时由校验过的旧工具核对并删除原计划任务。安装程序发现仍在使用中的宿主会拒绝替换或删除。
@@ -162,7 +170,7 @@ flowchart LR
 
 ### Linux 用户服务部署设计
 
-1. **部署**：[按架构选择发行文件](../README.md#linux)，核对 `SHA256SUMS`。单文件版可在私有目录重命名为 `reconsole`，`chmod +x reconsole` 后用 `./reconsole service start` 手动启动，不需要安装脚本。完整包的 Bash 脚本将管理器和配套宿主放到 `~/.local/lib/reconsole/releases/`，切换 `current`，入口为 `~/.local/bin/reconsole`。安装器仅管理当前账户的默认实例，不使用 `sudo`，不修改系统 SSH 配置。两种版本并行时使用不同目录和 `--service` 名称。
+1. **部署**：[按架构选择发行文件](guide.zh-CN.md#linux)，核对 `SHA256SUMS`。单文件版可在私有目录重命名为 `reconsole`，`chmod +x reconsole` 后用 `./reconsole service start` 手动启动，不需要安装脚本。完整包的 Bash 脚本将管理器和配套宿主放到 `~/.local/lib/reconsole/releases/`，切换 `current`，入口为 `~/.local/bin/reconsole`。安装器仅管理当前账户的默认实例，不使用 `sudo`，不修改系统 SSH 配置。两种版本并行时使用不同目录和 `--service` 名称。
 2. **身份与状态**：管理器拒绝 root 和变更身份运行。持久授权和实例锁存放在登录账户的 `~/.reconsole/services/service-<name>/`。套接字 `manager.sock`、宿主凭据及会话注册在 `$XDG_RUNTIME_DIR/reconsole/<name>/`。未设置时优先选已有的 `/run/user/<uid>`，否则回退 `/tmp/reconsole-<uid>/<name>/`。运行目录必须私有且跨重启保持一致。双端验证内核 UID、PID、程序文件和实例名；桥接入口与所有者入口区分，远程数据不能指定入口。
 3. **生命周期**：用户单元 `reconsole@default.service` 运行前台管理器，异常退出时由 systemd 恢复。由该单元或按需服务启动的每个宿主经 `systemd-run --user --scope` 移入独立作用域后原位执行，保留启动握手的 PID、工作目录和描述符。创建作用域失败时不降级。`setsid()` 只能脱离控制终端，不能脱离服务的 cgroup。
 4. **无人登录**：默认跟随用户登录。需要开机启动且注销后继续运行时，由用户或管理员按系统策略显式启用 [`loginctl enable-linger`](https://man7.org/linux/man-pages/man1/loginctl.1.html)。它影响该账户的全部用户服务，安装和卸载都不会更改。无 systemd 用户管理器时可便携安装，不承诺注销保活。

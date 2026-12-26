@@ -49,7 +49,7 @@ done
 archive=$work/reconsole-linux-$arch.tar
 options=(--owner=0 --group=0 --numeric-owner)
 tar "${options[@]}" --mode=0755 -cf "$archive" -C "$work" reconsole reconsole-pty install.sh uninstall.sh
-tar "${options[@]}" --mode=0644 -rf "$archive" README.md assets/banner.png LICENSE-MIT LICENSE-APACHE \
+tar "${options[@]}" --mode=0644 -rf "$archive" README.md README.zh-CN.md assets/banner.png LICENSE-MIT LICENSE-APACHE \
     -C "$work" install-common.sh reconsole@.service
 xz "$archive"
 mv -f -- "$archive.xz" target/dist/

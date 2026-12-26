@@ -76,6 +76,7 @@ Source: "{#SourceDir}\reconsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\luncher.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\assets\banner.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE-Microsoft-Terminal"; DestDir: "{app}"; Flags: ignoreversion
 
