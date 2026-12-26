@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 
+/// How the host handles keyboard input when VT processing is off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Input {
     /// Forward keystrokes immediately.
@@ -12,15 +13,21 @@ pub enum Input {
     Line,
 }
 
+/// Bytes sent for Enter or a pasted line ending in text mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Enter {
+    /// Carriage return (`\r`).
     Cr,
+    /// Line feed (`\n`).
     Lf,
+    /// Carriage return followed by line feed (`\r\n`).
     CrLf,
 }
 
+/// How to display line endings received from the device in text mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Newline {
+    /// Preserve the device's line endings.
     Keep,
     /// Insert CR before a lone LF, leaving CRLF intact.
     CrInLf,
@@ -41,6 +48,7 @@ pub enum Newline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "WireMode", into = "WireMode")]
 pub struct Mode {
+    /// Local editing and echo policy for text input.
     pub input: Input,
     /// Device terminator for Enter and each pasted line ending.
     pub enter: Enter,
@@ -51,18 +59,21 @@ pub struct Mode {
 }
 
 impl Mode {
+    /// Interactive VT terminal, suitable for shells and bootloaders.
     pub const TERM: Self = Self {
         input: Input::Direct,
         enter: Enter::Cr,
         newline: Newline::Keep,
         vt: true,
     };
+    /// Forward input directly and display lone LF as CRLF for line-oriented logs.
     pub const LOG: Self = Self {
         input: Input::Direct,
         enter: Enter::Cr,
         newline: Newline::CrInLf,
         vt: false,
     };
+    /// Edit and echo commands locally, then send each line terminated by CRLF.
     pub const AT: Self = Self {
         input: Input::Line,
         enter: Enter::CrLf,
@@ -150,8 +161,10 @@ impl From<WireMode> for Mode {
     }
 }
 
+/// Flow control applied by the serial driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Flow {
+    /// Transmit without hardware or software flow control.
     None,
     /// Driver-managed RTS/CTS.
     Hardware,
@@ -159,22 +172,34 @@ pub enum Flow {
     Software,
 }
 
+/// Parity bit used in each serial frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Parity {
+    /// No parity bit.
     None,
+    /// Make the total number of set bits odd.
     Odd,
+    /// Make the total number of set bits even.
     Even,
 }
 
+/// Serial device, framing and terminal behavior for a single session.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// Windows COM port name, for example `COM4`.
     pub port: String,
+    /// Positive baud rate supported by the device.
     pub baud: u32,
+    /// VT or text-mode input and display rules.
     pub mode: Mode,
+    /// Driver-level flow control.
     pub flow: Flow,
+    /// Number of data bits per frame, from 5 through 8.
     pub bits: u8,
+    /// Parity selection for the link.
     pub parity: Parity,
+    /// One or two stop bits. Two stop bits require at least six data bits.
     pub stops: u8,
 }
 

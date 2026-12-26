@@ -420,7 +420,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "reconsole"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "close_fds",
  "getrandom",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reconsole-platform-windows",
  "reconsole-protocol",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-platform-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom",
  "reconsole-protocol",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "close_fds",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-tty"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom",
  "hmac",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-tty-unix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom",
  "libc",

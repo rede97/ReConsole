@@ -11,7 +11,7 @@ members = [
 exclude = ["hosts"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -19,10 +19,10 @@ repository = "https://github.com/rede97/ReConsole"
 include = ["Cargo.toml", "README.md", "src/**", "tests/**"]
 
 [workspace.dependencies]
-reconsole = { path = "crates/reconsole", version = "0.1.0" }
-reconsole-tty = { path = "crates/reconsole-tty", version = "0.1.0" }
-reconsole-protocol = { path = "crates/reconsole-protocol", version = "0.1.0" }
-reconsole-platform-windows = { path = "crates/reconsole-platform-windows", version = "0.1.0" }
+reconsole = { path = "crates/reconsole", version = "0.2.0" }
+reconsole-tty = { path = "crates/reconsole-tty", version = "0.2.0" }
+reconsole-protocol = { path = "crates/reconsole-protocol", version = "0.2.0" }
+reconsole-platform-windows = { path = "crates/reconsole-platform-windows", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = "0.61.2"
