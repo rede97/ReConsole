@@ -39,8 +39,11 @@
 compile_error!("reconsole requires Windows, Linux or macOS");
 
 mod backend;
+mod catalog;
+mod profile;
 mod recent;
 mod registry;
+pub mod serial;
 mod view;
 #[cfg(windows)]
 pub mod windows;
@@ -48,6 +51,7 @@ pub mod windows;
 use backend::Backend;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use backend::unix;
+pub use profile::Profile;
 pub use recent::LaunchInfo;
 use recent::Recent;
 pub use reconsole_tty::{

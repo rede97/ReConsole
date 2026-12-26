@@ -149,6 +149,21 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].cwd, cwd);
     let id = &recent[0].id;
+    let profile = reconsole::Profile {
+        name: "Current Shell".into(),
+        command: recent[0].command.clone(),
+    };
+    runtime.create_profile(&profile)?;
+    let from_profile = runtime.launch_profile("current shell", Some(&cwd), 0)?;
+    assert_eq!(from_profile.info()?.command, profile.command);
+    assert_eq!(from_profile.info()?.cwd.as_ref(), Some(&cwd));
+    let mut changed = profile.clone();
+    changed.command[0] = "reconsole-profile-missing-program".into();
+    runtime.update_profile(&profile, &changed)?;
+    runtime.remove_profile(&changed)?;
+    let after_profile = runtime.recent()?;
+    assert_eq!(after_profile.len(), 1);
+    assert_eq!(after_profile[0].id, *id);
     assert!(
         runtime
             .launch()
@@ -158,7 +173,7 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     let after_failure = runtime.recent()?;
     assert_eq!(after_failure.len(), 1);
     assert_eq!(&after_failure[0].id, id);
-    assert_eq!(after_failure[0].last_used_ms, recent[0].last_used_ms);
+    assert_eq!(after_failure[0].last_used_ms, after_profile[0].last_used_ms);
 
     let private = runtime.launch().remember(false).start(SHELL.0, SHELL.1)?;
     assert_eq!(runtime.recent()?.len(), 1);
@@ -170,9 +185,23 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     assert_eq!(replay.info()?.cwd.as_ref(), Some(&cwd));
     assert_eq!(replay.info()?.command, first.info()?.command);
     assert_eq!(runtime.recent()?[0].id, *id);
-    assert_eq!(runtime.sessions()?.len(), 5);
+    assert_eq!(runtime.sessions()?.len(), 6);
 
     let mut tty = first.attach()?;
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            first.serial_settings().unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            first
+                .configure_serial(&reconsole::serial::Settings::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
     interact(&mut tty)?;
     first.detach()?;
     drop(tty);
@@ -190,7 +219,7 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     interact(&mut tty)?;
     tty.write_all(b"exit\r")?;
     drop(tty);
-    for session in [&second, &private, &different, &replay] {
+    for session in [&second, &private, &different, &replay, &from_profile] {
         session.terminate()?;
     }
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -203,7 +232,7 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    for session in [first, second, private, different, replay] {
+    for session in [first, second, private, different, replay, from_profile] {
         assert!(
             !runtime
                 .directory()

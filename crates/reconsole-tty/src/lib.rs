@@ -35,6 +35,7 @@ mod export;
 mod history;
 mod model;
 mod output;
+pub mod serial;
 #[cfg(test)]
 mod tests;
 #[cfg(all(feature = "unix", any(target_os = "linux", target_os = "macos")))]

@@ -39,6 +39,12 @@ The Windows and Unix implementations live in the separate [hosts workspace](http
 
 The proof authenticates possession of the local key, not subsequent traffic. Never expose this protocol on a network. The [service protocol](https://docs.rs/reconsole-protocol) uses different framing and credentials.
 
+### Windows serial extension
+
+A key-authenticated serial host additionally returns `serial` in `session.info`, containing the current `serial::Settings`. Use `session.configure_serial` with the complete settings object as `params` and the same port. A successful reply is `true`; an unsupported host returns `-32601`, invalid settings `-32602`, and an unsuccessful driver change `-32006`. This is a control operation, never terminal input. Ordinary hosts do not advertise `serial`.
+
+`mode` may be `"Terminal"`, `"Log"`, `"At"` or a complete text-mode object, e.g. `{"input":"Line","enter":"Cr","newline":"CrInLf","vt":false}`. Legacy objects with `vt:true` are read and reported as `"Terminal"`. In VT mode input, Enter and output belong to the native terminal; there is no text conversion or local echo. A mode-only update does not touch the physical link. The interactive stream, snapshot and history contracts are unchanged.
+
 ## Viewer output
 
 `SessionBackend::attach` stays raw in both directions. `attach_view` returns a stream and its `Capabilities`. At the wire level request `session.attach` with `{"cols":100,"rows":30,"scrollback":1,"activity":1}`. The grid and each extension are independently optional. Pass the verified result to `Capabilities::negotiate`. An old host may confirm neither extension, and a host without history may confirm only `activity: 1`. Never infer framing from VT contents.

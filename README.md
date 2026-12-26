@@ -85,6 +85,26 @@ reconsole recent clear
 - **隐私**：`--no-recent` 不写入或更新最近启动，不影响会话注册，也不删除已有历史。历史不保存环境变量、宿主密钥或终端输出，**但会保存命令参数，不要把密码或令牌放在命令行里**。`--history` 只控制输出回滚，与启动历史无关。
 - **远程**：`reconsole --ssh user@server --device phone.rckey recent --json` 读取远端服务的列表。其他 `recent` 命令可使用相同连接参数。未命名启动和历史操作仅允许本机所有者和未限定会话的管理设备。客户端无需维护副本。
 
+### 共享启动配置
+
+把常用程序和参数保存为配置，每次启动时再选择目录。Windows 串口配置保存波特率、帧格式、流控和模式，不绑定 COM 号。配置由主机按账户和服务实例保存，在 SDK 与命令行间共享，仅限本机所有者和未限定会话的管理设备访问。
+
+```sh
+reconsole profile add Work -- cmd.exe /d /q
+reconsole profile run -it Work -w D:/projects
+reconsole profile add Board --serial --baud 115200 --mode term --flow none
+reconsole profile add Sensor --serial --mode log --input echo --enter lf --newline crlf --vt off
+reconsole profile run -d Board --port COM5
+reconsole profile
+reconsole profile update Work -- cmd.exe /d
+reconsole profile rename Work Shell
+reconsole profile rm Shell
+```
+
+`term`、`log`、`at` 是串口预设。启用 VT 时由终端处理按键、回车和输出，保留原始 CR、LF 和控制序列。关闭 VT 后使用纯文本，才可分别设置输入方式、回车和输出换行。两者都可回看历史和重新接入。
+
+`profile run` 每次新建独立实例。最近启动只保存展开后的程序与初始目录，或设备名与完整串口参数，不保存配置别名。重命名、修改或删除配置不影响历史重放，也不改变运行中的会话。配置名不区分大小写，不能覆盖同名配置。不要在参数中保存凭据。详见[命令行选项](crates/reconsole-service/README.md#共享启动配置)。
+
 ### 保留可重启的具名会话
 
 指定 `--name work` 时，即使程序退出，也会保留原启动定义，适合固定工作区和脚本。新建具名会话默认也会更新最近启动；`--no-recent` 的选择随该定义保留。旧注册继续作为具名会话使用，不自动导入历史。`recent rm` 和 `forget` 分别操作历史和具名注册，互不替代。

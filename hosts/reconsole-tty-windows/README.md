@@ -20,6 +20,16 @@ cargo --config "$OPENCONSOLE_CORE_CONFIG" test --release --locked --manifest-pat
 
 Use `arm64` with the native ARM64 toolchain. The local host ZIP includes the Microsoft Terminal license. Windows releases contain the installer and complete portable ZIP, not a separate host archive. The Core SDK is a compiler-specific build input, not an application runtime dependency.
 
+## Serial deployment
+
+Deploy the same release `OpenConsole.exe` for shells and `Runtime::launch_serial`. The serial client is built into that image; no `terraterm-serial.exe`, service or external driver library is needed. SDK launches use a detached host, with a native console for the client. Keep the previous compatible host available for existing sessions during upgrades; older hosts cannot launch or reconfigure serial sessions.
+
+From the ReConsole root, exercise native serial reconnect and replay with an unused COM65535 (no serial hardware needed):
+
+```sh
+RECONSOLE_TEST_HOST="$PWD/hosts/target/release/OpenConsole.exe" cargo test --release --locked -p reconsole --test serial -- --ignored
+```
+
 ## Run
 
 Place the SDK client and host in the same trusted directory. From that directory use `reconsole direct start shell --history 1MiB --key-file shell.rckey -- cmd.exe /d /q`, then `reconsole direct attach shell --key-file shell.rckey`. `Ctrl+]` detaches. `reconsole direct kill shell --key-file shell.rckey` terminates the hosted console. Direct sessions do not create service registrations.

@@ -16,7 +16,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Each frame starts with a little-endian `u32` length. Ordinary requests are limited to 64 KiB and replies to 16 MiB. After `run`, `recent.run`, `attach` or `open` succeeds with `{"ok":true}`, output is raw VT. Client input remains framed: decode it with `Input::decode`. An empty input frame detaches; an empty watch frame is a heartbeat.
+Each frame starts with a little-endian `u32` length. Ordinary requests are limited to 64 KiB and replies to 16 MiB. After `run`, `recent.run`, `profile.run`, `attach` or `open` succeeds with `{"ok":true}`, output is raw VT. Client input remains framed: decode it with `Input::decode`. An empty input frame detaches; an empty watch frame is a heartbeat.
 
 ## Launching sessions
 
@@ -29,6 +29,23 @@ Device launches require **manage** access. A scoped manager can operate only on 
 `attach` and `detach` never start a process. Their error response includes `"code":"session_exited"` on confirmed exit; do not infer exit from a broken connection.
 
 For remote use, authenticate the SSH host and account first. Use the fixed `reconsole bridge SERVICE` command (`reconsole.exe` on Windows) with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
+
+## Shared profiles
+
+`profile.*` requires the local owner or an **unscoped manage** device. Omit the top-level session `name`. Each profile is `{"name":"Work","command":["tool","two words",""]}`. An alias is case-insensitive, 1–64 characters without controls or surrounding whitespace. Directory, device and history budget are selected at launch, not stored in the template. Do not store credentials. Each serialized profile may occupy up to 30 KiB; the catalog is limited to 8 MiB.
+
+| Request | `ok` payload |
+| --- | --- |
+| `{"op":"profile.list"}` | Current profiles in creation order |
+| `{"op":"profile.create","profile":{"name":"Work","command":["tool"]}}` | `true`; existing names conflict |
+| `{"op":"profile.update","old":{"name":"Work","command":["tool"]},"profile":{"name":"Dev","command":["tool","-i"]}}` | `true`; `old` must match exactly |
+| `{"op":"profile.remove","old":{"name":"Dev","command":["tool","-i"]}}` | `true`; rejects a stale snapshot |
+| `{"op":"profile.start","alias":"Work","cwd":"/srv/app","history":"0"}` | New detached session info |
+| `{"op":"profile.run","alias":"Board","port":"COM5","history":"1MiB","cols":100,"rows":30}` | `true`, then the `attach` stream |
+
+For Windows serial, `command` is `["reconsole:serial-profile:v1","{\"baud\":115200,\"mode\":\"Terminal\",\"flow\":\"None\",\"bits\":8,\"parity\":\"None\",\"stops\":1}"]` (SDK `serial::profile_command`). Select the host COM port using `port` instead of `cwd`. For a shell, absent or null `cwd` uses the service's working directory. Launches expand the current template into the ordinary generated-session and recent-history flow. Changing or deleting a profile never changes old replay commands.
+
+Serial `mode` is either a classic preset (`"Terminal"`, `"Log"`, `"At"`) or a custom text object such as `{"input":"Echo","enter":"Lf","newline":"CrInLf","vt":false}`. All four fields are required for custom modes. `input` accepts `Direct`, `Echo`, `Line`; `enter` accepts `Cr`, `Lf`, `CrLf`; `newline` accepts `Keep`, `CrInLf`, `LfInCr`, `CrLf`, `Lf`, `Cr`, `Strip`. The SDK encodes exact presets with the original strings. Legacy objects with `vt:true` always mean `"Terminal"`: VT owns both directions, so text options do not affect the session or create separate history entries.
 
 ## Recent launches
 

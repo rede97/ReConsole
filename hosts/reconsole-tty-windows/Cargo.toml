@@ -14,6 +14,11 @@ bench = false
 reconsole-tty.workspace = true
 reconsole-platform-windows.workspace = true
 serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Devices_Communication",
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
 
 [dev-dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }

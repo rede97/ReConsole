@@ -24,6 +24,52 @@ Use `runtime.launch().cwd(dir).start(program, args)?` for an ordinary tab. Every
 
 Both generated and explicitly named launches are remembered by default. Use `.remember(false)` to opt out, including on future restarts of that named registration. This does not suppress live registration metadata. Do not put secrets in arguments. No environment, host credentials or terminal output is saved in this list.
 
+## Shared launch profiles
+
+Use `runtime.profiles()?` to read the same per-account, per-namespace templates as `reconsole profile`. A `reconsole::Profile` contains `name` and `command: Vec<String>` only. `runtime.create_profile(&profile)?` never overwrites a case-insensitive alias. Use `runtime.update_profile(&old, &new)?` for edits or renames and `runtime.remove_profile(&old)?` for deletion. Pass the exact previous value; a concurrent modification is a conflict, not permission to overwrite it. Names are 1–64 characters with no controls or surrounding whitespace.
+
+For a shell, supply the program and exact arguments as `command` and call `runtime.launch_profile("Work", Some(directory), history_bytes)?` with an absolute directory, or `None` for the caller's current directory. For Windows serial, set `command` using `serial::profile_command(&settings)?` and pass `Some(std::path::Path::new("COM5"))` when launching. The template does not store a port. `serial::from_command` decodes the template with `COM1` as a placeholder, not a selected device.
+
+Each launch is an independent generated session. The recent list stores the expanded launch, never the alias. Different aliases launching identical settings share one entry. Editing or deleting a template does not change existing sessions or replay. Never save credentials in program arguments.
+
+## Windows serial sessions
+
+With a matching persistent `OpenConsole.exe`, `reconsole::serial::ports()?` lists COM names without opening them. Start a serial tab with `runtime.launch_serial(&settings, history_bytes)?`, then use the same `attach`, `attach_view`, `detach` and `terminate` methods as for a shell. No auxiliary executable is required. A missing or busy port is reported on the console and retried every two seconds. Only terminate the session when you want to release the port.
+
+`session.serial_settings()?` reads live settings even after reconnecting. Change fields on that value and call `session.configure_serial(&settings)?`. The port is fixed. `Flow::Software` uses XON/XOFF and `Flow::Hardware` uses driver-managed RTS/CTS. Configuration is authenticated independently of keyboard input. Older hosts and ordinary shells return `Unsupported`.
+
+`reconsole::serial::Mode::TERM` gives VT control of both directions. Literal CR, LF (Ctrl+J), CRLF and escape sequences stay distinct. There is no local echo, line editing or newline conversion. The native console interprets device output once and retains its normal snapshots, history and reattachment. Any mode with `vt: true`, including a legacy custom mode, resolves to `Mode::TERM`; the other fields are ignored.
+
+Set `vt: false` for plain text and independent control of input, Enter and output newlines. Changing the mode does not reconfigure the UART or toggle modem lines. Switching modes discards a partially edited local line.
+
+| Preset | `input` | `enter` | `newline` | `vt` |
+| --- | --- | --- | --- | --- |
+| `Mode::TERM` | VT | VT | VT | `true` |
+| `Mode::LOG` | `Direct` | `Cr` | `CrInLf` | `false` |
+| `Mode::AT` | `Line` | `CrLf` | `CrInLf` | `false` |
+
+In plain text, `Input::Direct` forwards keys including Ctrl+A. `Echo` also displays the original input locally. `Line` edits and echoes locally before submission. `Enter::{Cr,Lf,CrLf}` selects the device terminator for Enter and pasted line breaks. Output is independent: `Newline::Keep` preserves endings, `CrInLf` adds CR before bare LF, `LfInCr` adds LF after **every** CR, `CrLf`/`Lf`/`Cr` normalize each ending, and `Strip` removes all CR and LF. Plain text suppresses device controls except tabs and line breaks.
+
+```rust,no_run
+use reconsole::serial::{Enter, Input, Mode, Newline};
+fn configure(session: &reconsole::Session) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut settings = session.serial_settings()?;
+        settings.mode = Mode {
+            input: Input::Echo,
+            enter: Enter::Lf,
+            newline: Newline::CrInLf,
+            vt: false,
+        };
+        session.configure_serial(&settings)?;
+    }
+    Ok(())
+}
+```
+
+Use `serial::from_command(&entry.command)` to recognize a serial recipe. Serial history is keyed by canonical COM name and the complete **initial** settings, not the working directory or live changes. `runtime.replay(&entry.id)?` always starts a new instance. Valid older `terraterm-serial.exe` recipes reopen in the native host without executing the old helper path.
+
 ## Open a terminal
 
 ```rust

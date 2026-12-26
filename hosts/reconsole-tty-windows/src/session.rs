@@ -1,4 +1,7 @@
-use crate::history;
+use crate::{
+    history,
+    serial::{Controller, Keys},
+};
 use openconsole_rs_core::{Activity, Attachment, CommandState, Console, Output, Status};
 use reconsole_platform_windows::credential::generate_key;
 use reconsole_platform_windows::host::{Listener, Session};
@@ -167,7 +170,12 @@ fn write_stream(stream: &Listener) {
     stream.disconnect();
 }
 
-fn read_stream(stream: &Listener, attachment: &Attachment<'_>, mut deadline: Option<Instant>) {
+fn read_stream(
+    stream: &Listener,
+    attachment: &Attachment<'_>,
+    mut deadline: Option<Instant>,
+    mut keys: Option<Keys>,
+) {
     // Only the reader ever calls back into the console. During final teardown
     // the host can hold LockConsole while waiting for the writer to drain.
     let mut buf = [0u8; 4096];
@@ -184,15 +192,26 @@ fn read_stream(stream: &Listener, attachment: &Attachment<'_>, mut deadline: Opt
         } else {
             u32::MAX
         };
-        match stream.read(&mut buf, timeout) {
-            Ok(0) => break,
-            Ok(n) => {
-                if attachment.input(&buf[..n]).is_err() {
-                    break;
+        // An isolated Escape is a key, not an indefinitely incomplete Win32
+        // keyboard record. Keep partial record state local to this attachment.
+        let pending = keys.as_ref().is_some_and(Keys::pending);
+        let timeout = if pending { timeout.min(20) } else { timeout };
+        let (n, eof) = match stream.read(&mut buf, timeout) {
+            Ok(n) => (n, n == 0),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                if !pending || timeout < 20 {
+                    continue;
                 }
+                (0, false)
             }
-            Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::TimedOut => continue,
             Err(_) => break,
+        };
+        let bytes = match &mut keys {
+            Some(encoder) => encoder.encode(&buf[..n]),
+            None => &buf[..n],
+        };
+        if (!bytes.is_empty() && attachment.input(bytes).is_err()) || eof {
+            break;
         }
     }
 }
@@ -228,10 +247,14 @@ impl<'s> Connection<'s> {
         console: &'static Console,
         session: Session<'s>,
         pid: u32,
-        stream: Listener,
-        size: Option<Grid>,
-        framing: Framing,
+        attach: Attach,
+        serial: bool,
     ) -> io::Result<Self> {
+        let Attach {
+            stream,
+            size,
+            framing,
+        } = attach;
         let stream = Arc::new(stream);
         let reader = stream.clone();
         let seat = Arc::new(Mutex::new(Seat::Reserved));
@@ -276,7 +299,7 @@ impl<'s> Connection<'s> {
                     reader.disconnect();
                     return;
                 };
-                read_stream(&reader, &attachment, deadline);
+                read_stream(&reader, &attachment, deadline, serial.then(Keys::default));
                 Sink.abort();
             });
         })?;
@@ -503,9 +526,15 @@ impl Export {
     }
 }
 
+struct Attach {
+    stream: Listener,
+    size: Option<Grid>,
+    framing: Framing,
+}
+
 enum Action {
     None,
-    Attach(Listener, Option<Grid>, Framing),
+    Attach(Attach),
     Export(Export),
     Terminate,
 }
@@ -543,7 +572,8 @@ fn handle(
     console: &Console,
     session: Session<'_>,
     active: &mut Option<Connection>,
-    req: &Value,
+    serial: Option<&mut Controller>,
+    req: &mut Value,
 ) -> Result<(Value, Action), RpcError> {
     let params = &req["params"];
     if active.as_ref().is_some_and(|c| c.pump.is_finished()) {
@@ -578,7 +608,11 @@ fn handle(
                     scrollback: scrollback.is_some(),
                     activity,
                 };
-                action = Action::Attach(stream, requested, framing);
+                action = Action::Attach(Attach {
+                    stream,
+                    size: requested,
+                    framing,
+                });
             }
             let mut info = json!({
                 "name":session.name, "namespace":session.scope.name(), "owner":session.scope.owner(),
@@ -588,6 +622,9 @@ fn handle(
             });
             if req["method"] == "session.info" {
                 info["telemetry"] = telemetry(&status);
+                if let Some(serial) = serial {
+                    info["serial"] = json!(serial.settings);
+                }
             }
             if let Some(id) = scrollback {
                 info["scrollback"] = json!({"version":1, "session_id":id});
@@ -596,6 +633,17 @@ fn handle(
                 info["activity"] = json!(1);
             }
             info
+        }
+        "session.configure_serial" => {
+            let serial = serial.ok_or((-32601, "not a serial session"))?;
+            let settings = serde_json::from_value(req["params"].take()).map_err(|_| INVALID)?;
+            serial
+                .configure(settings)
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::InvalidInput => INVALID,
+                    _ => (-32006, "serial configuration failed"),
+                })?;
+            Value::Bool(true)
         }
         "session.resize" => {
             let size = grid(params);
@@ -622,8 +670,13 @@ fn handle(
     Ok((result, action))
 }
 
-pub fn serve(console: &'static Console, session: Session<'_>, ctl: Listener) -> ! {
-    thread::scope(|scope| serve_control(scope, console, session, ctl))
+pub fn serve(
+    console: &'static Console,
+    session: Session<'_>,
+    ctl: Listener,
+    serial: Option<Controller>,
+) -> ! {
+    thread::scope(|scope| serve_control(scope, console, session, ctl, serial))
 }
 
 fn serve_control<'s, 'env: 's>(
@@ -631,6 +684,7 @@ fn serve_control<'s, 'env: 's>(
     console: &'static Console,
     session: Session<'s>,
     ctl: Listener,
+    mut serial: Option<Controller>,
 ) -> ! {
     let mut active = None;
     loop {
@@ -648,7 +702,7 @@ fn serve_control<'s, 'env: 's>(
         let (id, response) = match read_server_request(&mut input) {
             Ok(mut req) => (
                 req["id"].take(),
-                handle(console, session, &mut active, &req),
+                handle(console, session, &mut active, serial.as_mut(), &mut req),
             ),
             Err((id, code, message)) => (id, Err((code, message))),
         };
@@ -664,9 +718,9 @@ fn serve_control<'s, 'env: 's>(
         }
         ctl.disconnect();
         match action {
-            Action::Attach(stream, size, framing) if sent => {
+            Action::Attach(attach) if sent => {
                 active =
-                    Connection::start(scope, console, session, pid, stream, size, framing).ok();
+                    Connection::start(scope, console, session, pid, attach, serial.is_some()).ok();
             }
             Action::Export(export) if sent => {
                 // The named pipe permits only one outstanding transfer.
@@ -675,7 +729,12 @@ fn serve_control<'s, 'env: 's>(
                     let _ = export.send(console, session, pid);
                 });
             }
-            Action::Terminate => console.terminate(),
+            Action::Terminate => {
+                if let Some(serial) = &serial {
+                    serial.stop();
+                }
+                console.terminate()
+            }
             _ => {}
         }
     }

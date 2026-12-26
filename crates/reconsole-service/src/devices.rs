@@ -66,9 +66,9 @@ impl Grant {
         let ok = match op {
             "list" => self.device.session.is_none(),
             "fs.roots" | "fs.home" | "fs.list" | "fs.stat" => unscoped_manage,
-            "recent.list" | "recent.remove" | "recent.clear" | "recent.start" | "recent.run" => {
-                unscoped_manage && unnamed
-            }
+            "recent.list" | "recent.remove" | "recent.clear" | "recent.start" | "recent.run"
+            | "profile.list" | "profile.create" | "profile.update" | "profile.remove"
+            | "profile.start" | "profile.run" => unscoped_manage && unnamed,
             "start" | "run" if unnamed => unscoped_manage,
             "watch" => unnamed || name.is_some(),
             "info" | "snapshot" => name.is_some(),
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_launches_are_private_even_with_a_matching_session_name() {
+    fn account_catalogs_are_private_even_with_a_matching_session_name() {
         let mut grant = Grant {
             device: Device {
                 name: "phone".into(),
@@ -397,6 +397,12 @@ mod tests {
             "recent.clear",
             "recent.start",
             "recent.run",
+            "profile.list",
+            "profile.create",
+            "profile.update",
+            "profile.remove",
+            "profile.start",
+            "profile.run",
         ] {
             let req = json!({"op":op,"id":"work"});
             let spoof = json!({"op":op,"id":"work","name":"WORK"});
@@ -413,6 +419,7 @@ mod tests {
         grant.device.session = None;
         grant.revoked.store(true, Ordering::Release);
         assert!(grant.authorize(&json!({"op":"recent.list"})).is_err());
+        assert!(grant.authorize(&json!({"op":"profile.list"})).is_err());
     }
 
     #[test]

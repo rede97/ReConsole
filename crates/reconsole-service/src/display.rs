@@ -1,5 +1,6 @@
 //! Human-readable CLI responses. Stream commands own stdout themselves.
 use crate::cli::{Cli, Command, DeviceAction, PairAction, RecentAction, Service as ServiceAction};
+use crate::profiles::Action as ProfileAction;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
@@ -98,6 +99,31 @@ fn list(out: &mut impl Write, result: &Value) -> io::Result<()> {
             write!(out, "{:>7}  {:>8}  ", "-", "-")?;
         }
         write_activity(out, host)?;
+    }
+    Ok(())
+}
+
+fn profiles(out: &mut impl Write, result: &Value) -> io::Result<()> {
+    let entries = result.as_array().ok_or(io::ErrorKind::InvalidData)?;
+    if entries.is_empty() {
+        return writeln!(out, "No profiles.");
+    }
+    for entry in entries {
+        use serde::Deserialize;
+        let profile = reconsole::Profile::deserialize(entry)?;
+        write!(out, "{}", text(&entry["name"]))?;
+        if let Some(s) = reconsole::serial::from_command(&profile.command) {
+            writeln!(
+                out,
+                "  Serial: {} baud, {} bits, {:?} parity, {} stop, {}, {:?} flow",
+                s.baud, s.bits, s.parity, s.stops, s.mode, s.flow
+            )?;
+        } else {
+            for arg in profile.command {
+                write!(out, " {arg:?}")?;
+            }
+            writeln!(out)?;
+        }
     }
     Ok(())
 }
@@ -333,6 +359,9 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         Inspect(_) => writeln!(out, "{value:#}"),
         Run { .. }
         | Restart(_)
+        | Profile {
+            action: Some(ProfileAction::Run { .. }),
+        }
         | Recent {
             action: Some(RecentAction::Run { .. }),
         } => writeln!(
@@ -341,6 +370,10 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
             text(&value["name"]),
             text(&value["status"])
         ),
+        Profile {
+            action: None | Some(ProfileAction::List),
+        } => profiles(&mut out, value),
+        Profile { .. } => writeln!(out, "Profile catalog updated."),
         Recent {
             action: None | Some(RecentAction::List),
         } => recent(&mut out, value),

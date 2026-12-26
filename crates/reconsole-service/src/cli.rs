@@ -77,6 +77,14 @@ pub enum Command {
         #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
         command: Vec<String>,
     },
+    /// Manage and launch shared shell and serial templates on the service
+    #[command(
+        after_help = "Examples:\n  reconsole profile add Work -- cmd.exe /d /q\n  reconsole profile run -it Work -w D:/projects\n  reconsole profile add Board --serial --baud 115200 --mode term\n  reconsole profile run -d Board --port COM5\n\nOnly the owner and unrestricted manage devices can use profiles. Never include secrets in commands."
+    )]
+    Profile {
+        #[command(subcommand)]
+        action: Option<crate::profiles::Action>,
+    },
     /// List, replay or remove recent launches on the service
     #[command(
         after_help = "Use 'reconsole recent' to find an ID, then 'reconsole recent run -it ID' to launch a new session. Removing entries never stops sessions. Paired devices need unrestricted manage access."
@@ -334,7 +342,7 @@ fn confirmation(value: &str) -> Result<String, &'static str> {
     Ok(value.into())
 }
 
-fn history(value: &str) -> std::io::Result<String> {
+pub(crate) fn history(value: &str) -> std::io::Result<String> {
     reconsole::parse_history(value)?;
     Ok(value.into())
 }
@@ -394,12 +402,24 @@ impl Cli {
         let stream = match &self.command {
             Attach(_) | Open(_) | Bridge { .. } => true,
             Run { mode, .. }
+            | Profile {
+                action: Some(crate::profiles::Action::Run { mode, .. }),
+            }
             | Recent {
                 action: Some(RecentAction::Run { mode, .. }),
             } => !mode.detach,
             _ => false,
         };
         let message = match &self.command {
+            Profile {
+                action:
+                    Some(
+                        crate::profiles::Action::Add(template)
+                        | crate::profiles::Action::Update(template),
+                    ),
+            } if template.vt_conflict() => {
+                "--vt on owns serial input and output; omit --input, --enter and --newline or use --vt off"
+            }
             Service(_) | Bridge { .. } | Devices { .. } if self.device.is_some() => {
                 "this command requires the local owner; omit --device and --ssh"
             }
@@ -487,6 +507,22 @@ mod tests {
         );
         assert!(parse(&["run", "-d", "--name", "work", "tool.exe"]).is_err());
         assert!(parse(&["run", "-d", "--name", "work", "--"]).is_err());
+    }
+
+    #[test]
+    fn profile_validation_distinguishes_shell_serial_and_attached_modes() {
+        parse(&["profile", "add", "Shell A", "--", "cmd.exe", "/d", ""]).unwrap();
+        parse(&["profile", "add", "Board", "--serial", "--flow", "hardware"]).unwrap();
+        parse(&["profile", "run", "-it", "Board", "--port", "COM2"]).unwrap();
+        for args in [
+            &["profile", "add", "Missing"][..],
+            &["profile", "add", "Bad", "--serial", "--", "tool"],
+            &["profile", "run", "-it", "Work", "--json"],
+            &["profile", "run", "-d", "Work", "-w", ".", "--port", "COM1"],
+            &["profile", "update", "Bad", "--baud", "4800", "--", "tool"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

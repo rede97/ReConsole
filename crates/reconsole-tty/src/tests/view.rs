@@ -80,6 +80,45 @@ fn extension_requests_keep_the_grid_and_page_contracts_separate() {
     }
 }
 
+#[test]
+fn serial_parameters_are_typed_and_require_key_mode() {
+    let method = "session.configure_serial";
+    let settings = json!({
+        "port":"COM55", "baud":115200, "mode":"Terminal", "flow":"Hardware",
+        "bits":8, "parity":"None", "stops":1
+    });
+    let mut wire = Vec::new();
+    write_request(&mut wire, method, &settings).unwrap();
+    assert_eq!(
+        read_server_request(&mut wire.as_slice()).unwrap()["params"],
+        settings
+    );
+    for (field, value) in [
+        ("port", json!(r"\\.\PhysicalDrive0")),
+        ("flow", json!("manual")),
+        ("baud", json!(0)),
+        ("bits", json!(9)),
+        ("stops", json!(3)),
+        ("dtr", json!(false)),
+    ] {
+        let mut invalid = settings.clone();
+        invalid[field] = value;
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"{method}\",\"params\":{invalid}}}\n"
+        );
+        let (id, code, _) = read_server_request(&mut request.as_bytes()).unwrap_err();
+        assert_eq!((id, code), (json!(7), -32602));
+    }
+    wire.clear();
+    write_reply(&mut wire, &json!(1), Ok(&json!(true))).unwrap();
+    assert_eq!(
+        read_user_reply(&mut wire.as_slice(), method, 1, "ns", "owner", "s")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
 fn scrollback() -> Value {
     json!({"version":1,"session_id":ID})
 }

@@ -11,6 +11,7 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+mod profiles;
 mod server;
 mod watch;
 
@@ -61,6 +62,23 @@ fn watch_request(scope: &Scope) -> Value {
     }
 }
 
+fn working_directory(cwd: Option<&std::path::Path>, remote: bool) -> io::Result<Value> {
+    let absolute;
+    let path = if remote {
+        let Some(path) = cwd else {
+            return Ok(Value::Null);
+        };
+        path
+    } else {
+        absolute = std::path::absolute(cwd.unwrap_or_else(|| std::path::Path::new(".")))?;
+        &absolute
+    };
+    let text = path
+        .to_str()
+        .ok_or_else(|| invalid("working directory must be valid UTF-8"))?;
+    Ok(Value::String(text.into()))
+}
+
 fn run(cli: &Cli) -> io::Result<()> {
     use Command::*;
     let service = cli.service();
@@ -68,6 +86,10 @@ fn run(cli: &Cli) -> io::Result<()> {
     let remote = cli.remote.as_deref();
     let config = cli.ssh_config.as_deref();
     let device = cli.device.as_deref();
+    let call = |request| {
+        client::call(service, ssh, remote, config, device, request)
+            .map_err(|error| display::request_error(cli, error))
+    };
 
     let request = match &cli.command {
         #[cfg(windows)]
@@ -91,6 +113,7 @@ fn run(cli: &Cli) -> io::Result<()> {
                 req
             }
         },
+        Profile { action } => profiles::request(action.as_ref(), ssh.is_some(), call)?,
         Recent { action } => match action {
             None | Some(RecentAction::List) => json!({"op":"recent.list"}),
             Some(RecentAction::Run { mode, id }) => {
@@ -112,23 +135,11 @@ fn run(cli: &Cli) -> io::Result<()> {
             mode,
             no_recent,
         } => {
-            let cwd = if ssh.is_some() {
-                cwd.as_deref().map(std::borrow::Cow::Borrowed)
-            } else {
-                Some(std::borrow::Cow::Owned(std::path::absolute(
-                    cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
-                )?))
-            };
-            let cwd = cwd
-                .as_deref()
-                .map(|path| {
-                    path.to_str()
-                        .ok_or_else(|| invalid("working directory must be valid UTF-8"))
-                })
-                .transpose()?;
+            let cwd = working_directory(cwd.as_deref(), ssh.is_some())?;
             // Service v1's start operation already means detached creation.
             let op = if mode.detach { "start" } else { "run" };
-            let mut req = json!({"op":op,"cwd":cwd,"history":history,"command":command});
+            let mut req = json!({"op":op,"history":history,"command":command});
+            req["cwd"] = cwd;
             if let Some(name) = name {
                 req["name"] = json!(name);
             }
@@ -174,8 +185,7 @@ fn run(cli: &Cli) -> io::Result<()> {
             json!({"op":"devices.revoke","name":name})
         }
     };
-    let mut result = client::call(service, ssh, remote, config, device, request)
-        .map_err(|error| display::request_error(cli, error))?;
+    let mut result = call(request)?;
     if let Ps { all: false, .. } = cli.command {
         result
             .as_array_mut()

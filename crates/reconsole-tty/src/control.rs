@@ -61,7 +61,7 @@ impl<'de, const RESULT: bool> Deserialize<'de> for Control<RESULT> {
                 while let Some(key) = map.next_key::<String>()? {
                     let value = match key.as_str() {
                         "result" => map.next_value::<Control<true>>()?.0,
-                        "params" | "error" => map.next_value::<Control>()?.0,
+                        "params" | "error" | "serial" | "mode" => map.next_value::<Control>()?.0,
                         // A request has a numeric version, a result has an identity object.
                         "scrollback" if IS_RESULT => map.next_value::<Control>()?.0,
                         _ => map.next_value::<Value>()?,
@@ -208,6 +208,8 @@ fn check_params(method: &str, params: &Value) -> Result<(), ParamError> {
                 && (count == extensions || count == extensions + 2 && grid(params).is_some())
         }
         "session.resize" => count == 2 && grid(params).is_some(),
+        "session.configure_serial" => crate::serial::Settings::deserialize(params)
+            .is_ok_and(|settings| settings.validate().is_ok()),
         "session.history" if params["format"] == "lines" => {
             let id = params["session_id"].as_str().ok_or(ParamError::Invalid)?;
             let valid = count == 5
@@ -384,6 +386,7 @@ fn verified_reply(
                     .is_some_and(|n| n.eq_ignore_ascii_case(name))
         }
         "session.resize" | "session.detach" | "session.terminate" => result == true,
+        "session.configure_serial" => auth == "key" && result == true,
         _ => false,
     };
     if !valid {

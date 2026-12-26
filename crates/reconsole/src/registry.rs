@@ -282,7 +282,7 @@ impl Registry {
         let _guard = self.mutation()?;
         let recent = Recent::lock(&self.backend)?;
         self.ensure_cleanup()?;
-        recent.replay(id, |entry| {
+        recent.replay(id, self.backend.directory(), |entry| {
             let command: Vec<_> = entry.command.iter().map(String::as_str).collect();
             let launch = NewRecord {
                 name: name.as_str(),
@@ -482,6 +482,12 @@ impl Registry {
 
     pub fn info(&self, name: &Name) -> io::Result<SessionInfo> {
         let record = self.record(name)?;
+        #[cfg(windows)]
+        let record = {
+            let mut record = record;
+            crate::serial::normalize_registration(&mut record.command);
+            record
+        };
         let (status, host, error) = match self.backend.info(name.as_str()) {
             Ok(Some(host)) => (Status::live(&host), Some(host), None),
             Ok(None) => (Status::Exited, None, None),

@@ -1,9 +1,9 @@
 //! Service RPC boundary. Neither the SDK nor the host understands service requests.
 use super::fs;
 use crate::invalid;
-use reconsole::{Runtime, Session, Terminal};
+use reconsole::{Profile, Runtime, Session, Terminal};
 use reconsole_protocol::valid_name;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 use std::path::Path;
@@ -50,6 +50,29 @@ fn recent_id(req: &Value) -> io::Result<&str> {
         .ok_or_else(|| invalid("invalid recent launch ID"))
 }
 
+fn directory(req: &Value) -> io::Result<Option<&str>> {
+    // Older SSH clients send null when no working directory is selected.
+    match &req["cwd"] {
+        Value::Null => Ok(None),
+        Value::String(path) if Path::new(path).is_absolute() && !path.contains('\0') => {
+            Ok(Some(path))
+        }
+        _ => Err(invalid("expected an absolute working directory on server")),
+    }
+}
+
+fn launch_profile(runtime: &Runtime, req: &Value) -> io::Result<Session> {
+    let target = match (directory(req)?, req.get("port")) {
+        (cwd, None) => cwd,
+        (None, Some(Value::String(port))) if !port.is_empty() && !Path::new(port).is_absolute() => {
+            Some(port.as_str())
+        }
+        _ => return Err(invalid("select a shell directory or a COM port, not both")),
+    };
+    let history = reconsole::parse_history(string(req, "history")?)?;
+    runtime.launch_profile(string(req, "alias")?, target.map(Path::new), history)
+}
+
 struct Launch<'a> {
     name: Option<&'a str>,
     cwd: Option<&'a str>,
@@ -71,14 +94,7 @@ impl<'a> Launch<'a> {
             Some(Value::Bool(value)) => *value,
             _ => return Err(invalid("remember must be a boolean")),
         };
-        // Older SSH clients send null when no working directory is selected.
-        let cwd = match &req["cwd"] {
-            Value::Null => None,
-            Value::String(path) if Path::new(path).is_absolute() && !path.contains('\0') => {
-                Some(path.as_str())
-            }
-            _ => return Err(invalid("expected an absolute working directory on server")),
-        };
+        let cwd = directory(req)?;
         let history = reconsole::parse_history(string(req, "history")?)?;
         let command = req["command"]
             .as_array()
@@ -121,10 +137,26 @@ impl<'a> Launch<'a> {
 
 pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
     let op = string(req, "op")?;
-    if op.starts_with("recent.") && req.get("name").is_some() {
-        return Err(invalid("recent operations do not accept a session name"));
+    if (op.starts_with("recent.") || op.starts_with("profile.")) && req.get("name").is_some() {
+        return Err(invalid("catalog operations do not accept a session name"));
     }
     match op {
+        "profile.list" => return Reply::data(runtime.profiles()?),
+        "profile.create" => {
+            runtime.create_profile(&Profile::deserialize(&req["profile"])?)?;
+            return Reply::data(true);
+        }
+        "profile.update" => {
+            runtime.update_profile(
+                &Profile::deserialize(&req["old"])?,
+                &Profile::deserialize(&req["profile"])?,
+            )?;
+            return Reply::data(true);
+        }
+        "profile.remove" => {
+            runtime.remove_profile(&Profile::deserialize(&req["old"])?)?;
+            return Reply::data(true);
+        }
         "recent.list" => return Reply::data(runtime.recent()?),
         "recent.remove" => {
             runtime.forget_recent(recent_id(req)?)?;
@@ -144,17 +176,25 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
     }
     if matches!(
         op,
-        "start" | "run" | "recent.start" | "recent.run" | "attach" | "open"
+        "start"
+            | "run"
+            | "recent.start"
+            | "recent.run"
+            | "profile.start"
+            | "profile.run"
+            | "attach"
+            | "open"
     ) {
         let sized = req.get("cols").is_some() || req.get("rows").is_some();
         let size = sized.then(|| grid(req)).transpose()?;
         let session = match op {
             "start" | "run" => Launch::parse(req)?.start(runtime)?,
             "recent.start" | "recent.run" => runtime.replay(recent_id(req)?)?,
+            "profile.start" | "profile.run" => launch_profile(runtime, req)?,
             _ => runtime.get(string(req, "name")?)?,
         };
         let terminal = match (op, size) {
-            ("start" | "recent.start", _) => return Reply::data(session.info()?),
+            ("start" | "recent.start" | "profile.start", _) => return Reply::data(session.info()?),
             ("open", Some((cols, rows))) => session.open_sized(cols, rows)?,
             ("open", None) => session.open()?,
             (_, Some((cols, rows))) => session.attach_sized(cols, rows)?,

@@ -1,15 +1,13 @@
 //! Launch recipes belong to the account and service, not to a live host or
 //! its credential. The lock file stays put across atomic catalog replacements.
+use crate::catalog::{Catalog, MAX_BYTES};
 use crate::{Backend, valid_name};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMIT: usize = 100;
-// Leave room for the service reply envelope, including for large SDK launches.
-const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// A previously successful launch. IDs are scoped to this account and
 /// namespace. A recipe never identifies a running process or conveys access.
@@ -19,7 +17,7 @@ pub struct LaunchInfo {
     pub id: String,
     /// Initial absolute working directory on the host.
     pub cwd: PathBuf,
-    /// Program and exact argument vector, not a shell command string.
+    /// Program and arguments or a serial recipe, not a shell command string.
     pub command: Vec<String>,
     /// Most recent scrollback budget in bytes, not part of the identity.
     pub history: usize,
@@ -54,41 +52,25 @@ fn same_directory(a: &Path, b: &Path) -> bool {
     false
 }
 
-pub(crate) struct Recent {
-    _lock: File,
-    path: PathBuf,
-}
-
-fn remove(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
+pub(crate) struct Recent(Catalog);
 
 impl Recent {
     pub fn lock(backend: &Backend) -> io::Result<Self> {
-        let dir = backend.recent_dir()?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("recent.lock"))?;
-        lock.lock()?;
-        let path = dir.join("recent.json");
-        // Interrupted writers may have left a private staging file. It never
-        // constitutes a committed launch, even if the host is now alive.
-        remove(&path.with_extension("tmp"))?;
-        Ok(Self { _lock: lock, path })
+        Catalog::lock(backend, "recent").map(Self)
     }
 
     pub fn read(&self) -> io::Result<Vec<LaunchInfo>> {
-        let bytes = match fs::read(&self.path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            result => result?,
-        };
-        let entries: Vec<LaunchInfo> = serde_json::from_slice(&bytes)?;
+        self.load(None)
+    }
+
+    fn load(&self, selected: Option<&str>) -> io::Result<Vec<LaunchInfo>> {
+        Self::resolve(self.0.read()?, selected)
+    }
+
+    fn resolve(
+        mut entries: Vec<LaunchInfo>,
+        selected: Option<&str>,
+    ) -> io::Result<Vec<LaunchInfo>> {
         if entries.iter().any(|e| {
             !valid_name(&e.id)
                 || !e.cwd.is_absolute()
@@ -99,16 +81,30 @@ impl Recent {
                 "invalid launch history",
             ));
         }
+        // Resolve a previously issued ID before merging equivalent old VT
+        // recipes. Otherwise retain the newest row and its history budget.
+        if let Some(id) = selected {
+            let i = index(&entries, id)?;
+            entries[..=i].rotate_right(1);
+        }
+        #[cfg(windows)]
+        {
+            let mut seen = std::collections::HashSet::new();
+            entries.retain_mut(|entry| {
+                crate::serial::normalize_registration(&mut entry.command)
+                    .is_none_or(|settings| seen.insert(settings))
+            });
+        }
         Ok(entries)
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        remove(&self.path)
+        self.0.clear()
     }
 
     pub fn forget(&self, id: &str) -> io::Result<()> {
-        let mut entries = self.read()?;
-        entries.remove(index(&entries, id)?);
+        let mut entries = self.load(Some(id))?;
+        entries.remove(0);
         if entries.is_empty() {
             return self.clear();
         }
@@ -123,10 +119,30 @@ impl Recent {
         launch: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let mut entries = self.read()?;
-        let mut entry = if let Some(i) = entries
-            .iter()
-            .position(|e| same_directory(&e.cwd, cwd) && e.command == command)
-        {
+        #[cfg(windows)]
+        let serial = match command {
+            [crate::serial::MARKER, json] => Some(serde_json::from_str(json)?),
+            _ => None,
+        };
+        let same = |e: &LaunchInfo| {
+            #[cfg(windows)]
+            if let Some(settings) = &serial {
+                return e.command == command
+                    || crate::serial::from_command(&e.command).as_ref() == Some(settings);
+            }
+            same_directory(&e.cwd, cwd) && e.command == command
+        };
+        let mut entry = if let Some(i) = entries.iter().position(same) {
+            #[cfg(windows)]
+            if serial.is_some() {
+                let entry = &mut entries[i];
+                if entry.cwd != cwd {
+                    entry.cwd = cwd.to_owned();
+                }
+                if entry.command != command {
+                    entry.command = command.iter().map(|s| (*s).to_owned()).collect();
+                }
+            }
             entries.remove(i)
         } else {
             LaunchInfo {
@@ -146,11 +162,26 @@ impl Recent {
     pub fn replay(
         &self,
         id: &str,
+        _directory: &Path,
         launch: impl FnOnce(&LaunchInfo) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut entries = self.read()?;
-        let i = index(&entries, id)?;
-        entries[..=i].rotate_right(1);
+        let entries = self.load(Some(id))?;
+        #[cfg(windows)]
+        let mut entries = entries;
+        #[cfg(windows)]
+        if let Some(settings) = crate::serial::recipe(&entries[0].command)? {
+            // Never execute a legacy helper, even if its path still exists.
+            let entry = &mut entries[0];
+            if entry.command[0] != crate::serial::MARKER {
+                entry.command = vec![
+                    crate::serial::MARKER.into(),
+                    serde_json::to_string(&settings)?,
+                ];
+            }
+            if entry.cwd != _directory {
+                entry.cwd = _directory.to_owned();
+            }
+        }
         self.launch(entries, launch)
     }
 
@@ -202,25 +233,7 @@ impl Recent {
             }
         }
         bytes.push(b']');
-        let temp = self.path.with_extension("tmp");
-        let mut options = File::options();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.write(true).create_new(true).open(&temp)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            commit()?;
-            fs::rename(&temp, &self.path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+        self.0.replace(&bytes, commit)
     }
 }
 
@@ -229,4 +242,40 @@ fn index(entries: &[LaunchInfo], id: &str) -> io::Result<usize> {
         .iter()
         .position(|e| e.id == id)
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "launch history entry not found"))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn equivalent_vt_recipes_merge_without_breaking_old_selected_ids() {
+    let settings = crate::serial::Settings::default();
+    let canonical = serde_json::to_string(&settings).unwrap();
+    let entry = |id: &str, mode: &str, history: usize| LaunchInfo {
+        id: id.into(),
+        cwd: PathBuf::from(r"C:\workspace").join(id),
+        command: vec![
+            crate::serial::MARKER.into(),
+            canonical.replace("\"Terminal\"", mode),
+        ],
+        history,
+        last_used_ms: 0,
+    };
+    let rows = vec![
+        entry(
+            "latest",
+            r#"{"input":"Line","enter":"CrLf","newline":"Strip","vt":true}"#,
+            2048,
+        ),
+        entry("older", "\"Terminal\"", 1024),
+        entry("text", "\"Log\"", 0),
+    ];
+    let merged = Recent::resolve(rows.clone(), None).unwrap();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].id, "latest");
+    assert_eq!(merged[0].command[1], canonical);
+    assert_eq!(merged[0].history, 2048);
+    assert_eq!(merged[1].id, "text");
+    let selected = Recent::resolve(rows, Some("older")).unwrap();
+    assert_eq!(selected[0].id, "older");
+    assert_eq!(selected[0].history, 1024);
+    assert_eq!(selected[1].id, "text");
 }

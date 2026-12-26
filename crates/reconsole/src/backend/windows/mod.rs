@@ -60,6 +60,23 @@ impl WindowsBackend {
         credential::load_host(&self.key_path(name)?, self.scope.prefix().as_bytes())
     }
 
+    pub(crate) fn serial_settings(&self, name: &str) -> io::Result<crate::serial::Settings> {
+        let mut info = Session::new(&self.scope, name, Some(&self.key(name)?))
+            .info(None, Instant::now() + TIMEOUT)?;
+        let value = info.get_mut("serial").ok_or(ErrorKind::Unsupported)?;
+        let settings: crate::serial::Settings = serde_json::from_value(value.take())?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub(crate) fn configure_serial(
+        &self,
+        name: &str,
+        settings: &crate::serial::Settings,
+    ) -> io::Result<()> {
+        Session::new(&self.scope, name, Some(&self.key(name)?)).configure_serial(settings)
+    }
+
     fn launch(
         &self,
         name: &str,

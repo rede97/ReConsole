@@ -98,6 +98,16 @@ impl<'a> Session<'a> {
         .map(drop)
     }
 
+    pub fn configure_serial(&self, settings: &crate::serial::Settings) -> io::Result<()> {
+        self.request(
+            "session.configure_serial",
+            serde_json::to_value(settings)?,
+            None,
+            Instant::now() + TIMEOUT,
+        )
+        .map(drop)
+    }
+
     pub fn detach(&self) -> io::Result<()> {
         self.request("session.detach", json!({}), None, Instant::now() + TIMEOUT)
             .map(drop)

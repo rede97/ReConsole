@@ -205,7 +205,21 @@ impl Launch<'_> {
         if let Some((cols, rows)) = self.size {
             line.extend(format!(" --width {cols} --height {rows}").encode_utf16());
         }
-        application(&mut line, args)?;
+        if let [program, settings] = args
+            && program.as_ref() == crate::serial::MARKER
+        {
+            // The native parser expands environment variables. A serial
+            // launch must run only this exact adjacent image, never a saved
+            // program path or anything obtained from the caller's PATH.
+            if session.key.is_none() || exe.as_os_str().as_encoded_bytes().contains(&b'%') {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            line.extend(" --serial".encode_utf16());
+            argument(&mut line, settings.as_ref())?;
+            application(&mut line, &[exe.as_os_str(), OsStr::new("--serial-client")])?;
+        } else {
+            application(&mut line, args)?;
+        }
         let (pid, process) = spawn(&exe, self.cwd, line, reader).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             io::Error::new(

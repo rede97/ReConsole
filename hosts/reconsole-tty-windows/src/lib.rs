@@ -1,6 +1,7 @@
 //! Persistent Windows terminal server and standalone OpenConsole entry point.
 
 mod history;
+mod serial;
 mod session;
 
 use reconsole_platform_windows::credential::{self, Secret, generate_key};
@@ -18,12 +19,18 @@ struct Persistent {
     listener: Listener,
     first_console_arg: i32,
     history_bytes: usize,
+    serial: Option<serial::Startup>,
 }
 
 fn persistent() -> io::Result<Option<Persistent>> {
     let mut args = std::env::args_os().skip(1).peekable();
-    if args.next().as_deref() != Some(OsStr::new("--persistent")) {
-        return Ok(None);
+    match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("--persistent") => {}
+        Some("--serial-client") if args.next().is_none() => {
+            serial::client()?;
+            process::exit(0);
+        }
+        _ => return Ok(None),
     }
     let invalid = || io::Error::from_raw_os_error(87);
     let name = args
@@ -36,6 +43,7 @@ fn persistent() -> io::Result<Option<Persistent>> {
     let mut auth = None;
     let mut key_path = None;
     let mut handle = None;
+    let mut serial = None;
     while let Some(arg) = args.peek() {
         if matches!(
             arg.to_str(),
@@ -54,6 +62,9 @@ fn persistent() -> io::Result<Option<Persistent>> {
                 namespace = Some(value.into_string().map_err(|_| invalid())?)
             }
             Some("--history") if history.is_none() => history = Some(parse_history(text()?)?),
+            Some("--serial") if serial.is_none() => {
+                serial = Some(serde_json::from_str(text()?).map_err(|_| invalid())?)
+            }
             Some("--auth") if auth.is_none() => auth = Some(value),
             Some("--key-file") if key_path.is_none() => {
                 key_path = Some(std::path::PathBuf::from(value))
@@ -72,7 +83,18 @@ fn persistent() -> io::Result<Option<Persistent>> {
     }
     loop {
         match args.next().as_deref().and_then(OsStr::to_str) {
-            Some("--") if args.next().is_some_and(|v| !v.is_empty()) => break,
+            Some("--") => {
+                let program = args.next().filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+                if serial.is_some()
+                    && (program != std::env::current_exe()?.as_os_str()
+                        || program.as_encoded_bytes().contains(&b'%')
+                        || args.next().as_deref() != Some(OsStr::new("--serial-client"))
+                        || args.next().is_some())
+                {
+                    return Err(invalid());
+                }
+                break;
+            }
             Some("--width" | "--height" | "--textMeasurement" | "--feature") => {
                 args.next()
                     .filter(|s| !s.as_encoded_bytes().starts_with(b"--"))
@@ -93,6 +115,9 @@ fn persistent() -> io::Result<Option<Persistent>> {
         _ => return Err(invalid()),
     };
     let listener = Listener::new(scope.session(&name, key.as_ref())?, "ctl")?;
+    if serial.is_some() && key.is_none() {
+        return Err(invalid());
+    }
     let credential = key_path
         .map(|path| credential::save(&path, key.as_ref().unwrap(), scope.prefix().as_bytes()))
         .transpose()?;
@@ -104,6 +129,7 @@ fn persistent() -> io::Result<Option<Persistent>> {
         listener,
         first_console_arg,
         history_bytes: history.unwrap_or_default(),
+        serial: serial.map(serial::Startup::prepare).transpose()?,
     }))
 }
 
@@ -126,6 +152,11 @@ pub fn run() -> ! {
             .scope
             .session(&s.name, s.key.as_ref())
             .expect("validated before startup");
-        session::serve(console, endpoint, s.listener);
+        let serial = s.serial.map(|startup| {
+            startup
+                .connect()
+                .unwrap_or_else(|e| process::exit(e.raw_os_error().unwrap_or(1)))
+        });
+        session::serve(console, endpoint, s.listener, serial);
     })
 }

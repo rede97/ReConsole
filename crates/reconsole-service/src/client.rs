@@ -30,7 +30,7 @@ enum Mode {
 impl Mode {
     fn for_request(request: &Value) -> Self {
         match request["op"].as_str() {
-            Some("attach" | "open" | "run" | "recent.run") => Self::Attach,
+            Some("attach" | "open" | "run" | "recent.run" | "profile.run") => Self::Attach,
             Some("watch") => Self::Watch,
             _ => Self::Call,
         }
