@@ -185,14 +185,31 @@ impl<'a> Session<'a> {
         })
     }
 
-    pub fn snapshot(&self) -> io::Result<Value> {
-        self.export(
-            "session.snapshot",
-            "snap",
-            json!({"format":"json"}),
-            None,
-            |stream, deadline| read_snapshot(&mut stream.deadline(deadline)),
-        )
+    pub fn snapshot(&self, expected: Option<u32>) -> io::Result<Value> {
+        // v1 has one export slot per page. A service subscription can overlap
+        // another process's viewer; contend only for this PID-bound read, never
+        // repeat an attachment, authentication failure or unguarded lookup.
+        let until = Instant::now() + Duration::from_millis(200);
+        let mut delay = Duration::from_millis(4);
+        loop {
+            let page = self.export(
+                "session.snapshot",
+                "snap",
+                json!({"format":"json"}),
+                expected,
+                |stream, deadline| read_snapshot(&mut stream.deadline(deadline)),
+            );
+            if expected.is_none()
+                || !page
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == ErrorKind::ResourceBusy)
+                || Instant::now() + delay >= until
+            {
+                return page;
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(32));
+        }
     }
 
     pub fn history_page(

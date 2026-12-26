@@ -1,5 +1,7 @@
 mod dispatch;
 mod fs;
+#[cfg(windows)]
+mod observe;
 
 use crate::devices::{self, Devices, Grant};
 use crate::platform::{self, account, ipc};
@@ -20,6 +22,8 @@ struct Service {
     allow_ssh: bool,
     runtime: Runtime,
     watches: Arc<Hub>,
+    #[cfg(windows)]
+    observers: observe::Hub,
     devices: Mutex<Devices>,
     workers: AtomicUsize,
     #[cfg(target_os = "linux")]
@@ -76,11 +80,12 @@ impl Service {
                     "start service with --allow-ssh before pairing",
                 )),
                 Some("pair" | "pair.cancel" | "devices" | "devices.approve" | "devices.revoke") => {
-                    self.devices
-                        .lock()
-                        .unwrap()
-                        .local(&self.name, &req)
-                        .and_then(Reply::data)
+                    let result = self.devices.lock().unwrap().local(&self.name, &req);
+                    #[cfg(windows)]
+                    if result.is_ok() && req["op"] == "devices.revoke" {
+                        self.observers.disconnect_revoked();
+                    }
+                    result.and_then(Reply::data)
                 }
                 _ => dispatch(&self.runtime, &req),
             }
@@ -101,6 +106,16 @@ impl Service {
                 }
                 Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
             },
+            #[cfg(windows)]
+            Ok(Reply::Observe(session, pid)) => {
+                match self
+                    .observers
+                    .subscribe(session, pid, &stream, access.as_ref())
+                {
+                    Ok(subscription) => return subscription.stream(&mut stream),
+                    Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
+                }
+            }
             Ok(Reply::Data(data)) => data,
             Err(e) if reconsole::is_session_exited(&e) => {
                 serde_json::to_vec(&json!({"error":e.to_string(),"code":"session_exited"}))?
@@ -207,6 +222,8 @@ pub fn serve(name: &str, allow_ssh: bool, on_demand: bool) -> io::Result<()> {
         devices: Mutex::new(Devices::load(&account::directory(name)?)?),
         runtime,
         watches: Arc::default(),
+        #[cfg(windows)]
+        observers: observe::Hub::default(),
         workers: AtomicUsize::new(0),
         #[cfg(target_os = "linux")]
         shutdown: listener.shutdown_handle()?,

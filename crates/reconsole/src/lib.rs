@@ -91,15 +91,20 @@ impl Runtime {
         if !reconsole_tty::valid_name(namespace) {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid namespace"));
         }
-        Self::with_policy(Backend::new(namespace)?, generated)
+        Self::from_backend_with_legacy_instances(Backend::new(namespace)?, generated)
     }
 
     /// Open a namespace with an explicitly configured native backend.
     pub fn from_backend(backend: Backend) -> io::Result<Self> {
-        Self::with_policy(backend, |_| false)
+        Self::from_backend_with_legacy_instances(backend, |_| false)
     }
 
-    fn with_policy(backend: Backend, generated: fn(&str) -> bool) -> io::Result<Self> {
+    /// Use a configured backend with the same generated-name cleanup rules as
+    /// [Self::open_with_legacy_instances].
+    pub fn from_backend_with_legacy_instances(
+        backend: Backend,
+        generated: fn(&str) -> bool,
+    ) -> io::Result<Self> {
         let registry = Arc::new(Registry::new(backend, generated)?);
         registry.resume_cleanup()?;
         Ok(Self { registry })
@@ -289,6 +294,13 @@ impl Session {
         self.backend().snapshot(self.name())
     }
 
+    /// Like [`Self::snapshot`], but require the selected host's nonzero [`HostInfo::pid`].
+    /// A different host returns [`ErrorKind::AlreadyExists`] before reading its screen.
+    pub fn snapshot_for(&self, pid: u32) -> io::Result<Snapshot> {
+        check_pid(pid)?;
+        self.backend().snapshot_expected(self.name(), Some(pid))
+    }
+
     /// Start a fresh process from the saved program, arguments, working
     /// directory and history budget. Never stops or attaches to a live host.
     pub fn restart(&self) -> io::Result<()> {
@@ -347,6 +359,20 @@ impl Session {
             .map_err(|e| self.connection_error(e))
     }
 
+    /// Attach only to the selected host. Pass its nonzero [`HostInfo::pid`] and
+    /// either an initial `(columns, rows)` grid or `None` to keep the current size.
+    /// A replacement host returns [`ErrorKind::AlreadyExists`] before attach or resize.
+    pub fn attach_for(&self, pid: u32, size: Option<(u16, u16)>) -> io::Result<Terminal> {
+        check_pid(pid)?;
+        if let Some((cols, rows)) = size {
+            grid(cols, rows)?;
+        }
+        self.backend()
+            .attach_expected(self.name(), Some(pid), size)
+            .map(Terminal)
+            .map_err(|e| self.connection_error(e))
+    }
+
     /// Acquire the interactive seat and request typed display events.
     ///
     /// Only capabilities explicitly acknowledged by the host are used.
@@ -356,6 +382,16 @@ impl Session {
         grid(cols, rows)?;
         self.backend()
             .attach_view(self.name(), cols, rows)
+            .map(View::new)
+            .map_err(|e| self.connection_error(e))
+    }
+
+    /// Like [`Self::attach_view`], with the same host PID guard as [`Self::attach_for`].
+    pub fn attach_view_for(&self, pid: u32, cols: u16, rows: u16) -> io::Result<View> {
+        check_pid(pid)?;
+        grid(cols, rows)?;
+        self.backend()
+            .attach_view_expected(self.name(), Some(pid), cols, rows)
             .map(View::new)
             .map_err(|e| self.connection_error(e))
     }
@@ -383,6 +419,13 @@ impl Session {
     pub fn forget(&self) -> io::Result<()> {
         self.runtime.registry.forget(&self.name)
     }
+}
+
+fn check_pid(pid: u32) -> io::Result<()> {
+    if pid == 0 {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid host PID"));
+    }
+    Ok(())
 }
 
 fn grid(cols: u16, rows: u16) -> io::Result<()> {

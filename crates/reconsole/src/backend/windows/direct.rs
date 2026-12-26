@@ -153,7 +153,7 @@ impl DirectSession {
         if let Some((cols, rows)) = size {
             grid(cols, rows)?;
         }
-        WindowsTerminal::attach(&self.scope, &self.name, self.key()?, raw_params(size))
+        WindowsTerminal::attach(&self.scope, &self.name, self.key()?, raw_params(size), None)
             .map(Terminal)
     }
 
@@ -166,6 +166,7 @@ impl DirectSession {
             &self.name,
             self.key()?,
             view_params(cols, rows),
+            None,
         )?;
         Ok(View::new(terminal.into_view()))
     }

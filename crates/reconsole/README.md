@@ -100,6 +100,8 @@ For a known registration, `runtime.get("build")?.open()?` connects to the runnin
 
 Restart replays the saved program, arguments, original working directory and history budget (zero for older registrations), not shell state or previous scrollback. Only replay commands you intend to execute again. `attach()` and `detach()` never relaunch; `reconsole::is_session_exited(&error)` distinguishes a confirmed exit from a connection or credential failure. Use `forget()` after exit to discard the settings and free the name.
 
+For an action on a selected live row, pass its nonzero `host.pid` to `session.snapshot_for(pid)`, `session.attach_for(pid, Some((cols, rows)))` (or `None` to preserve the size), or `session.attach_view_for(pid, cols, rows)`. These check the host on the connection itself. A different PID returns `AlreadyExists` before reading the screen, taking the seat or resizing. Refresh the selection rather than retrying by name. The PID is not a credential or a permanent identifier.
+
 ## Rendering and scrollback
 
 Use `session.attach_view(cols, rows)` instead of `attach_sized` to request host scrollback and activity events. This still acquires only one interactive seat. Keep one `view.decoder()` per connection. Feed it every nonempty `view.read_chunk()` result in order, across timeouts, and call `finish()` at EOF. The chunks are **not** necessarily raw terminal output.
@@ -115,6 +117,8 @@ On Windows, `reconsole::windows::DirectSession` can open unregistered sessions w
 ## Deploy the host
 
 Cargo builds the library, not the adjacent host. Install the host in a trusted directory **next to the application executable**. Keep that location, identity and namespace stable across upgrades. Do not put secrets in arguments: the registry records them and the working directory.
+
+On Windows, two installations can share a single trusted host directory. Pass `reconsole::windows::WindowsBackend::with_host_directory(namespace, directory)?` to `Runtime::from_backend` with the absolute local installation directory containing the service's `OpenConsole.exe`. It replaces the adjacent location for both launch and verification. Never derive this path from a session, a remote client or a PATH search. Host account, logon, integrity and key checks still apply.
 
 | SDK 0.1 | Local host | Capabilities |
 | --- | --- | --- |

@@ -71,8 +71,10 @@ impl Grant {
             | "profile.start" | "profile.run" => unscoped_manage && unnamed,
             "start" | "run" if unnamed => unscoped_manage,
             "watch" => unnamed || name.is_some(),
-            "info" | "snapshot" => name.is_some(),
-            "attach" | "detach" | "resize" => name.is_some() && self.device.role != Role::Observe,
+            "info" | "snapshot" | "observe" => name.is_some(),
+            "attach" | "attach_for" | "detach" | "resize" => {
+                name.is_some() && self.device.role != Role::Observe
+            }
             "start" | "run" | "restart" | "open" | "kill" | "forget" => {
                 name.is_some() && self.device.role == Role::Manage
             }
@@ -336,6 +338,40 @@ mod tests {
         }
         grant.revoked.store(true, Ordering::Release);
         assert!(grant.authorize(&watch).is_err());
+    }
+
+    #[test]
+    fn screen_access_is_read_only_scoped_and_revocable() {
+        let mut grant = Grant {
+            device: Device {
+                name: "tablet".into(),
+                key: [1; 32],
+                role: Role::Observe,
+                session: None,
+            },
+            revoked: AtomicBool::new(false),
+        };
+        let observe = json!({"op":"observe","name":"WORK","pid":123});
+        let other = json!({"op":"observe","name":"other","pid":123});
+        for role in [Role::Observe, Role::Control, Role::Manage] {
+            grant.device.role = role;
+            grant.device.session = None;
+            grant.authorize(&observe).unwrap();
+            grant.authorize(&other).unwrap();
+            assert!(grant.authorize(&json!({"op":"observe","pid":123})).is_err());
+            grant.device.session = Some("work".into());
+            grant.authorize(&observe).unwrap();
+            assert_eq!(
+                grant.authorize(&other).unwrap_err().to_string(),
+                denied().to_string()
+            );
+            let attach = json!({"op":"attach_for","name":"work","pid":123});
+            assert_eq!(grant.authorize(&attach).is_ok(), role != Role::Observe);
+            let wrong = json!({"op":"attach_for","name":"other","pid":123});
+            assert!(grant.authorize(&wrong).is_err());
+        }
+        grant.revoked.store(true, Ordering::Release);
+        assert!(grant.authorize(&observe).is_err());
     }
 
     #[test]

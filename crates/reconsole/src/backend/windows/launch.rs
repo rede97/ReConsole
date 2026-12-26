@@ -179,13 +179,15 @@ impl Launch<'_> {
         history: usize,
         mut connect: impl FnMut(u32, Instant) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut exe = std::env::current_exe()?;
-        let image = match self.host {
+        let (exe, image) = match self.host {
             DirectHost::Adjacent => {
-                exe.set_file_name("OpenConsole.exe");
-                "OpenConsole.exe"
+                let exe = match session.scope.identity().installed_host() {
+                    Some(path) => path.to_owned(),
+                    None => std::env::current_exe()?.with_file_name("OpenConsole.exe"),
+                };
+                (exe, "OpenConsole.exe")
             }
-            DirectHost::Embedded => "openconsole-cpui.exe",
+            DirectHost::Embedded => (std::env::current_exe()?, "openconsole-cpui.exe"),
         };
         let mut line: Vec<_> = format!(
             "{image} --persistent {} --namespace {} --history {history}",
@@ -209,7 +211,7 @@ impl Launch<'_> {
             && program.as_ref() == crate::serial::MARKER
         {
             // The native parser expands environment variables. A serial
-            // launch must run only this exact adjacent image, never a saved
+            // launch must run only this exact trusted image, never a saved
             // program path or anything obtained from the caller's PATH.
             if session.key.is_none() || exe.as_os_str().as_encoded_bytes().contains(&b'%') {
                 return Err(ErrorKind::InvalidInput.into());

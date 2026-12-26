@@ -2,8 +2,8 @@
 //! executable owns the PTY and application independently of the SDK.
 use reconsole_tty::unix::{Channel, Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer};
 use reconsole_tty::{
-    HostInfo, SessionBackend, Snapshot, Terminal, authenticate_client, read_reply, valid_grid,
-    write_request,
+    Capabilities, HostInfo, SessionBackend, Snapshot, Terminal, authenticate_client, read_reply,
+    valid_grid, write_request,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -264,6 +264,56 @@ impl UnixBackend {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "session exited"))
     }
 
+    fn session_expected(&self, name: &str, expected: Option<u32>) -> io::Result<Session> {
+        let session = self.session(name)?;
+        // connect() verifies this credential's PID on both ctl and vt.
+        if expected.is_some_and(|pid| pid != session.pid) {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "session belongs to another host",
+            ));
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn snapshot_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+    ) -> io::Result<Snapshot> {
+        let value = self
+            .session_expected(name, expected)?
+            .request("session.snapshot", json!({"format":"json"}))?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    pub(crate) fn attach_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+        size: Option<(u16, u16)>,
+    ) -> io::Result<UnixTerminal> {
+        let session = self.session_expected(name, expected)?;
+        let params = match size {
+            Some((cols, rows)) => grid(cols, rows)?,
+            None => json!({}),
+        };
+        session.request("session.attach", params)?;
+        let vt = session.connect(Channel::Vt)?;
+        Ok(UnixTerminal { session, vt })
+    }
+
+    pub(crate) fn attach_view_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<(UnixTerminal, Capabilities)> {
+        let stream = self.attach_expected(name, expected, Some((cols, rows)))?;
+        Ok((stream, Capabilities::default()))
+    }
+
     // Keep the exclusive lock until the old inode has been unlinked or
     // retired. A killed host may have left this generation's sockets behind.
     fn retired(&self, name: &str) -> io::Result<File> {
@@ -460,10 +510,7 @@ impl SessionBackend for UnixBackend {
     }
 
     fn snapshot(&self, name: &str) -> io::Result<Snapshot> {
-        let value = self
-            .session(name)?
-            .request("session.snapshot", json!({"format":"json"}))?;
-        Ok(serde_json::from_value(value)?)
+        self.snapshot_expected(name, None)
     }
     fn terminate(&self, name: &str) -> io::Result<()> {
         self.session(name)?
@@ -481,14 +528,7 @@ impl SessionBackend for UnixBackend {
             .map(drop)
     }
     fn attach(&self, name: &str, size: Option<(u16, u16)>) -> io::Result<Self::Stream> {
-        let session = self.session(name)?;
-        let params = match size {
-            Some((cols, rows)) => grid(cols, rows)?,
-            None => json!({}),
-        };
-        session.request("session.attach", params)?;
-        let vt = session.connect(Channel::Vt)?;
-        Ok(UnixTerminal { session, vt })
+        self.attach_expected(name, None, size)
     }
 }
 

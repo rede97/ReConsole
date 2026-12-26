@@ -149,6 +149,14 @@ fn regular_file(file: &File) -> io::Result<Metadata> {
     Ok(meta)
 }
 
+/// A deliberately selected installation uses the same local, non-reparse
+/// file policy as device credentials, without loading the executable bytes.
+pub(super) fn open_local_image(path: &Path) -> io::Result<File> {
+    let file = open(path, Access::ReadDevice)?;
+    regular_file(&file)?;
+    Ok(file)
+}
+
 fn create(path: &Path) -> io::Result<File> {
     let security = Security::owner_only()?;
     open(path, Access::Create(&security.attributes()))

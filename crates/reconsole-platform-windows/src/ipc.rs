@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
@@ -195,6 +196,7 @@ pub struct Identity {
     token: OwnedHandle,
     image: Vec<u16>,
     embedded_host: bool,
+    installed_host: Option<(PathBuf, Vec<u16>)>,
 }
 
 /// A verified server process. Keep it alive across pipe handoffs to prevent
@@ -236,6 +238,7 @@ impl Identity {
             token: token(process)?,
             image: image(process, &mut [0; 32768])?.to_vec(),
             embedded_host: false,
+            installed_host: None,
         })
     }
 
@@ -263,6 +266,42 @@ impl Identity {
         )?;
         self.embedded_host = true;
         Ok(self)
+    }
+
+    /// Select one trusted local installation instead of the adjacent image.
+    /// The caller must choose this directory, never a session or a pipe peer.
+    /// Query the same native path representation used for the peer check.
+    pub fn with_host_directory(mut self, directory: &Path) -> io::Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+        if !directory.is_absolute() || self.embedded_host {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let exe = std::path::absolute(directory.join("OpenConsole.exe"))?;
+        let file = crate::credential::open_local_image(&exe)?;
+        let mut path = vec![0u16; 32768];
+        // SAFETY: file stays open; the supplied length is in UTF-16 units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_NT,
+            )
+        } as usize;
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n >= path.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        path.truncate(n);
+        self.installed_host = Some((exe, path));
+        Ok(self)
+    }
+
+    /// The only host to launch when an installation has been explicitly selected.
+    pub fn installed_host(&self) -> Option<&Path> {
+        self.installed_host.as_ref().map(|(exe, _)| exe.as_path())
     }
 
     /// Verify the server's token, host image and optional expected PID.
@@ -356,6 +395,13 @@ impl Identity {
                 }
                 let mut buffer = [0; 32768];
                 let actual = image(process.as_raw_handle(), &mut buffer)?;
+                if let Some((_, trusted)) = &self.installed_host {
+                    require(
+                        actual == trusted.as_slice(),
+                        "pipe server is not the selected OpenConsole.exe",
+                    )?;
+                    return Ok((process, local));
+                }
                 if self.embedded_host && actual == self.image {
                     return Ok((process, local));
                 }

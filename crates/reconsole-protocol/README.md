@@ -16,7 +16,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Each frame starts with a little-endian `u32` length. Ordinary requests are limited to 64 KiB and replies to 16 MiB. After `run`, `recent.run`, `profile.run`, `attach` or `open` succeeds with `{"ok":true}`, output is raw VT. Client input remains framed: decode it with `Input::decode`. An empty input frame detaches; an empty watch frame is a heartbeat.
+Each frame starts with a little-endian `u32` length. Ordinary requests are limited to 64 KiB and replies to 16 MiB. After `run`, `recent.run`, `profile.run`, `attach`, `attach_for` or `open` succeeds with `{"ok":true}`, output is raw VT. Client input remains framed: decode it with `Input::decode`. An empty input frame detaches; an empty `watch` or `observe` frame is a heartbeat.
 
 ## Launching sessions
 
@@ -26,7 +26,11 @@ Omit `name` (do not send null) to create a fresh, independently addressable sess
 
 Device launches require **manage** access. A scoped manager can operate only on its authorized name. Only the local owner and approved **unscoped manage** devices may omit the name on `start` or `run`, or use any `recent.*` operation.
 
-`attach` and `detach` never start a process. Their error response includes `"code":"session_exited"` on confirmed exit; do not infer exit from a broken connection.
+`attach`, `attach_for` and `detach` never start a process. Their error response includes `"code":"session_exited"` on confirmed exit; do not infer exit from a broken connection.
+
+When acting on a selected row, send `{"op":"attach_for","name":"work","pid":123}`. `pid` is required: the live **host** PID from `info`, `list` or `watch`, not the shell PID. It must be an integer in `1..=4294967295`. Optional `cols` and `rows` still travel together. Like `attach`, this requires control or manage access and rejects an occupied seat without detaching anyone. The service checks the host on the connection before attaching or resizing. A PID does not confer access or identify a process forever.
+
+Use the distinct operation so older managers reject the request instead of ignoring an unknown field. Do not send a PID with the original name-only `attach`. Refresh the row after a mismatch; never fall back to `attach` or `open` on failure.
 
 For remote use, authenticate the SSH host and account first. Use the fixed `reconsole bridge SERVICE` command (`reconsole.exe` on Windows) with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
 
@@ -77,6 +81,14 @@ Only the local owner and approved **unscoped manage** devices may use `fs.*`. Us
 | `{"op":"fs.stat","path":"/srv/app"}` | `{"path":"/srv/app","type":"directory"}` |
 
 `limit` defaults to 200 (1–500). Entries are sorted by UTF-8 name. For each subsequent page, send the preceding `next` as `after` on the same path until `next` is null. Pages are not a filesystem snapshot. Pass a selected entry's `path` unchanged as `cwd` in `start` or `run`; creation can still fail if permissions or contents change.
+
+## Observe
+
+On a Windows server, send `{"op":"observe","name":"work","pid":123}` on a separate authenticated connection. Both fields are required. Use the same `host.pid` as for `attach_for`. The local owner or any approved device (including read-only) can observe an authorized name. A scoped device must specify its matching name; a PID never bypasses scope. Linux services return an explicit unsupported error.
+
+After `{"ok":true}`, read ordinary length-prefixed frames up to 16 MiB. Send **nothing** else. The first nonempty data frame and every replacement are complete screen snapshots like `{"text":"ready","cols":80,"rows":24,"page":"main","cursor":{"x":5,"y":0,"visible":true}}`, not `ok` wrappers, `watch` deltas or VT. Render `text` as plain text. Other fields depend on the host. Ignore empty heartbeat frames. An `{"error":"…"}` frame or EOF ends the stream; discard the page and refresh state rather than following a reused name. Close the connection to unsubscribe.
+
+This samples the active page, not history or every intermediate write. A reader never acquires the interactive seat and may coexist with its occupant. Input, resize and detach frames are **not** supported on this channel. To interact, open a separate authorized `attach_for` connection. Upgrade both the server's manager and SSH bridge together; the native v1 host needs no change.
 
 ## Watch
 

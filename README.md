@@ -153,6 +153,10 @@ reconsole watch
 
 GUI 可以订阅一条 `watch` 流获取所有获准会话的状态；仅获单个会话授权的设备使用 `watch work`。CLI 逐行输出 JSON。第一条 `initial` 是完整基线，后续 `change` 只包含变化的 `sessions` 和移除的名称 `removed`。`exited` 表示注册仍在。重新连接时丢弃旧基线。Rust 客户端可以直接使用 [状态订阅接口](crates/reconsole-protocol/README.md#watch) 合并事件，不必启动终端界面。[协议示例](docs/architecture.md#状态订阅已实现)
 
+Windows 上，GUI 还可用 [observe 接口](crates/reconsole-protocol/README.md#observe) 持续只读查看所选会话的当前屏幕，即使别的客户端正在输入。`watch` 仍只报告状态；`reconsole snapshot work` 仍是单次读取。只读设备可用 `reconsole pair --session work` 申请限定名称的邀请，无需授予控制权限。观察流不支持输入或调整大小，也不会抢占交互连接。
+
+使用该接口或按宿主 PID 接入（`attach_for`）前，请在服务器上同时升级管理器和 SSH 桥接程序（同一个 `reconsole.exe`）；旧管理器会拒绝新操作。手动部署时先执行 `reconsole --service NAME service stop`，替换管理程序后执行 `reconsole --service NAME service start --allow-ssh`（仅本机使用时省略 `--allow-ssh`）。不用替换正在运行的 `OpenConsole.exe`，也不用重建会话。
+
 ## 安装与卸载
 
 **每位用户独立安装、独立运行。** 不需要以管理员身份运行 ReConsole，也没有一个以 SYSTEM 身份替所有人执行命令的进程。Alice 和 Bob 可以各自选择版本、设置和会话名称。
@@ -252,7 +256,7 @@ reconsole --ssh user@server --device phone.rckey attach work
 
 默认只读。`--control` 增加接入、输入、分离和缩放；`--manage` 还可创建、停止、重建和清理会话。因为可能启动程序，`run`、`open` 和 `start` 都需要管理权限。`--session work` 仅允许访问该名称，同名重建仍在授权范围内。
 
-`reconsole pair cancel` 取消邀请。`reconsole devices revoke phone` 撤销设备并断开其交互流，不终止程序。Windows 密钥受 DPAPI 保护；Linux 使用当前用户的 `0600` 私钥文件，请放在仅本人可写的目录。丢失后应撤销并重新配对。
+`reconsole pair cancel` 取消邀请。`reconsole devices revoke phone` 撤销设备并断开其交互流、状态订阅和屏幕观察流，不终止程序。Windows 密钥受 DPAPI 保护；Linux 使用当前用户的 `0600` 私钥文件，请放在仅本人可写的目录。丢失后应撤销并重新配对。
 
 两端使用相同 `--service NAME`。远端程序不在 PATH 时可指定 `--remote D:/Tools/reconsole.exe`，路径不能含空格或 Shell 表达式。`--ssh-config FILE` 指定本地 SSH 配置。
 

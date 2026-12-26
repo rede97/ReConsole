@@ -3,7 +3,7 @@ use crate::platform::{account, device::Identity, ipc};
 use reconsole_protocol::device;
 use reconsole_protocol::{Input, MAX_REPLY, MAX_REQUEST, read_frame, valid_name, write_frame};
 use serde_json::{Value, json};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -24,14 +24,16 @@ type Size = (u16, u16);
 enum Mode {
     Call,
     Attach,
-    Watch,
+    Subscription,
 }
 
 impl Mode {
     fn for_request(request: &Value) -> Self {
         match request["op"].as_str() {
-            Some("attach" | "open" | "run" | "recent.run" | "profile.run") => Self::Attach,
-            Some("watch") => Self::Watch,
+            Some("attach" | "attach_for" | "open" | "run" | "recent.run" | "profile.run") => {
+                Self::Attach
+            }
+            Some("watch" | "observe") => Self::Subscription,
             _ => Self::Call,
         }
     }
@@ -208,7 +210,7 @@ fn exchange(
     auth: Option<(&str, &Identity)>,
 ) -> io::Result<Value> {
     let result = begin(&mut reader, &mut writer, request, auth)?;
-    if mode == Mode::Watch {
+    if mode == Mode::Subscription {
         let mut output = io::stdout().lock();
         loop {
             writeln!(
@@ -398,12 +400,19 @@ pub fn bridge(service: &str) -> io::Result<()> {
     match mode {
         Mode::Call => Ok(()),
         Mode::Attach => relay(pipe.try_clone()?, pipe, true, None),
-        Mode::Watch => loop {
-            // Preserve length framing and idle heartbeats across the SSH channel.
-            let event = read_frame(&mut pipe, MAX_REPLY)?;
-            write_frame(&mut out, &event)?;
-        },
+        Mode::Subscription => forward_frames(&mut pipe, &mut out),
     }
+}
+
+// Read only the service side. SSH stdin has no meaning after the proof, not
+// even an empty detach or resize frame. EOF between frames is a clean close.
+fn forward_frames(input: impl Read, out: &mut impl Write) -> io::Result<()> {
+    let mut reader = io::BufReader::new(input);
+    while !reader.fill_buf()?.is_empty() {
+        let frame = read_frame(&mut reader, MAX_REPLY)?;
+        write_frame(out, &frame)?;
+    }
+    Ok(())
 }
 
 fn relay(
@@ -489,6 +498,34 @@ fn copy_input(bridge: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_preserves_heartbeats_and_stops_only_at_a_frame_boundary() {
+        let req = json!({"op":"observe","name":"work","pid":123});
+        assert!(Mode::for_request(&req) == Mode::Subscription);
+        let mut input = Vec::new();
+        write_frame(&mut input, br#"{"text":"line 1"}"#).unwrap();
+        write_frame(&mut input, &[]).unwrap();
+        write_frame(&mut input, br#"{"text":"line 2"}"#).unwrap();
+        write_frame(&mut input, br#"{"error":"session exited"}"#).unwrap();
+        let mut out = Vec::new();
+        forward_frames(&input[..], &mut out).unwrap();
+        assert_eq!(out, input);
+        input.pop();
+        assert_eq!(
+            forward_frames(&input[..], &mut io::sink())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let oversized = ((MAX_REPLY + 1) as u32).to_le_bytes();
+        assert_eq!(
+            forward_frames(&oversized[..], &mut io::sink())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn only_confirmed_exits_offer_a_scoped_recovery_command() {

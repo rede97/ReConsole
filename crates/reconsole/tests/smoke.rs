@@ -371,6 +371,10 @@ fn persistent_shell() -> io::Result<()> {
     wait_for(&session, Status::Attached)?;
     assert!(session.open().is_err());
     assert_eq!(
+        session.attach_for(pid, None).err().unwrap().kind(),
+        ErrorKind::ResourceBusy
+    );
+    assert_eq!(
         session.restart().unwrap_err().kind(),
         ErrorKind::AlreadyExists
     );
@@ -383,6 +387,20 @@ fn persistent_shell() -> io::Result<()> {
     interact(&mut terminal)?;
     #[cfg(windows)]
     assert!(session.snapshot()?.text.contains("sdk-ok"));
+    #[cfg(windows)]
+    std::thread::scope(|scope| {
+        let together = std::sync::Arc::new(std::sync::Barrier::new(4));
+        for _ in 0..4 {
+            let together = together.clone();
+            let session = &session;
+            scope.spawn(move || {
+                together.wait();
+                for _ in 0..4 {
+                    assert!(session.snapshot_for(pid).unwrap().text.contains("sdk-ok"));
+                }
+            });
+        }
+    });
     #[cfg(unix)]
     assert_eq!(
         session.snapshot().unwrap_err().kind(),
@@ -462,6 +480,25 @@ fn persistent_shell() -> io::Result<()> {
     assert_eq!(fresh.cwd, saved.cwd);
     let fresh_host = fresh.host.unwrap();
     assert_ne!(fresh_host.pid, pid);
+    // A stale selection must not expose the replacement's screen, claim its
+    // seat or apply a resize, even when the name is still registered.
+    for error in [
+        session.snapshot_for(pid).unwrap_err(),
+        session.attach_for(pid, Some((77, 21))).err().unwrap(),
+        session.attach_view_for(pid, 77, 21).err().unwrap(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{error}");
+    }
+    let unchanged = session.info()?.host.unwrap();
+    assert!(!unchanged.attached);
+    assert_eq!(
+        (unchanged.cols, unchanged.rows),
+        (fresh_host.cols, fresh_host.rows)
+    );
+    let view = session.attach_view_for(fresh_host.pid, 77, 21)?;
+    wait_for(&session, Status::Attached)?;
+    drop(view);
+    wait_for(&session, Status::Detached)?;
     assert_eq!(
         session.restart().unwrap_err().kind(),
         ErrorKind::AlreadyExists

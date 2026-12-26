@@ -12,6 +12,8 @@ pub(super) enum Reply {
     Data(Vec<u8>),
     Attached(Terminal),
     Watch(Option<String>),
+    #[cfg(windows)]
+    Observe(Session, u32),
 }
 
 impl Reply {
@@ -41,6 +43,14 @@ fn grid(req: &Value) -> io::Result<(u16, u16)> {
         return Err(invalid("invalid terminal grid"));
     }
     Ok((cols, rows))
+}
+
+fn host_pid(req: &Value) -> io::Result<u32> {
+    req["pid"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n != 0)
+        .ok_or_else(|| invalid("expected a nonzero host PID"))
 }
 
 fn recent_id(req: &Value) -> io::Result<&str> {
@@ -172,6 +182,18 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         "fs.stat" => return fs::stat(string(req, "path")?),
         "list" => return Reply::data(runtime.sessions()?),
         "watch" if req.get("name").is_none() => return Ok(Reply::Watch(None)),
+        #[cfg(windows)]
+        "observe" => {
+            let pid = host_pid(req)?;
+            return Ok(Reply::Observe(runtime.get(string(req, "name")?)?, pid));
+        }
+        #[cfg(not(windows))]
+        "observe" => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "screen observation requires a Windows host",
+            ));
+        }
         _ => {}
     }
     if matches!(
@@ -183,6 +205,7 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
             | "profile.start"
             | "profile.run"
             | "attach"
+            | "attach_for"
             | "open"
     ) {
         let sized = req.get("cols").is_some() || req.get("rows").is_some();
@@ -197,6 +220,10 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
             ("start" | "recent.start" | "profile.start", _) => return Reply::data(session.info()?),
             ("open", Some((cols, rows))) => session.open_sized(cols, rows)?,
             ("open", None) => session.open()?,
+            ("attach_for", _) => session.attach_for(host_pid(req)?, size)?,
+            ("attach", _) if req.get("pid").is_some() => {
+                return Err(invalid("use attach_for to select a host PID"));
+            }
             (_, Some((cols, rows))) => session.attach_sized(cols, rows)?,
             (_, None) => session.attach()?,
         };
@@ -282,6 +309,22 @@ mod tests {
             json!("a".repeat(65)),
         ] {
             assert!(recent_id(&json!({"id":id})).is_err());
+        }
+    }
+
+    #[test]
+    fn host_pid_never_truncates_or_coerces_a_stale_selection() {
+        assert_eq!(host_pid(&json!({"pid":u32::MAX})).unwrap(), u32::MAX);
+        for req in [
+            json!({}),
+            json!({"pid":null}),
+            json!({"pid":"42"}),
+            json!({"pid":-1}),
+            json!({"pid":0}),
+            json!({"pid":2.5}),
+            json!({"pid":4294967297_u64}),
+        ] {
+            assert!(host_pid(&req).is_err());
         }
     }
 

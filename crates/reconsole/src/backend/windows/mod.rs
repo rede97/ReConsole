@@ -28,7 +28,17 @@ pub struct WindowsBackend {
 impl WindowsBackend {
     /// Resolve the current identity and registry path without starting a host.
     pub fn new(service: &str) -> io::Result<Self> {
-        let scope = Namespace::current(service)?;
+        Self::from_scope(Namespace::current(service)?)
+    }
+
+    /// Share a trusted ReConsole installation with a separately installed app.
+    /// All launches and pipe peer checks use only that directory's OpenConsole.exe.
+    pub fn with_host_directory(service: &str, directory: &Path) -> io::Result<Self> {
+        let identity = ipc::Identity::current()?.with_host_directory(directory)?;
+        Self::from_scope(Namespace::with_identity(service, identity)?)
+    }
+
+    fn from_scope(scope: Namespace) -> io::Result<Self> {
         let local = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| io::Error::other("LOCALAPPDATA unavailable"))?;
         let directory = Path::new(&local)
@@ -58,6 +68,49 @@ impl WindowsBackend {
 
     fn key(&self, name: &str) -> io::Result<Secret> {
         credential::load_host(&self.key_path(name)?, self.scope.prefix().as_bytes())
+    }
+
+    pub(crate) fn snapshot_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+    ) -> io::Result<Snapshot> {
+        let key = self.key(name)?;
+        Ok(serde_json::from_value(
+            Session::new(&self.scope, name, Some(&key)).snapshot(expected)?,
+        )?)
+    }
+
+    pub(crate) fn attach_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+        size: Option<(u16, u16)>,
+    ) -> io::Result<WindowsTerminal> {
+        WindowsTerminal::attach(
+            &self.scope,
+            name,
+            Some(self.key(name)?),
+            raw_params(size),
+            expected,
+        )
+    }
+
+    pub(crate) fn attach_view_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<(WindowsTerminal, Capabilities)> {
+        WindowsTerminal::attach(
+            &self.scope,
+            name,
+            Some(self.key(name)?),
+            view_params(cols, rows),
+            expected,
+        )
+        .map(WindowsTerminal::into_view)
     }
 
     pub(crate) fn serial_settings(&self, name: &str) -> io::Result<crate::serial::Settings> {
@@ -156,10 +209,7 @@ impl SessionBackend for WindowsBackend {
         fs::remove_file(self.key_path(name)?)
     }
     fn snapshot(&self, name: &str) -> io::Result<Snapshot> {
-        let key = self.key(name)?;
-        Ok(serde_json::from_value(
-            Session::new(&self.scope, name, Some(&key)).snapshot()?,
-        )?)
+        self.snapshot_expected(name, None)
     }
     fn resize(&self, name: &str, cols: u16, rows: u16) -> io::Result<()> {
         Session::new(&self.scope, name, Some(&self.key(name)?)).resize(cols, rows, None)
@@ -171,7 +221,7 @@ impl SessionBackend for WindowsBackend {
         Session::new(&self.scope, name, Some(&self.key(name)?)).terminate()
     }
     fn attach(&self, name: &str, size: Option<(u16, u16)>) -> io::Result<Self::Stream> {
-        WindowsTerminal::attach(&self.scope, name, Some(self.key(name)?), raw_params(size))
+        self.attach_expected(name, None, size)
     }
 
     fn attach_view(
@@ -180,13 +230,7 @@ impl SessionBackend for WindowsBackend {
         cols: u16,
         rows: u16,
     ) -> io::Result<(Self::Stream, Capabilities)> {
-        WindowsTerminal::attach(
-            &self.scope,
-            name,
-            Some(self.key(name)?),
-            view_params(cols, rows),
-        )
-        .map(WindowsTerminal::into_view)
+        self.attach_view_expected(name, None, cols, rows)
     }
 }
 
@@ -218,10 +262,11 @@ impl WindowsTerminal {
         name: &str,
         key: Option<Secret>,
         params: Value,
+        expected: Option<u32>,
     ) -> io::Result<Self> {
         let attachment = Session::new(scope, name, key.as_ref()).attach(
             params,
-            None,
+            expected,
             Instant::now() + TIMEOUT,
         )?;
         Ok(Self::new(scope, name, key, attachment))
