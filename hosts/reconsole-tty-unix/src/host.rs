@@ -2,6 +2,7 @@ use crate::pty::Pty;
 use reconsole_tty::unix::{Channel, Namespace, TIMEOUT, Timed, peer};
 use reconsole_tty::{CHUNK_LIMIT, authenticate_server, read_server_request, write_reply};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::ops::Range;
@@ -108,10 +109,14 @@ struct Host {
 }
 
 impl Host {
-    fn open() -> io::Result<Self> {
-        let mut args = std::env::args().skip(1);
-        let scope = Namespace::new(&args.next().ok_or(ErrorKind::InvalidInput)?)?;
-        let name = args.next().ok_or(ErrorKind::InvalidInput)?;
+    fn open(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let mut next_name = || {
+            args.next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or(ErrorKind::InvalidInput)
+        };
+        let scope = Namespace::new(&next_name()?)?;
+        let name = next_name()?;
         let reg = Registration::create(scope.key_path(&name)?)?;
         let inode = reg.file.metadata()?.ino();
         let ctl = Listener::bind(scope.socket(inode, Channel::Control))?;
@@ -342,7 +347,9 @@ fn watch(fd: i32, events: i16) -> libc::pollfd {
     }
 }
 
-pub fn run() -> io::Result<()> {
+/// Serve one session using the inherited bootstrap socket on stdin.
+/// Arguments start with the namespace and session name, then the program and its argv.
+pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let startup = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let pid = peer(&startup, Some(unsafe { libc::getppid() } as u32))?;
     // Keep fd 0 occupied, but don't retain a duplicate of the bootstrap socket
@@ -352,7 +359,7 @@ pub fn run() -> io::Result<()> {
     }
     let mut io = Timed::new(&startup, TIMEOUT);
     let id = Value::from(1);
-    let mut host = match Host::open() {
+    let mut host = match Host::open(args) {
         Ok(host) => host,
         Err(e) => {
             write_reply(&mut io, &id, Err((-32000, &e.to_string())))?;

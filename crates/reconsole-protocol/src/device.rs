@@ -59,16 +59,6 @@ pub fn fingerprint(public: &[u8; 32]) -> String {
     value
 }
 
-/// The desktop user enters the value displayed on the enrolling device.
-/// This is a public comparison string, never a substitute for the signature.
-pub fn confirmation(packet: &[u8]) -> String {
-    let digest = Sha256::digest(packet);
-    format!(
-        "{:08}",
-        u64::from_be_bytes(digest[..8].try_into().unwrap()) % 100_000_000
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,9 @@ winresource.workspace = true
 name = "reconsole"
 path = "src/main.rs"
 
+[features]
+single-binary = ["dep:reconsole-tty-unix"]
+
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 getrandom = "0.4"
@@ -25,6 +28,7 @@ serde_json.workspace = true
 close_fds = "0.3.2"
 libc = "0.2"
 reconsole-tty = { workspace = true, features = ["unix"] }
+reconsole-tty-unix = { path = "../../hosts/reconsole-tty-unix", optional = true }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]

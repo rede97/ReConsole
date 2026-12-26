@@ -48,7 +48,7 @@ impl Service {
         let req: Value = serde_json::from_slice(bytes)?;
         let mut devices = self.devices.lock().unwrap();
         if req["op"] == "pair.submit" {
-            return devices.submit(key, &req, &packet).and_then(Reply::data);
+            return devices.submit(key, &req).and_then(Reply::data);
         }
         let grant = devices.grant(&key)?;
         drop(devices);
@@ -210,11 +210,16 @@ pub fn serve(name: &str, allow_ssh: bool, on_demand: bool) -> io::Result<()> {
     #[cfg(windows)]
     let runtime = Runtime::open(name)?;
     #[cfg(target_os = "linux")]
-    let runtime = if std::env::var_os("RECONSOLE_SYSTEMD").as_deref() == Some("1".as_ref()) {
-        let backend = reconsole::unix::UnixBackend::new(name)?.with_systemd_scopes()?;
+    let runtime = {
+        let mut backend = reconsole::unix::UnixBackend::new(name)?;
+        #[cfg(feature = "single-binary")]
+        {
+            backend = backend.with_host_subcommand(crate::PTY_HOST);
+        }
+        if std::env::var_os("RECONSOLE_SYSTEMD").as_deref() == Some("1".as_ref()) {
+            backend = backend.with_systemd_scopes()?;
+        }
         Runtime::from_backend(backend)?
-    } else {
-        Runtime::open(name)?
     };
     let service = Arc::new(Service {
         name: name.to_owned(),

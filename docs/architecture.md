@@ -91,7 +91,9 @@ SDK 提供两个不混用的接口。`attach()` 和 `attach_sized()` 只消费�
 
 ### Unix：Linux 和 macOS PTY 与后续设计
 
-当前 SDK 直接启动相邻 `reconsole-pty`，每个会话一个进程，独占 PTY master。已支持分离期间排空输出、独占接入、双向实时流、网格调整、进程退出和 SDK 重启后重连。使用 `$XDG_RUNTIME_DIR/reconsole` 私有目录（0700）、0600 会话密钥和本机 Unix 流套接字。未设置运行目录时 Linux 使用 `/tmp/reconsole-<UID>`，macOS 使用 `/private/tmp/reconsole-<UID>`。Unix 与 Windows 共享 `ctl` 和 `vt` 语义。Linux 通过 `SO_PEERCRED`、macOS 通过 `LOCAL_PEERCRED` 和 `LOCAL_PEERPID` 检查对端。Linux 另用 `PR_SET_PDEATHSIG` 避免宿主意外退出后遗留 Shell，macOS 没有此保证。
+SDK 应用和 Linux 完整包默认启动相邻的 `reconsole-pty`。Linux 服务可选 `single-binary` 构建：管理器为每个会话用内部子命令重新执行自身，在新进程中运行同一套 PTY 宿主，不查找或释放独立的 `reconsole-pty`。单文件只合并部署文件，不合并进程。每个宿主仍独占一个 PTY master，管理器退出后可重新接入原宿主和 Shell。
+
+两种部署都支持分离期间排空输出、独占接入、双向实时流、网格调整、进程退出和重连。使用 `$XDG_RUNTIME_DIR/reconsole` 私有目录（0700）、0600 会话密钥和本机 Unix 流套接字。未设置运行目录时 Linux 使用 `/tmp/reconsole-<UID>`，macOS 使用 `/private/tmp/reconsole-<UID>`。Unix 与 Windows 共享 `ctl` 和 `vt` 语义。Linux 通过 `SO_PEERCRED`、macOS 通过 `LOCAL_PEERCRED` 和 `LOCAL_PEERPID` 检查对端。Linux 另用 `PR_SET_PDEATHSIG` 避免宿主意外退出后遗留 Shell，macOS 没有此保证。
 
 Linux 的宿主和 SDK 客户端均以 glibc 2.17 为发布基线。启动时 SDK 隔离标准流之外的文件描述符；内核不支持 `close_range(CLOSE_RANGE_CLOEXEC)` 时逐个设置 `FD_CLOEXEC`，不要求 Linux 5.11。
 
@@ -160,7 +162,7 @@ flowchart LR
 
 ### Linux 用户服务部署设计
 
-1. **安装**：[按架构下载完整包](../README.md#linux)，核对 `SHA256SUMS`。Bash 脚本将管理器和配套宿主放到 `~/.local/lib/reconsole/releases/`，切换 `current`，入口为 `~/.local/bin/reconsole`。仅管理当前账户的默认实例，不使用 `sudo`，不修改系统 SSH 配置。
+1. **部署**：[按架构选择发行文件](../README.md#linux)，核对 `SHA256SUMS`。单文件版可在私有目录重命名为 `reconsole`，`chmod +x reconsole` 后用 `./reconsole service start` 手动启动，不需要安装脚本。完整包的 Bash 脚本将管理器和配套宿主放到 `~/.local/lib/reconsole/releases/`，切换 `current`，入口为 `~/.local/bin/reconsole`。安装器仅管理当前账户的默认实例，不使用 `sudo`，不修改系统 SSH 配置。两种版本并行时使用不同目录和 `--service` 名称。
 2. **身份与状态**：管理器拒绝 root 和变更身份运行。持久授权和实例锁存放在登录账户的 `~/.reconsole/services/service-<name>/`。套接字 `manager.sock`、宿主凭据及会话注册在 `$XDG_RUNTIME_DIR/reconsole/<name>/`。未设置时优先选已有的 `/run/user/<uid>`，否则回退 `/tmp/reconsole-<uid>/<name>/`。运行目录必须私有且跨重启保持一致。双端验证内核 UID、PID、程序文件和实例名；桥接入口与所有者入口区分，远程数据不能指定入口。
 3. **生命周期**：用户单元 `reconsole@default.service` 运行前台管理器，异常退出时由 systemd 恢复。由该单元或按需服务启动的每个宿主经 `systemd-run --user --scope` 移入独立作用域后原位执行，保留启动握手的 PID、工作目录和描述符。创建作用域失败时不降级。`setsid()` 只能脱离控制终端，不能脱离服务的 cgroup。
 4. **无人登录**：默认跟随用户登录。需要开机启动且注销后继续运行时，由用户或管理员按系统策略显式启用 [`loginctl enable-linger`](https://man7.org/linux/man-pages/man1/loginctl.1.html)。它影响该账户的全部用户服务，安装和卸载都不会更改。无 systemd 用户管理器时可便携安装，不承诺注销保活。
@@ -176,8 +178,8 @@ flowchart LR
 
 `--allow-ssh` 只开放签名设备入口，不授予管理权限。Windows 额外校验登录 SID，跨登录请求必须进行设备握手。Linux 以 UID 隔离账户，同 UID 的本机 CLI 按所有者处理。两端的 `bridge` 都拒绝转发未签名的本机命令。Windows 私钥由 DPAPI 保护；Linux 私钥使用本地 `0600` 文件，不做磁盘加密。
 
-1. 本机 `pair` 创建服务级邀请。二维码内容为 `reconsole:pair:v1:<service>:<128 位随机数的小写十六进制>`，手输码为八位十进制数。SSH 目标及主机指纹通过已验证的 SSH 配置选择，不从二维码执行任何命令。一次只能有一份邀请；有效期 120 秒，累计五次错误即作废。
-2. 客户端创建 Ed25519 密钥对，通过已验证的 SSH 连接提交签名的 `{"op":"pair.submit","name":"phone","invite":"…"}`。首次成功提交立即锁定设备，扫码和手输不能各自兑换。设备显示签名包 SHA-256 前八字节按大端整数模一亿得到的八位校验码。桌面核对设备名、范围和角色，输入此码批准，过期后不能批准。服务重启不保留待批准的邀请。
+1. 本机 `pair` 为整个服务实例创建一次性配对 Key。可复制的文本与二维码内容均为 `reconsole:pair:v1:<service>:<128 位随机数的小写十六进制>`。仅在明确指定 `--digits` 时改为生成 8 位数字码，不同时发行长 Key。SSH 目标及主机指纹通过已验证的 SSH 配置选择，不从二维码执行任何命令。一次只能有一份邀请；从创建到批准共 600 秒，累计五次错误即作废。
+2. 客户端创建 Ed25519 密钥对，通过已验证的 SSH 连接提交签名的 `{"op":"pair.submit","name":"phone","invite":"…"}`。首次成功提交立即消耗 Key 并锁定设备，不延长时限。两端分别显示设备公钥指纹；所有者核对后用设备名和完整指纹批准。过期、取消或重启后不能批准。新设备获得所有会话的管理权限，旧授权不变。带旧版角色或范围参数的创建请求会被拒绝，不会默认为更宽的授权。
 3. 服务器保存设备公钥、名称、角色和可选会话名，不保存设备私钥。Windows 客户端用当前用户 DPAPI 保护私钥种子，密钥文件独占新建。每次请求使用独立挑战，无可重放的长期 bearer token。设备权限按服务实例和可选名称限制，不按 PID；同名会话重新创建仍会匹配。
 4. 观察者只读元数据和当前屏幕；控制者还可输入、接入、分离和调整网格；管理者还可创建、结束、重建和清除会话。`run`、`open` 和 `start` 都可能启动程序，均要求管理权限。任何设备均不能管理其他设备或停止服务。限定会话名的设备不得列出全部会话。撤销删除公钥记录，已有转发循环检查撤销标志并关闭，不终止宿主。
 5. 这是服务协议内的访问控制，不是对任意同用户代码的沙箱。持有不受限 SSH Shell 的用户仍能以该账号执行程序、读写其文件。撤销设备不能替代撤销 SSH 凭据。

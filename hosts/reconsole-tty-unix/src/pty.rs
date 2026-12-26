@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -22,7 +23,7 @@ fn window(cols: u16, rows: u16) -> libc::winsize {
 }
 
 impl Pty {
-    pub fn spawn(mut args: impl Iterator<Item = String>) -> io::Result<Self> {
+    pub fn spawn(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let program = args.next().ok_or(ErrorKind::InvalidInput)?;
         let (cols, rows) = (80, 24);
         let (mut master, mut slave) = (-1, -1);

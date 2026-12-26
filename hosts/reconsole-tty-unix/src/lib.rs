@@ -1,0 +1,7 @@
+//! One detached Unix PTY owner per session, launched by the `reconsole` SDK.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+mod host;
+mod pty;
+
+pub use host::run;

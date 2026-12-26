@@ -150,7 +150,7 @@ fn begin(
     request: &[u8],
     auth: Option<(&str, &Identity)>,
 ) -> io::Result<Value> {
-    let mut confirmation = None;
+    let mut public_key = None;
     if let Some((service, key)) = auth {
         write_frame(&mut writer, device::HELLO)?;
         let mut nonce = read_frame(&mut reader, MAX_REPLY)?;
@@ -167,10 +167,7 @@ fn begin(
         let packet = key.sign(service, device_challenge(&nonce)?, request);
         // Derive the displayed fingerprint from our own signing key, not
         // from a name or fingerprint asserted by the remote endpoint.
-        confirmation = Some((
-            device::confirmation(&packet),
-            <[u8; 32]>::try_from(&packet[..32]).unwrap(),
-        ));
+        public_key = Some(<[u8; 32]>::try_from(&packet[..32]).unwrap());
         write_frame(&mut writer, &packet)?;
     } else {
         write_frame(&mut writer, request)?;
@@ -193,9 +190,8 @@ fn begin(
         ));
     };
     if result.get("pending").is_some()
-        && let Some((check, public)) = confirmation
+        && let Some(public) = public_key
     {
-        result["confirmation"] = json!(check);
         result["fingerprint"] = json!(device::fingerprint(&public));
     }
     Ok(result.take())

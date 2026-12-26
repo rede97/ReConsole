@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const TTL: Duration = Duration::from_secs(120);
+const TTL: Duration = Duration::from_secs(10 * 60);
 const ATTEMPTS: u8 = 5;
 
 pub fn denied() -> io::Error {
@@ -89,22 +89,16 @@ impl Grant {
 }
 
 struct Invite {
+    // A non-secret handle for owner UIs. Never return the key from `devices`.
+    id: u64,
     expires: Instant,
-    role: Role,
-    session: Option<String>,
     attempts: u8,
     state: Stage,
 }
 
 enum Stage {
-    Offered {
-        code: String,
-        qr: String,
-    },
-    Pending {
-        device: Device,
-        confirmation: String,
-    },
+    Offered(String),
+    Pending(Device),
 }
 
 /// Serialized by Service. An invitation can transition to Pending exactly once.
@@ -183,7 +177,7 @@ impl Devices {
         }
     }
 
-    pub fn submit(&mut self, key: [u8; 32], req: &Value, packet: &[u8]) -> io::Result<Value> {
+    pub fn submit(&mut self, key: [u8; 32], req: &Value) -> io::Result<Value> {
         self.expire();
         let name = req["name"]
             .as_str()
@@ -194,28 +188,24 @@ impl Devices {
             return Err(denied());
         }
         let invite = self.invite.as_mut().ok_or_else(denied)?;
-        let Stage::Offered { code, qr } = &invite.state else {
+        let Stage::Offered(expected) = &invite.state else {
             return Err(denied());
         };
-        let supplied = req["invite"].as_str().ok_or_else(denied)?;
-        if supplied != code && supplied != qr {
+        if req["invite"].as_str() != Some(expected.as_str()) {
             invite.attempts -= 1;
             return Err(denied());
         }
         let device = Device {
             name,
             key,
-            role: invite.role,
-            session: invite.session.clone(),
+            role: Role::Manage,
+            session: None,
         };
         let reply = json!({
             "pending":device.name, "role":device.role, "session":device.session,
             "fingerprint":device::fingerprint(&device.key),
         });
-        invite.state = Stage::Pending {
-            device,
-            confirmation: device::confirmation(packet),
-        };
+        invite.state = Stage::Pending(device);
         Ok(reply)
     }
 
@@ -223,24 +213,30 @@ impl Devices {
         self.expire();
         match req["op"].as_str() {
             Some("pair") => {
-                let role: Role = serde_json::from_value(req["role"].clone())?;
-                let session = match &req["session"] {
-                    Value::Null => None,
-                    Value::String(s) if valid_name(s) => Some(s.to_ascii_lowercase()),
-                    _ => return Err(invalid("invalid session scope")),
+                // Never reinterpret a restricted invitation from an older CLI
+                // as permission to manage all sessions.
+                if req.get("role").is_some() || req.get("session").is_some() {
+                    return Err(invalid(
+                        "pairing now grants all sessions; update the client",
+                    ));
+                }
+                let id = u64::from_le_bytes(random()?);
+                // Only an explicit request enables the shorter credential. A
+                // long key never has a parallel eight-digit equivalent.
+                let key = if req["digits"] == true {
+                    format!("{:08}", u64::from_le_bytes(random()?) % 100_000_000)
+                } else {
+                    format!(
+                        "reconsole:pair:v1:{service}:{:032x}",
+                        u128::from_le_bytes(random()?)
+                    )
                 };
-                let code = format!("{:08}", u64::from_le_bytes(random()?) % 100_000_000);
-                let qr = format!(
-                    "reconsole:pair:v1:{service}:{:032x}",
-                    u128::from_le_bytes(random()?)
-                );
-                let reply = json!({"code":code, "qr":qr, "role":role, "session":session, "expires_in":TTL.as_secs()});
+                let reply = json!({"key":key, "pair_id":id, "expires_in":TTL.as_secs()});
                 self.invite = Some(Invite {
+                    id,
                     expires: Instant::now() + TTL,
-                    role,
-                    session,
                     attempts: ATTEMPTS,
-                    state: Stage::Offered { code, qr },
+                    state: Stage::Offered(key),
                 });
                 Ok(reply)
             }
@@ -256,23 +252,23 @@ impl Devices {
                     })
                 };
                 let pending = match self.invite.as_ref().map(|i| &i.state) {
-                    Some(Stage::Pending { device, .. }) => describe(device),
+                    Some(Stage::Pending(device)) => describe(device),
                     _ => Value::Null,
                 };
-                Ok(
-                    json!({"pending":pending,"devices":self.grants.values().map(|g| describe(&g.device)).collect::<Vec<_>>()}),
-                )
+                Ok(json!({
+                    "pair_id": self.invite.as_ref().map(|i| i.id),
+                    "pending": pending,
+                    "devices": self.grants.values().map(|g| describe(&g.device)).collect::<Vec<_>>(),
+                }))
             }
             Some("devices.approve") => {
                 let invite = self.invite.as_ref().ok_or_else(denied)?;
-                let Stage::Pending {
-                    device,
-                    confirmation,
-                } = &invite.state
-                else {
+                let Stage::Pending(device) = &invite.state else {
                     return Err(denied());
                 };
-                if req["name"] != device.name || req["confirmation"] != *confirmation {
+                if req["name"] != device.name
+                    || req["fingerprint"] != device::fingerprint(&device.key)
+                {
                     return Err(denied());
                 }
                 let path = self.path(&device.name);
@@ -289,7 +285,7 @@ impl Devices {
                     let _ = fs::remove_file(tmp);
                     return Err(error);
                 }
-                let Stage::Pending { device, .. } = self.invite.take().unwrap().state else {
+                let Stage::Pending(device) = self.invite.take().unwrap().state else {
                     unreachable!()
                 };
                 self.insert(device);
@@ -506,15 +502,12 @@ mod tests {
                 )
                 .is_err()
         );
-        let offer = devices.local(
-            "work",
-            &json!({"op":"pair","role":"observe","session":"editor"}),
-        )?;
-        let req = json!({"op":"pair.submit","name":"Phone","invite":offer["code"]});
+        let offer = devices.local("work", &json!({"op":"pair"}))?;
+        let req = json!({"op":"pair.submit","name":"Phone","invite":offer["key"]});
         let challenge = [3; 32];
         let packet = device::sign(&[7; 32], "work", &challenge, &serde_json::to_vec(&req)?);
         let (key, _) = device::verify("work", &challenge, &packet)?;
-        let reply = devices.submit(key, &req, &packet)?;
+        let reply = devices.submit(key, &req)?;
         let fingerprint = device::fingerprint(&key);
         assert_eq!(reply["fingerprint"], fingerprint);
         let list = json!({"op":"devices"});
@@ -523,9 +516,10 @@ mod tests {
         assert!(devices.grant(&key).is_err());
         assert!(Devices::load(&account)?.local("work", &list)?["pending"].is_null());
 
-        let mut approve = json!({"op":"devices.approve","name":"phone","confirmation":"wrong"});
+        let mut approve = json!({"op":"devices.approve","name":"phone","fingerprint":device::fingerprint(&[8;32])});
         assert!(devices.local("work", &approve).is_err());
-        approve["confirmation"] = device::confirmation(&packet).into();
+        assert!(devices.grant(&key).is_err());
+        approve["fingerprint"] = fingerprint.into();
         devices.local("work", &approve)?;
         #[cfg(target_os = "linux")]
         {
@@ -547,7 +541,10 @@ mod tests {
         let grant = devices.grant(&key)?;
         let watch = json!({"op":"watch","name":"editor"});
         grant.authorize(&watch)?;
-        assert!(grant.authorize(&json!({"op":"list"})).is_err());
+        grant.authorize(&json!({"op":"list"}))?;
+        grant.authorize(&json!({"op":"attach","name":"another"}))?;
+        grant.authorize(&json!({"op":"recent.list"}))?;
+        assert!(grant.authorize(&json!({"op":"devices.approve"})).is_err());
         devices.local("work", &json!({"op":"devices.revoke","name":"phone"}))?;
         assert!(grant.revoked());
         assert!(grant.authorize(&watch).is_err());
@@ -557,46 +554,77 @@ mod tests {
     }
 
     #[test]
-    fn expiration_and_attempt_limit_apply_to_both_invitation_formats() {
+    fn numeric_pairing_is_an_alternative_not_a_second_credential() -> io::Result<()> {
         let mut devices = Devices {
             directory: PathBuf::new(),
             invite: None,
             grants: BTreeMap::new(),
         };
-        let offer = json!({"op":"pair","role":"observe"});
-        let first = devices.local("work", &offer).unwrap();
-        let request = |code: &Value| json!({"name":"phone","invite":code});
+        let long = devices.local("work", &json!({"op":"pair"}))?;
+        let short = devices.local("work", &json!({"op":"pair","digits":true}))?;
+        let digits = short["key"].as_str().unwrap();
+        assert!(digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(short["expires_in"], 600);
+        let request = |key: &Value| json!({"name":"phone","invite":key});
+        assert!(devices.submit([1; 32], &request(&long["key"])).is_err());
+        devices.submit([1; 32], &request(&short["key"]))?;
+        assert!(devices.submit([2; 32], &request(&short["key"])).is_err());
+        assert!(devices.grant(&[1; 32]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_key_is_single_use_and_approval_keeps_the_original_deadline() -> io::Result<()> {
+        let mut devices = Devices {
+            directory: PathBuf::new(),
+            invite: None,
+            grants: BTreeMap::new(),
+        };
+        let issue = json!({"op":"pair"});
+        let list = json!({"op":"devices"});
+        let request = |key: &Value| json!({"name":"phone","invite":key});
+        let first = devices.local("work", &issue)?;
+        assert_eq!(first["expires_in"], 600);
+        assert!(first.get("code").is_none());
+        assert!(first.get("qr").is_none());
+        let active = devices.local("work", &list)?;
+        assert_eq!(active["pair_id"], first["pair_id"]);
+        assert!(active.get("key").is_none());
         for _ in 0..ATTEMPTS {
             assert!(
                 devices
-                    .submit([1; 32], &request(&json!("incorrect")), b"")
+                    .submit([1; 32], &request(&json!("00001234")))
                     .is_err()
             );
         }
-        assert!(
-            devices
-                .submit([1; 32], &request(&first["qr"]), b"")
-                .is_err()
-        );
-        let second = devices.local("work", &offer).unwrap();
+        assert!(devices.submit([1; 32], &request(&first["key"])).is_err());
+        let second = devices.local("work", &issue)?;
+        devices.local("work", &json!({"op":"pair.cancel"}))?;
+        assert!(devices.submit([1; 32], &request(&second["key"])).is_err());
+
+        let third = devices.local("work", &issue)?;
         devices.invite.as_mut().unwrap().expires = Instant::now();
-        assert!(
-            devices
-                .submit([1; 32], &request(&second["code"]), b"")
-                .is_err()
-        );
-        let third = devices.local("work", &offer).unwrap();
-        devices
-            .submit([1; 32], &request(&third["qr"]), b"proof")
-            .unwrap();
-        assert!(
-            devices
-                .submit([2; 32], &request(&third["code"]), b"proof")
-                .is_err()
-        );
+        assert!(devices.submit([1; 32], &request(&third["key"])).is_err());
+        assert!(devices.local("work", &list)?["pair_id"].is_null());
+
+        let replaced = devices.local("work", &issue)?;
+        let start = Instant::now();
+        let current = devices.local("work", &issue)?;
+        let deadline = devices.invite.as_ref().unwrap().expires;
+        let ttl = Duration::from_secs(600);
+        assert!((start + ttl..=Instant::now() + ttl).contains(&deadline));
+        assert!(devices.submit([1; 32], &request(&replaced["key"])).is_err());
+        devices.submit([1; 32], &request(&current["key"]))?;
+        assert_eq!(devices.invite.as_ref().unwrap().expires, deadline);
+        assert!(devices.submit([2; 32], &request(&current["key"])).is_err());
         devices.invite.as_mut().unwrap().expires = Instant::now();
-        let approval = json!({"op":"devices.approve","name":"phone","confirmation":device::confirmation(b"proof")});
-        assert!(devices.local("work", &approval).is_err());
+        let approval = json!({"op":"devices.approve","name":"phone","fingerprint":device::fingerprint(&[1;32])});
+        assert_eq!(
+            devices.local("work", &approval).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(devices.local("work", &list)?["pending"].is_null());
         assert!(devices.grant(&[1; 32]).is_err());
+        Ok(())
     }
 }

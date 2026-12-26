@@ -160,11 +160,17 @@ pub enum Command {
     /// Start, stop or inspect the local session manager
     #[command(subcommand, after_help = SERVICE_HELP)]
     Service(Service),
-    /// Invite a device or request pairing
+    /// Pair a device to manage all current and future sessions
     #[command(
-        after_help = "On the host:    reconsole pair --session work --control\nOn the device:  reconsole --ssh user@host --device phone.rckey pair request phone\nOn the host:    reconsole devices approve phone CHECK"
+        after_help = "On the host:    reconsole pair\nOn the device:  reconsole --ssh user@host --device phone.rckey pair request phone\nOn the host:    reconsole devices approve phone FINGERPRINT\n\nShare the one-time key privately. Verify the device fingerprint and approve within 10 minutes."
     )]
-    Pair(Pair),
+    Pair {
+        /// Issue an eight-digit code instead of a long key and QR code
+        #[arg(long)]
+        digits: bool,
+        #[command(subcommand)]
+        action: Option<PairAction>,
+    },
     /// List, approve or revoke paired devices
     Devices {
         #[command(subcommand)]
@@ -280,21 +286,6 @@ pub struct Access {
     pub allow_ssh: bool,
 }
 
-#[derive(Args)]
-pub struct Pair {
-    #[command(subcommand)]
-    pub action: Option<PairAction>,
-    /// Restrict the invitation to a single session
-    #[arg(long, value_name = "NAME", value_parser = name)]
-    pub session: Option<String>,
-    /// Allow attaching, detaching and resizing running sessions
-    #[arg(long, conflicts_with = "manage")]
-    pub control: bool,
-    /// Also manage sessions and browse directories (only without --session)
-    #[arg(long)]
-    pub manage: bool,
-}
-
 #[derive(Subcommand)]
 pub enum PairAction {
     /// Invalidate the current invitation
@@ -308,12 +299,12 @@ pub enum PairAction {
 
 #[derive(Subcommand)]
 pub enum DeviceAction {
-    /// Approve a pending device using its eight-digit confirmation code
+    /// Approve all-session access after checking the requesting device's fingerprint
     Approve {
         #[arg(value_parser = name)]
         name: String,
-        #[arg(value_parser = confirmation)]
-        check: String,
+        #[arg(value_parser = fingerprint)]
+        fingerprint: String,
     },
     /// Disconnect and revoke a device without stopping its sessions
     Revoke {
@@ -335,9 +326,13 @@ fn name(value: &str) -> Result<String, &'static str> {
     Ok(name)
 }
 
-fn confirmation(value: &str) -> Result<String, &'static str> {
-    if value.len() != 8 || !value.bytes().all(|c| c.is_ascii_digit()) {
-        return Err("enter the eight digits shown by the requesting device");
+fn fingerprint(value: &str) -> Result<String, &'static str> {
+    if !value.strip_prefix("SHA256:").is_some_and(|s| {
+        s.len() == 43
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
+    }) {
+        return Err("use the SHA256: fingerprint shown by the requesting device");
     }
     Ok(value.into())
 }
@@ -386,7 +381,13 @@ impl Cli {
         }
         // clap checks `requires` within one command before merging global
         // arguments supplied at different levels of the command tree.
-        let enrolling = matches!(&self.command, Pair(options) if matches!(options.action, Some(PairAction::Request { .. })));
+        let enrolling = matches!(
+            &self.command,
+            Pair {
+                action: Some(PairAction::Request { .. }),
+                ..
+            }
+        );
         if self.device.is_none() && (self.ssh.is_some() || enrolling) {
             return Err(Self::command().error(
                 ErrorKind::MissingRequiredArgument,
@@ -423,13 +424,11 @@ impl Cli {
             Service(_) | Bridge { .. } | Devices { .. } if self.device.is_some() => {
                 "this command requires the local owner; omit --device and --ssh"
             }
-            Pair(options)
-                if options.action.is_some()
-                    && (options.session.is_some() || options.control || options.manage) =>
-            {
-                "--session, --control and --manage are only for creating invitations"
-            }
-            Pair(_) if self.device.is_some() && !enrolling => {
+            Pair {
+                digits: true,
+                action: Some(_),
+            } => "--digits is only for creating a pairing code",
+            Pair { .. } if self.device.is_some() && !enrolling => {
                 "only 'pair request' takes --device; create or cancel invitations locally"
             }
             Ps { quiet: true, .. } if self.json => "--quiet prints names only; omit --json",
@@ -773,8 +772,11 @@ mod tests {
     fn nested_commands_require_the_correct_identity() {
         for args in [
             &["pair", "request", "phone"][..],
-            &["pair", "--control", "--manage"],
-            &["pair", "--session", "build", "cancel"],
+            &["pair", "--control"],
+            &["pair", "--manage"],
+            &["pair", "--session", "build"],
+            &["pair", "--digits", "cancel"],
+            &["devices", "approve", "phone", "00002345"],
             &["--device", "key", "service", "start"],
             &["--ssh", "host", "list"],
             &["list", "--remote", "C:/reconsole.exe"],
@@ -805,10 +807,11 @@ mod tests {
         .unwrap();
         assert_eq!(remote.ssh.as_deref(), Some("user@host"));
         assert_eq!(remote.ssh_config.as_deref(), Some("ssh.conf"));
-        let cli = parse(&["devices", "approve", "phone", "00002345", "--json"]).unwrap();
+        let expected = reconsole_protocol::device::fingerprint(&[7; 32]);
+        let cli = parse(&["devices", "approve", "phone", &expected, "--json"]).unwrap();
         assert!(cli.json);
         assert!(
-            matches!(cli.command, Command::Devices { action: Some(DeviceAction::Approve { check, .. }) } if check == "00002345")
+            matches!(cli.command, Command::Devices { action: Some(DeviceAction::Approve { fingerprint, .. }) } if fingerprint == expected)
         );
     }
 

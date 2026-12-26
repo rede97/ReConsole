@@ -23,6 +23,9 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "linux", feature = "single-binary"))]
+const PTY_HOST: &str = "__pty-host";
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -42,17 +45,27 @@ fn wake(service: &str) -> io::Result<platform::ipc::Stream> {
     }
 }
 
-fn invitation() -> io::Result<String> {
+fn invitation(service: &str) -> io::Result<String> {
     if io::stdin().is_terminal() {
-        eprint!("Enter the 8-digit code or scanned invitation: ");
+        eprint!("Enter the pairing key or eight-digit code: ");
     }
     let mut input = String::new();
     io::stdin().lock().take(256).read_line(&mut input)?;
-    let code = input.trim();
-    if code.is_empty() || code.len() > 160 {
-        return Err(invalid("invalid invitation"));
+    let key = input.trim();
+    let digits = key.len() == 8 && key.bytes().all(|b| b.is_ascii_digit());
+    if !digits
+        && !key
+            .strip_prefix("reconsole:pair:v1:")
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(name, token)| {
+                name == service && token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    {
+        return Err(invalid(
+            "invalid pairing key for this service; check --service",
+        ));
     }
-    Ok(code.into())
+    Ok(key.into())
 }
 
 fn watch_request(scope: &Scope) -> Value {
@@ -157,27 +170,18 @@ fn run(cli: &Cli) -> io::Result<()> {
         Stop(s) => json!({"op":"kill","name":s.name}),
         Forget(s) => json!({"op":"forget","name":s.name}),
         Resize { name, cols, rows } => json!({"op":"resize","name":name,"cols":cols,"rows":rows}),
-        Pair(options) => match &options.action {
+        Pair { action, digits } => match action {
             Some(PairAction::Cancel) => json!({"op":"pair.cancel"}),
             Some(PairAction::Request { name }) => {
-                json!({"op":"pair.submit","name":name,"invite":invitation()?})
+                json!({"op":"pair.submit","name":name,"invite":invitation(service)?})
             }
-            None => {
-                let role = if options.manage {
-                    "manage"
-                } else if options.control {
-                    "control"
-                } else {
-                    "observe"
-                };
-                json!({"op":"pair","role":role,"session":options.session})
-            }
+            None => json!({"op":"pair","digits":digits}),
         },
         Devices { action: None } => json!({"op":"devices"}),
         Devices {
-            action: Some(DeviceAction::Approve { name, check }),
+            action: Some(DeviceAction::Approve { name, fingerprint }),
         } => {
-            json!({"op":"devices.approve","name":name,"confirmation":check})
+            json!({"op":"devices.approve","name":name,"fingerprint":fingerprint})
         }
         Devices {
             action: Some(DeviceAction::Revoke { name }),
@@ -195,19 +199,29 @@ fn run(cli: &Cli) -> io::Result<()> {
     display::response(cli, &result)
 }
 
-fn main() -> ExitCode {
+fn dispatch() -> io::Result<()> {
+    let mut args = std::env::args_os();
+    let exe = args.next();
+    let Some(first) = args.next() else {
+        return Cli::command().print_help();
+    };
+    // Host argv belongs to the PTY, not clap. Keep the launcher's namespace
+    // and inherited bootstrap socket intact, just like standalone reconsole-pty.
+    #[cfg(all(target_os = "linux", feature = "single-binary"))]
+    if first == PTY_HOST {
+        return reconsole_tty_unix::run(args);
+    }
     #[cfg(target_os = "linux")]
     platform::init();
-    let result = if std::env::args_os().len() == 1 {
-        Cli::command().print_help()
-    } else {
-        let cli = Cli::parse();
-        if let Err(error) = cli.validate() {
-            error.exit();
-        }
-        run(&cli)
-    };
-    match result {
+    let cli = Cli::parse_from(exe.into_iter().chain([first]).chain(args));
+    if let Err(error) = cli.validate() {
+        error.exit();
+    }
+    run(&cli)
+}
+
+fn main() -> ExitCode {
+    match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(io::stderr(), "error: {error}");

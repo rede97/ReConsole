@@ -56,6 +56,7 @@ jobs:
             "$driver" test "${args[@]}" -p reconsole-protocol -p reconsole-service
             cargo zigbuild "${args[@]}" -p reconsole-service
             cargo zigbuild "${args[@]}" --manifest-path hosts/Cargo.toml -p reconsole-tty-unix
+            cargo zigbuild "${args[@]}" -p reconsole-service --bin reconsole --features single-binary --target-dir target/single
           fi
           mkdir -p staging target/dist
           "$driver" test "${args[@]}" -p reconsole --test smoke --no-run --message-format=json \
@@ -66,6 +67,11 @@ jobs:
         run: |
           if [[ $RUNNER_OS == Linux ]]; then
             bash packaging/linux/package.sh "${{ matrix.arch }}"
+            bash packaging/linux/package.sh "${{ matrix.arch }}" --single
+            mkdir staging/single
+            cp "target/dist/$ASSET-single" staging/single/reconsole
+            test -x staging/single/reconsole
+            echo "$ASSET-single: $(wc -c < staging/single/reconsole) bytes (ELF)" >> "$GITHUB_STEP_SUMMARY"
             archive="target/dist/$ASSET.tar.xz"
             tar -xJf "$archive" -C staging
             for file in reconsole install.sh uninstall.sh; do test -x "staging/$file"; done
@@ -78,52 +84,32 @@ jobs:
           test -x staging/reconsole-pty
           RECONSOLE_TEST_HOST="$PWD/staging/reconsole-pty" staging/smoke --ignored --nocapture
           echo "$ASSET: $(wc -c < staging/reconsole-pty) bytes (host), $(wc -c < "$archive") bytes compressed" >> "$GITHUB_STEP_SUMMARY"
-      - name: Check glibc requirements and exercise the CLI across a manager restart
+      - name: Check glibc requirements and reattach across manager restarts in both Linux packages
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          for exe in staging/reconsole staging/reconsole-pty staging/smoke; do
+          for exe in staging/reconsole staging/reconsole-pty staging/single/reconsole staging/smoke; do
             versions=$(readelf -W --version-info "$exe" | awk '/Name: GLIBC_/ {print $3}' | sort -Vu)
             echo "$exe: $versions"
             test -n "$versions"
             test "$(printf '%s\n' "$versions" GLIBC_2.17 | sort -V | tail -1)" = GLIBC_2.17
           done
-          cat > staging/cli-smoke.sh <<'EOF'
-          set -euo pipefail
-          work=$(mktemp -d)
-          rc() { "$cli" --service release "$@"; }
-          cli=$1
-          rc service start
-          rc run -d --name work -w "$work" -- /bin/sh -c 'echo $$ > pid; exec /bin/sh'
-          rc service stop
-          if [[ $# == 2 ]]; then
-            "$2/install.sh" --portable
-            if "$2/uninstall.sh"; then echo 'Removed an active installation' >&2; exit 1; fi
-          fi
-          rc service start
-          test "$(rc ps -q)" = work
-          # The marker verifies the working directory and identifies the original shell.
-          for i in {1..50}; do [[ ! -s $work/pid ]] || break; sleep 0.1; done
-          kill -0 "$(cat "$work/pid")"
-          rc stop work
-          for i in {1..50}; do [[ -n $(rc ps -q) ]] || break; sleep 0.1; done
-          rc rm work
-          test "$(rc ps -a --json)" = '[]'
-          rc service stop
-          EOF
+          cp packaging/linux/cli-smoke.sh staging/
           bash staging/cli-smoke.sh "$PWD/staging/reconsole"
-      - name: Run the SDK, portable installer, CLI and host on CentOS 7
+          bash staging/cli-smoke.sh --single "$PWD/staging/single/reconsole"
+      - name: Run the SDK, portable installer and both Linux packages on CentOS 7
         if: runner.os == 'Linux'
         shell: bash
         run: |
           printf 'runner:x:%s:%s::/tmp/home:/bin/bash\n' "$(id -u)" "$(id -g)" > passwd
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --tmpfs /tmp:exec,mode=1777 -v "$PWD/staging:/app:ro" \
-            -v "$PWD/passwd:/etc/passwd:ro" -e HOME=/tmp/home -e RECONSOLE_TEST_HOST=/app/reconsole-pty \
+            -v "$PWD/passwd:/etc/passwd:ro" -e HOME=/tmp/home \
             centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4 \
             /bin/bash -euc '
               mkdir -m 700 "$HOME"
-              /app/smoke --ignored --nocapture
+              RECONSOLE_TEST_HOST=/app/reconsole-pty /app/smoke --ignored --nocapture
+              bash /app/cli-smoke.sh --single /app/single/reconsole
               /app/install.sh --portable
               bash /app/cli-smoke.sh "$HOME/.local/bin/reconsole" /app
               /app/uninstall.sh
@@ -138,4 +124,10 @@ jobs:
         with:
           name: ${{ env.ASSET }}
           path: target/dist/${{ env.ASSET }}.tar.*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: ${{ env.ASSET }}-single
+          path: target/dist/${{ env.ASSET }}-single
           if-no-files-found: error

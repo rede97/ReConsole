@@ -1,5 +1,5 @@
-//! Unix client for the v1 terminal protocol. The adjacent `reconsole-pty`
-//! executable owns the PTY and application independently of the SDK.
+//! Unix client for the v1 terminal protocol. A separate host process owns
+//! the PTY and application independently of the SDK.
 use reconsole_tty::unix::{Channel, Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer};
 use reconsole_tty::{
     Capabilities, HostInfo, SessionBackend, Snapshot, Terminal, authenticate_client, read_reply,
@@ -28,6 +28,8 @@ pub struct UnixBackend {
     scope: Arc<Namespace>,
     #[cfg(target_os = "linux")]
     systemd: Option<SystemdScope>,
+    #[cfg(target_os = "linux")]
+    host_subcommand: Option<&'static str>,
 }
 
 #[cfg(target_os = "linux")]
@@ -37,6 +39,27 @@ struct SystemdScope {
 
 #[cfg(target_os = "linux")]
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+
+#[cfg(target_os = "linux")]
+impl SystemdScope {
+    fn command(&self, host: impl AsRef<std::ffi::OsStr>) -> Command {
+        // --scope moves this process before exec, preserving its PID,
+        // cwd and bootstrap fd. A transient service would change all three.
+        let mut cmd = Command::new(SYSTEMD_RUN);
+        cmd.args([
+            "--user",
+            "--quiet",
+            "--scope",
+            "--collect",
+            "--description=ReConsole PTY",
+        ]);
+        if self.disable_expansion {
+            cmd.arg("--expand-environment=no");
+        }
+        cmd.arg("--").arg(host).env_remove("RECONSOLE_SYSTEMD");
+        cmd
+    }
+}
 
 struct Session {
     scope: Arc<Namespace>,
@@ -174,7 +197,18 @@ impl UnixBackend {
             scope: Arc::new(Namespace::new(service)?),
             #[cfg(target_os = "linux")]
             systemd: None,
+            #[cfg(target_os = "linux")]
+            host_subcommand: None,
         })
+    }
+
+    /// Start a separate copy of this executable instead of an adjacent
+    /// `reconsole-pty`. The application must dispatch this first argument to
+    /// a compatible host, preserving stdin and all remaining arguments.
+    #[cfg(target_os = "linux")]
+    pub fn with_host_subcommand(mut self, subcommand: &'static str) -> Self {
+        self.host_subcommand = Some(subcommand);
+        self
     }
 
     /// Launch each PTY in its own systemd user scope, outside the embedding
@@ -196,24 +230,21 @@ impl UnixBackend {
     }
 
     fn host_command(&self) -> io::Result<Command> {
+        #[cfg(target_os = "linux")]
+        if let Some(subcommand) = self.host_subcommand {
+            // Pin the running image even if the installation is replaced.
+            // Inside systemd-run, /proc/self/exe would be systemd-run itself.
+            let mut cmd = match &self.systemd {
+                Some(scope) => scope.command(format!("/proc/{}/exe", process::id())),
+                None => Command::new("/proc/self/exe"),
+            };
+            cmd.arg(subcommand);
+            return Ok(cmd);
+        }
         let host = std::env::current_exe()?.with_file_name("reconsole-pty");
         #[cfg(target_os = "linux")]
         if let Some(scope) = &self.systemd {
-            // --scope moves this process before exec, preserving its PID,
-            // cwd and bootstrap fd. A transient service would change all three.
-            let mut cmd = Command::new(SYSTEMD_RUN);
-            cmd.args([
-                "--user",
-                "--quiet",
-                "--scope",
-                "--collect",
-                "--description=ReConsole PTY",
-            ]);
-            if scope.disable_expansion {
-                cmd.arg("--expand-environment=no");
-            }
-            cmd.arg("--").arg(host).env_remove("RECONSOLE_SYSTEMD");
-            return Ok(cmd);
+            return Ok(scope.command(host));
         }
         Ok(Command::new(host))
     }

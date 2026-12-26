@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repository root after building both GNU targets with cargo zigbuild.
+# Run from the repository root after building the selected GNU binaries.
 set -euo pipefail
 
 die() {
@@ -7,7 +7,7 @@ die() {
     exit 1
 }
 
-(( $# == 1 )) || die "Usage: bash $0 x64|arm64"
+[[ $# == 1 || ( $# == 2 && $2 == --single ) ]] || die "Usage: bash $0 x64|arm64 [--single]"
 arch=$1
 case $arch in
     x64)   triple=x86_64-unknown-linux-gnu; machine=3e00 ;;
@@ -19,16 +19,28 @@ if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
     [[ -n $version && $GITHUB_REF_NAME == "v$version" ]] || die "Release tag $GITHUB_REF_NAME does not match v$version"
 fi
 
+check_elf() {
+    # ELF64, little endian, e_machine at offset 18. No target execution required.
+    local header
+    header=$(od -An -tx1 -N20 "$1")
+    header=${header//[[:space:]]/}
+    [[ ${header:0:12} == 7f454c460201 && ${header:36} == "$machine" ]] || die "Expected a Linux $arch executable: $1"
+}
+
 mkdir -p target/dist
 work=$(mktemp -d "target/package-linux-$arch.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+if [[ ${2:-} == --single ]]; then
+    single=$work/reconsole-linux-$arch-single
+    install -m 0755 "target/single/$triple/release/reconsole" "$single"
+    check_elf "$single"
+    mv -f -- "$single" target/dist/
+    exit 0
+fi
+
 cp "target/$triple/release/reconsole" "hosts/target/$triple/release/reconsole-pty" "$work/"
-for name in reconsole reconsole-pty; do
-    # ELF64, little endian, e_machine at offset 18. No target execution required.
-    header=$(od -An -tx1 -N20 "$work/$name")
-    header=${header//[[:space:]]/}
-    [[ ${header:0:12} == 7f454c460201 && ${header:36} == "$machine" ]] || die "Expected a Linux $arch executable: $name"
-done
+check_elf "$work/reconsole"
+check_elf "$work/reconsole-pty"
 for name in install.sh uninstall.sh install-common.sh reconsole@.service; do
     sed 's/\r$//' "packaging/linux/$name" > "$work/$name"
 done

@@ -480,6 +480,7 @@ dependencies = [
  "reconsole-platform-windows",
  "reconsole-protocol",
  "reconsole-tty",
+ "reconsole-tty-unix",
  "serde",
  "serde_json",
  "windows-sys",
@@ -497,6 +498,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "reconsole-tty-unix"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "libc",
+ "reconsole-tty",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

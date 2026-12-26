@@ -252,20 +252,24 @@ fn devices(out: &mut impl Write, result: &Value) -> io::Result<()> {
 
 fn invite(out: &mut impl Write, service: &str, result: &Value) -> io::Result<()> {
     use qrcode::render::unicode::Dense1x2;
-    let payload = result["qr"].as_str().ok_or(io::ErrorKind::InvalidData)?;
-    let qr = qrcode::QrCode::new(payload).map_err(io::Error::other)?;
-    let rendered = qr
-        .render::<Dense1x2>()
-        .dark_color(Dense1x2::Light)
-        .light_color(Dense1x2::Dark)
-        .build();
+    let payload = result["key"].as_str().ok_or(io::ErrorKind::InvalidData)?;
+    if payload.len() == 8 {
+        writeln!(out, "Pairing code (10 minutes): {payload}")?;
+    } else {
+        let qr = qrcode::QrCode::new(payload).map_err(io::Error::other)?;
+        let rendered = qr
+            .render::<Dense1x2>()
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark)
+            .build();
+        writeln!(
+            out,
+            "{rendered}\nOne-time pairing key (10 minutes):\n{payload}"
+        )?;
+    }
     writeln!(
         out,
-        "{rendered}\nPairing code: {}  ({}s, {}, scope: {})\nConfirm with: reconsole --service {service} devices approve NAME CHECK",
-        text(&result["code"]),
-        result["expires_in"],
-        text(&result["role"]),
-        result["session"].as_str().unwrap_or("all sessions")
+        "Approval grants management of all current and future sessions.\nVerify the device fingerprint, then run: reconsole --service {service} devices approve NAME FINGERPRINT"
     )
 }
 
@@ -331,7 +335,7 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         return Ok(());
     }
     let mut out = io::stdout().lock();
-    if !cli.json && value.get("qr").is_some() {
+    if !cli.json && matches!(cli.command, Pair { action: None, .. }) {
         return invite(&mut out, cli.service(), value);
     }
     if let Ps { quiet: true, .. } = cli.command {
@@ -449,13 +453,12 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
                 }
             ),
         },
-        Pair(options) => match &options.action {
+        Pair { action, .. } => match action {
             Some(PairAction::Cancel) => writeln!(out, "Pairing invitation cancelled."),
             Some(PairAction::Request { name }) => writeln!(
                 out,
-                "Device '{name}' is awaiting approval.\nFingerprint: {}\nConfirmation code: {}",
-                text(&value["fingerprint"]),
-                text(&value["confirmation"])
+                "Device '{name}' is awaiting approval.\nFingerprint: {}",
+                text(&value["fingerprint"])
             ),
             None => Err(io::ErrorKind::InvalidData.into()),
         },

@@ -1,6 +1,6 @@
 # reconsole-tty-unix
 
-`reconsole-pty` is the standalone Linux and macOS host for the [ReConsole terminal protocol v1](https://docs.rs/reconsole-tty). Each process owns one PTY and its application. All client code lives in the [reconsole SDK](https://docs.rs/reconsole). There is no host library.
+`reconsole-pty` is the standalone Linux and macOS host for the [ReConsole terminal protocol v1](https://docs.rs/reconsole-tty). Each process owns one PTY and its application. Applications use the [reconsole SDK](https://docs.rs/reconsole), not the private host library.
 
 ## Install the host
 
@@ -12,7 +12,9 @@ cargo build --manifest-path hosts/Cargo.toml --release --locked -p reconsole-tty
 
 Ship `hosts/target/release/reconsole-pty` beside the executable that uses the SDK. Building the SDK does not build or install the host. The host expects an inherited bootstrap socket on standard input; it is not an interactive CLI. Linux requires `/dev/pts`. When `close_range(CLOSE_RANGE_CLOEXEC)` is unavailable the SDK marks non-stdio descriptors close-on-exec individually.
 
-Linux releases provide a complete `reconsole-linux-{x64,arm64}.tar.xz` per architecture. macOS uses the native toolchain and a host-only `reconsole-tty-unix-macos-{x64,arm64}.tar.gz`. On Linux use Zig 0.15.2 and cargo-zigbuild 0.25.1 for **both** the host and the application to target glibc 2.17:
+On Linux, choose `reconsole-linux-{x64,arm64}.tar.xz` for the standalone host and installer. The alternative `reconsole-linux-{x64,arm64}-single` service (`--features single-binary`) starts its own executable as a separate host process for each PTY. It needs `/proc` and `/dev/pts` and is not a replacement for an SDK application's adjacent `reconsole-pty`.
+
+macOS uses the native toolchain and a host-only `reconsole-tty-unix-macos-{x64,arm64}.tar.gz`. On Linux use Zig 0.15.2 and cargo-zigbuild 0.25.1 for **both** the host and the application to target glibc 2.17:
 
 ```sh
 target="$(uname -m)-unknown-linux-gnu" # x86_64 or aarch64

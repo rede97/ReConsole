@@ -153,7 +153,7 @@ reconsole watch
 
 GUI 可以订阅一条 `watch` 流获取所有获准会话的状态；仅获单个会话授权的设备使用 `watch work`。CLI 逐行输出 JSON。第一条 `initial` 是完整基线，后续 `change` 只包含变化的 `sessions` 和移除的名称 `removed`。`exited` 表示注册仍在。重新连接时丢弃旧基线。Rust 客户端可以直接使用 [状态订阅接口](crates/reconsole-protocol/README.md#watch) 合并事件，不必启动终端界面。[协议示例](docs/architecture.md#状态订阅已实现)
 
-Windows 上，GUI 还可用 [observe 接口](crates/reconsole-protocol/README.md#observe) 持续只读查看所选会话的当前屏幕，即使别的客户端正在输入。`watch` 仍只报告状态；`reconsole snapshot work` 仍是单次读取。只读设备可用 `reconsole pair --session work` 申请限定名称的邀请，无需授予控制权限。观察流不支持输入或调整大小，也不会抢占交互连接。
+Windows 上，GUI 还可用 [observe 接口](crates/reconsole-protocol/README.md#observe) 持续只读查看所选会话的当前屏幕，即使别的客户端正在输入。`watch` 仍只报告状态；`reconsole snapshot work` 仍是单次读取。观察流不支持输入或调整大小，也不会抢占交互连接。
 
 使用该接口或按宿主 PID 接入（`attach_for`）前，请在服务器上同时升级管理器和 SSH 桥接程序（同一个 `reconsole.exe`）；旧管理器会拒绝新操作。手动部署时先执行 `reconsole --service NAME service stop`，替换管理程序后执行 `reconsole --service NAME service start --allow-ssh`（仅本机使用时省略 `--allow-ssh`）。不用替换正在运行的 `OpenConsole.exe`，也不用重建会话。
 
@@ -200,10 +200,34 @@ start "" /wait luncher.exe start
 
 ### Linux
 
-从 [Releases](https://github.com/rede97/ReConsole/releases) 下载 `SHA256SUMS` 和对应的完整包：`uname -m` 为 `x86_64` 选 `reconsole-linux-x64.tar.xz`，`aarch64` 选 `reconsole-linux-arm64.tar.xz`。每包都有 `reconsole`、`reconsole-pty`、用户单元和安装卸载脚本。以下以 x64 为例，在下载目录用普通用户运行：
+从 [Releases](https://github.com/rede97/ReConsole/releases) 下载 `SHA256SUMS` 和对应架构的一个文件。两种版本都要求 glibc 2.17+，都提供管理服务、CLI 和 SSH 桥接。以下以 x64 为例，在下载目录用普通用户运行，不要用 `sudo`。确认校验通过后再继续。
+
+| `uname -m` | 单文件，手动管理服务 | 完整包，含安装器和独立 SDK 宿主 |
+| --- | --- | --- |
+| `x86_64` | `reconsole-linux-x64-single` | `reconsole-linux-x64.tar.xz` |
+| `aarch64` | `reconsole-linux-arm64-single` | `reconsole-linux-arm64.tar.xz` |
+
+**单文件**是可直接执行的 ELF，不用解压，也不用另放 `reconsole-pty`。校验后可重命名为 `reconsole`。下面用单独的 `solo` 实例和目录，能与完整包的 `default` 实例同时运行：
 
 ```bash
-sha256sum --ignore-missing --check SHA256SUMS
+grep '  reconsole-linux-x64-single$' SHA256SUMS | sha256sum -c -
+mkdir -m 700 reconsole-single
+mv reconsole-linux-x64-single reconsole-single/reconsole
+cd reconsole-single
+chmod +x reconsole
+./reconsole --service solo service start
+./reconsole --service solo run -d --name work -- /bin/bash
+./reconsole --service solo service stop
+./reconsole --service solo service start
+./reconsole --service solo attach work
+```
+
+每个会话仍有独立的宿主进程，停止管理器不会结束 Shell。按 **Ctrl+]** 分离，或输入 `exit` 结束 Shell，再用 `./reconsole --service solo rm work` 删除已退出的注册。用 `./reconsole --service solo service stop` 停止管理器。单文件不安装自启单元，也不会把凭据和注册写进程序文件。需要登录自启或在应用旁部署 `reconsole-pty` 时选完整包。
+
+**完整包**包含 `reconsole`、`reconsole-pty`、用户单元和安装卸载脚本。可直接在解压目录运行 `./reconsole service start`，也可按下列步骤安装：
+
+```bash
+grep '  reconsole-linux-x64\.tar\.xz$' SHA256SUMS | sha256sum -c -
 mkdir reconsole-dist
 tar -xJf reconsole-linux-x64.tar.xz -C reconsole-dist
 ./reconsole-dist/install.sh
@@ -233,19 +257,21 @@ ReConsole 复用系统 OpenSSH，不监听额外端口。SSH 验证主机和账�
 
 ```cmd
 reconsole service start --allow-ssh
-reconsole pair --control --session work
+reconsole pair
 ```
 
-邀请二维码和八位手输码共用两分钟有效期，最多尝试五次。客户端只需本机 CLI 和系统 OpenSSH。跨平台访问时，连 Linux 加 `--remote reconsole`，连 Windows 加 `--remote reconsole.exe`；若 SSH 登录环境没有对应 PATH，使用无空格、无 Shell 表达式的绝对路径，如 `--remote /home/alice/.local/bin/reconsole`。选择尚不存在的本地密钥文件，运行以下命令并在提示时输入邀请码：
+二维码和可复制的配对 Key 内容完全相同。需要手动输入时改用 `reconsole pair --digits`，仅生成 8 位数字码。每次只有一份有效凭据，只能使用一次。请私下传递，**从生成起 10 分钟内必须完成审批**。重新生成、取消、累计五次错误或重启服务都会使原凭据失效。批准后，设备可以管理此实例的全部现有和未来会话，包括以你的身份运行程序。
+
+客户端只需本机 CLI 和系统 OpenSSH。跨平台访问时，连 Linux 加 `--remote reconsole`，连 Windows 加 `--remote reconsole.exe`；若 SSH 登录环境没有对应 PATH，使用无空格、无 Shell 表达式的绝对路径，如 `--remote /home/alice/.local/bin/reconsole`。选择尚不存在的本地密钥文件，运行以下命令并在提示时粘贴配对 Key：
 
 ```cmd
 reconsole --ssh user@server --device phone.rckey pair request phone
 ```
 
-在宿主机运行 `reconsole devices`，核对公钥指纹、权限、会话名和客户端显示的确认码。把 `CHECK` 换成确认码，**不是邀请码**：
+在宿主机运行 `reconsole devices`，核对设备名和两端显示的完整公钥指纹。仅在一致时批准，将 `FINGERPRINT` 换成客户端显示的 `SHA256:…`：
 
 ```cmd
-reconsole devices approve phone CHECK
+reconsole devices approve phone FINGERPRINT
 ```
 
 之后在客户端连接：
@@ -254,7 +280,7 @@ reconsole devices approve phone CHECK
 reconsole --ssh user@server --device phone.rckey attach work
 ```
 
-默认只读。`--control` 增加接入、输入、分离和缩放；`--manage` 还可创建、停止、重建和清理会话。因为可能启动程序，`run`、`open` 和 `start` 都需要管理权限。`--session work` 仅允许访问该名称，同名重建仍在授权范围内。
+新版不再为新配对选择角色或单个会话。以前授予的受限访问不会自动扩大。
 
 `reconsole pair cancel` 取消邀请。`reconsole devices revoke phone` 撤销设备并断开其交互流、状态订阅和屏幕观察流，不终止程序。Windows 密钥受 DPAPI 保护；Linux 使用当前用户的 `0600` 私钥文件，请放在仅本人可写的目录。丢失后应撤销并重新配对。
 
@@ -418,7 +444,17 @@ cargo build --release --locked --manifest-path hosts/Cargo.toml -p reconsole-tty
 
 Linux 上另执行 `cargo build --release --locked -p reconsole-service`，将 `reconsole-pty` 放入 `target/release/`。要生成完整发行包，按[打包流程](hosts/reconsole-tty-unix/README.md)构建两个 GNU 目标程序后运行 `bash packaging/linux/package.sh x64` 或 `bash packaging/linux/package.sh arm64`。
 
-将 `hosts/target/release/reconsole-pty` 放在应用旁。Linux 发行构建用 Zig 和 `cargo-zigbuild`，目标为 `x86_64-unknown-linux-gnu.2.17` 或 `aarch64-unknown-linux-gnu.2.17`。宿主和最终应用都需要遵守同一 glibc 基线；仅依赖 SDK 不会自动降低系统库版本。macOS 使用原生工具链。[Unix 构建与验证](hosts/reconsole-tty-unix/README.md)
+仅构建 **Linux 单文件服务**时，无需先构建独立宿主。用单独的目标目录，避免覆盖默认版本：
+
+```sh
+cargo build --locked --release -p reconsole-service --bin reconsole \
+  --features single-binary --target-dir target/single --target x86_64-unknown-linux-gnu
+bash packaging/linux/package.sh x64 --single
+```
+
+产物为 `target/dist/reconsole-linux-x64-single`。ARM64 将 `x86_64` 换成 `aarch64`、`x64` 换成 `arm64`。普通 `cargo build` 使用本机工具链；要与发布版的 glibc 2.17 基线一致，将 `cargo build` 换为 `cargo zigbuild` 并在 `--target` 的目标名后加 `.2.17`，打包命令不变。
+
+嵌入 SDK 的应用仍需将 `hosts/target/release/reconsole-pty` 放在应用旁。Linux 发行构建用 Zig 和 `cargo-zigbuild`，目标为 `x86_64-unknown-linux-gnu.2.17` 或 `aarch64-unknown-linux-gnu.2.17`。宿主和最终应用都需要遵守同一 glibc 基线；仅依赖 SDK 不会自动降低系统库版本。macOS 使用原生工具链。[Unix 构建与验证](hosts/reconsole-tty-unix/README.md)
 
 </details>
 

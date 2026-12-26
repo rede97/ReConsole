@@ -106,9 +106,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           files=(reconsole-setup-{x64,arm64}.exe reconsole-windows-{x64,arm64}.zip
-                 reconsole-linux-{x64,arm64}.tar.xz reconsole-tty-unix-macos-{x64,arm64}.tar.gz)
+                 reconsole-linux-{x64,arm64}.tar.xz reconsole-linux-{x64,arm64}-single
+                 reconsole-tty-unix-macos-{x64,arm64}.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ReConsole $GITHUB_REF_NAME" --generate-notes \
-            --notes 'Windows: choose the per-user installer or complete portable ZIP. Linux (glibc 2.17+): extract the matching tar.xz and run ./reconsole directly or ./install.sh as your regular user. macOS: extract the matching reconsole-pty host next to your app. Do not replace system files.' \
+            --notes 'Windows: choose the per-user installer or complete portable ZIP. Linux (glibc 2.17+): rename the matching -single ELF to reconsole, chmod +x reconsole and run ./reconsole service start as your regular user. For the installer or standalone SDK host, extract the matching tar.xz and run ./install.sh or use the extracted binaries directly. macOS: extract the matching reconsole-pty host next to your app. Do not replace system files.' \
             "${files[@]}" SHA256SUMS
