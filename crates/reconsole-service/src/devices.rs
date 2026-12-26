@@ -75,7 +75,7 @@ impl Grant {
             "attach" | "attach_for" | "detach" | "resize" => {
                 name.is_some() && self.device.role != Role::Observe
             }
-            "start" | "run" | "restart" | "open" | "kill" | "forget" => {
+            "start" | "run" | "restart" | "open" | "kill" | "kill_for" | "forget" => {
                 name.is_some() && self.device.role == Role::Manage
             }
             _ => false,
@@ -388,7 +388,7 @@ mod tests {
         grant
             .authorize(&json!({"op":"attach","name":"WORK"}))
             .unwrap();
-        for op in ["start", "run", "restart", "open"] {
+        for op in ["start", "run", "restart", "open", "kill_for"] {
             let req = json!({"op":op,"name":"WORK","cols":80,"rows":24});
             for role in [Role::Observe, Role::Control, Role::Manage] {
                 grant.device.role = role;

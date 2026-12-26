@@ -199,6 +199,7 @@ fn check_params(method: &str, params: &Value) -> Result<(), ParamError> {
     };
     let valid = match method {
         "session.info" | "session.detach" | "session.terminate" => count == 0,
+        "session.terminate_if" => count == 1 && params["attached"].is_boolean(),
         "session.attach" => {
             let scrollback = params.get("scrollback");
             let activity = params.get("activity");
@@ -385,7 +386,9 @@ fn verified_reply(
                     .as_str()
                     .is_some_and(|n| n.eq_ignore_ascii_case(name))
         }
-        "session.resize" | "session.detach" | "session.terminate" => result == true,
+        "session.resize" | "session.detach" | "session.terminate" | "session.terminate_if" => {
+            result == true
+        }
         "session.configure_serial" => auth == "key" && result == true,
         _ => false,
     };

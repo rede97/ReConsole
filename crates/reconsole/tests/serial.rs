@@ -150,8 +150,14 @@ fn persistent_serial() -> io::Result<()> {
     );
     let board = runtime.launch_profile("board", Some(std::path::Path::new(&lower.port)), 0)?;
     assert_eq!(board.serial_settings()?, live);
+    let host = board.info()?.host.unwrap();
+    assert_eq!(host.extra["profile"], profile.name);
     runtime.remove_profile(&profile)?;
-    board.terminate()?;
+    assert_eq!(
+        board.terminate_if(host.pid, true).unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    board.terminate_if(host.pid, false)?;
     let recent = runtime.recent()?;
     assert_eq!(recent.len(), 2);
     assert_eq!(from_command(&recent[0].command).unwrap(), live);

@@ -8,3 +8,14 @@ pub(crate) mod windows;
 pub(crate) use unix::UnixBackend as Backend;
 #[cfg(windows)]
 pub(crate) use windows::WindowsBackend as Backend;
+
+// A distinct method prevents an old host ignoring a seat precondition.
+fn termination(attached: Option<bool>) -> (&'static str, serde_json::Value) {
+    match attached {
+        Some(attached) => (
+            "session.terminate_if",
+            serde_json::json!({"attached":attached}),
+        ),
+        None => ("session.terminate", serde_json::json!({})),
+    }
+}

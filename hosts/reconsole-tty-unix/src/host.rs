@@ -190,7 +190,12 @@ impl Host {
                 }
             }
             Some("session.detach") => self.detach(),
-            Some("session.terminate") => {
+            Some("session.terminate" | "session.terminate_if") => {
+                if req["method"] == "session.terminate_if"
+                    && (self.pending.is_some() || params["attached"] != self.active.is_some())
+                {
+                    return write_reply(&mut io, id, Err((-32001, "session attachment changed")));
+                }
                 self.shutdown_reply = Some((stream, req["id"].take()));
                 return Ok(());
             }

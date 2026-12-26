@@ -84,8 +84,11 @@ impl<'a> Session<'a> {
     }
 
     pub fn info(&self, expected: Option<u32>, deadline: Instant) -> io::Result<Value> {
-        self.request("session.info", json!({}), expected, deadline)
-            .map(|(_, info)| info)
+        let (host, mut info) = self.request("session.info", json!({}), expected, deadline)?;
+        if let Ok(start) = host.started_at_ms() {
+            info["started_at_ms"] = start.into();
+        }
+        Ok(info)
     }
 
     pub fn resize(&self, cols: u16, rows: u16, expected: Option<u32>) -> io::Result<()> {
@@ -113,14 +116,10 @@ impl<'a> Session<'a> {
             .map(drop)
     }
 
-    pub fn terminate(&self) -> io::Result<()> {
-        self.request(
-            "session.terminate",
-            json!({}),
-            None,
-            Instant::now() + TIMEOUT,
-        )
-        .map(drop)
+    pub fn terminate(&self, expected: Option<u32>, attached: Option<bool>) -> io::Result<()> {
+        let (method, params) = crate::backend::termination(attached);
+        self.request(method, params, expected, Instant::now() + TIMEOUT)
+            .map(drop)
     }
 
     pub fn attach(

@@ -198,6 +198,11 @@ fn history_client() {
         write("ALT_ONLY\r\n");
     }
     write("\x1b[?1049l");
+    #[cfg(core_title)]
+    {
+        let title: Vec<_> = ("界".repeat(1024) + "\0").encode_utf16().collect();
+        assert_ne!(unsafe { SetConsoleTitleW(title.as_ptr()) }, 0);
+    }
     write("\x1b[?2026h\x1b[HSTILL_EDITING");
     ready.signal();
     advance.wait();
@@ -213,6 +218,8 @@ fn scrollback_is_independent_authenticated_and_safe() {
     let info = s.info();
     assert_eq!(info["history"]["budget_bytes"], 1048576);
     assert_eq!(info["attached"], false);
+    #[cfg(core_title)]
+    assert_eq!(info["title"], "PRIVATE_TITLE_9442");
     denied(cli().args([
         "history",
         &s.name,
@@ -249,6 +256,8 @@ fn scrollback_is_independent_authenticated_and_safe() {
     );
     advance.signal();
     ready.wait();
+    #[cfg(core_title)]
+    assert_eq!(s.info()["title"], "界".repeat(512));
     let paused = timeline(&s, &[]);
     assert!(!paused.to_string().contains("STILL_EDITING"));
     advance.signal();

@@ -144,7 +144,7 @@ impl DirectSession {
 
     /// Request termination. Caller-owned key files are never deleted.
     pub fn terminate(&self) -> io::Result<()> {
-        Session::new(&self.scope, &self.name, self.key()?.as_ref()).terminate()
+        Session::new(&self.scope, &self.name, self.key()?.as_ref()).terminate(None, None)
     }
 
     /// Claim the interactive seat with raw VT in both directions. Pass

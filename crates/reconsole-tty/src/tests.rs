@@ -118,6 +118,10 @@ fn control_limits_include_the_newline_and_reject_multiple_records() {
 fn reject_invalid_reservations_before_dispatch() {
     for (method, params) in [
         ("session.attach", json!({"rows":24})),
+        ("session.terminate_if", json!({})),
+        ("session.terminate_if", json!({"attached":"false"})),
+        ("session.terminate_if", json!({"attached":false, "pid":1})),
+        ("session.terminate", json!({"attached":false})),
         ("session.resize", json!({"cols":65538,"rows":24})),
         ("session.snapshot", json!({"format":"json","limit":1})),
         ("session.history", json!({"format":"binary"})),

@@ -551,8 +551,10 @@ impl Registry {
                     let mut row = json!({"status":Status::live(&host), "host":{
                         "pid":host.pid, "cols":host.cols, "rows":host.rows
                     }});
-                    if let Some(telemetry) = host.extra.remove("telemetry") {
-                        row["host"]["telemetry"] = telemetry;
+                    for key in ["telemetry", "title", "started_at_ms"] {
+                        if let Some(value) = host.extra.remove(key) {
+                            row["host"][key] = value;
+                        }
                     }
                     row
                 }

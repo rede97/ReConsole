@@ -1,5 +1,5 @@
 use crate::catalog::{Catalog, MAX_BYTES};
-use crate::{Runtime, Session, serial};
+use crate::{Runtime, Session, SessionInfo, serial};
 use serde::{Deserialize, Serialize, Serializer};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -100,7 +100,49 @@ fn index(entries: &[Profile], alias: &str) -> io::Result<usize> {
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "profile not found"))
 }
 
+// Registrations store expanded commands, not a historical alias. Only name a
+// unique current match. A serial template deliberately omits the chosen port.
+fn matching_profile<'a>(profiles: &'a [Profile], command: &[String]) -> Option<&'a str> {
+    let mut serial = serial::recipe(command).ok().flatten();
+    if let Some(settings) = &mut serial {
+        settings.port.clear();
+    }
+    let mut matches = profiles.iter().filter(|p| match &serial {
+        None => p.command == command,
+        Some(settings) => {
+            p.command[0] == serial::PROFILE
+                && serial::template(&p.command).is_ok_and(|mut template| {
+                    template.port.clear();
+                    template == *settings
+                })
+        }
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(&first.name)
+}
+
 impl Runtime {
+    pub(super) fn label_profiles(&self, rows: &mut [SessionInfo]) {
+        if !rows.iter().any(|row| row.host.is_some()) {
+            return;
+        }
+        // Take one snapshot per query, never while contacting a host. A bad
+        // catalog must not hide a live session or prevent its management.
+        let Ok(profiles) = self.profiles() else {
+            return;
+        };
+        if profiles.is_empty() {
+            return;
+        }
+        for row in rows {
+            if let Some(host) = &mut row.host
+                && let Some(alias) = matching_profile(&profiles, &row.command)
+            {
+                host.extra.insert("profile".into(), alias.into());
+            }
+        }
+    }
+
     /// All launch templates for this user and namespace, in creation order.
     pub fn profiles(&self) -> io::Result<Vec<Profile>> {
         read(&Catalog::lock(&self.registry.backend, "profiles")?)
@@ -211,6 +253,32 @@ mod tests {
     use super::*;
     use crate::SessionBackend;
     use std::fs;
+
+    #[test]
+    fn profile_labels_require_a_unique_argument_match_and_ignore_the_serial_port() {
+        let mut profile = Profile {
+            name: "Shell".into(),
+            command: vec!["shell".into(), "two words".into(), "".into()],
+        };
+        let command = profile.command.clone();
+        let entries = std::slice::from_ref(&profile);
+        assert_eq!(matching_profile(entries, &command), Some("Shell"));
+        assert_eq!(matching_profile(entries, &command[..2]), None);
+        let mut alias = profile.clone();
+        alias.name = "Other".into();
+        assert_eq!(matching_profile(&[alias, profile.clone()], &command), None);
+
+        let settings = serial::Settings {
+            port: "COM123".into(),
+            ..Default::default()
+        };
+        profile.command = serial::profile_command(&settings).unwrap();
+        let recipe = [
+            serial::MARKER.into(),
+            serde_json::to_string(&settings).unwrap(),
+        ];
+        assert_eq!(matching_profile(&[profile], &recipe), Some("Shell"));
+    }
 
     #[test]
     fn profile_edits_are_shared_exclusive_and_optimistic() -> io::Result<()> {

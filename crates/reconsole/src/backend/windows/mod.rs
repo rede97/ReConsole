@@ -70,6 +70,15 @@ impl WindowsBackend {
         credential::load_host(&self.key_path(name)?, self.scope.prefix().as_bytes())
     }
 
+    pub(crate) fn terminate_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+        attached: Option<bool>,
+    ) -> io::Result<()> {
+        Session::new(&self.scope, name, Some(&self.key(name)?)).terminate(expected, attached)
+    }
+
     pub(crate) fn snapshot_expected(
         &self,
         name: &str,
@@ -218,7 +227,7 @@ impl SessionBackend for WindowsBackend {
         Session::new(&self.scope, name, Some(&self.key(name)?)).detach()
     }
     fn terminate(&self, name: &str) -> io::Result<()> {
-        Session::new(&self.scope, name, Some(&self.key(name)?)).terminate()
+        self.terminate_expected(name, None, None)
     }
     fn attach(&self, name: &str, size: Option<(u16, u16)>) -> io::Result<Self::Stream> {
         self.attach_expected(name, None, size)

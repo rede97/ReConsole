@@ -276,6 +276,18 @@ impl UnixBackend {
         Ok(session)
     }
 
+    pub(crate) fn terminate_expected(
+        &self,
+        name: &str,
+        expected: Option<u32>,
+        attached: Option<bool>,
+    ) -> io::Result<()> {
+        let (method, params) = super::termination(attached);
+        self.session_expected(name, expected)?
+            .request(method, params)
+            .map(drop)
+    }
+
     pub(crate) fn snapshot_expected(
         &self,
         name: &str,
@@ -513,9 +525,7 @@ impl SessionBackend for UnixBackend {
         self.snapshot_expected(name, None)
     }
     fn terminate(&self, name: &str) -> io::Result<()> {
-        self.session(name)?
-            .request("session.terminate", json!({}))
-            .map(drop)
+        self.terminate_expected(name, None, None)
     }
     fn detach(&self, name: &str) -> io::Result<()> {
         self.session(name)?

@@ -622,6 +622,18 @@ fn handle(
             });
             if req["method"] == "session.info" {
                 info["telemetry"] = telemetry(&status);
+                #[cfg(core_title)]
+                if let Ok(mut title) = console.title() {
+                    // Reserve room for the rest of the 4096-byte control line.
+                    // Each printable scalar costs at most four JSON bytes.
+                    title.retain(|c| !c.is_control());
+                    if let Some((end, _)) = title.char_indices().nth(512) {
+                        title.truncate(end);
+                    }
+                    if !title.is_empty() {
+                        info["title"] = Value::String(title);
+                    }
+                }
                 if let Some(serial) = serial {
                     info["serial"] = json!(serial.settings);
                 }
@@ -661,7 +673,15 @@ fn handle(
             }
             Value::Bool(true)
         }
-        "session.terminate" => {
+        "session.terminate" | "session.terminate_if" => {
+            // Only this control loop can grant a new reservation. Reject an
+            // in-flight attach even though session.info still reports detached.
+            if req["method"] == "session.terminate_if"
+                && (params["attached"] != active.is_some()
+                    || active.as_ref().is_some_and(|c| !c.attached()))
+            {
+                return Err((-32001, "session attachment changed"));
+            }
             action = Action::Terminate;
             Value::Bool(true)
         }

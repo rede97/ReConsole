@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_TIMEOUT,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA, SDDL_REVISION_1,
@@ -38,8 +38,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateEventW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 const TIMEOUT_MS: u32 = 5000;
@@ -203,13 +203,33 @@ pub struct Identity {
 /// the system from recycling its PID while a client still relies on it.
 pub struct HostProcess {
     pid: u32,
-    _process: OwnedHandle,
+    process: OwnedHandle,
 }
 
 impl HostProcess {
     /// The server PID supplied by the Windows named pipe, not by a message.
     pub fn id(&self) -> u32 {
         self.pid
+    }
+
+    /// Creation time of the verified host in milliseconds since the Unix epoch.
+    pub fn started_at_ms(&self) -> io::Result<u64> {
+        let mut created = FILETIME::default();
+        // SAFETY: this is the still-open, queryable pipe peer, not a PID lookup.
+        check(unsafe {
+            GetProcessTimes(
+                self.process.as_raw_handle(),
+                &mut created,
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+            )
+        })?;
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        // FILETIME counts 100 ns intervals from 1601-01-01 UTC.
+        (ticks / 10_000)
+            .checked_sub(11_644_473_600_000)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 }
 
@@ -334,13 +354,7 @@ impl Identity {
             ));
         }
         let (process, _) = self.verify(pid, Peer::Host)?;
-        Ok((
-            stream,
-            HostProcess {
-                pid,
-                _process: process,
-            },
-        ))
+        Ok((stream, HostProcess { pid, process }))
     }
 
     pub(super) fn host_pipe(&self, name: &CStr, capacity: u32) -> io::Result<Stream> {

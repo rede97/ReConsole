@@ -102,6 +102,10 @@ Restart replays the saved program, arguments, original working directory and his
 
 For an action on a selected live row, pass its nonzero `host.pid` to `session.snapshot_for(pid)`, `session.attach_for(pid, Some((cols, rows)))` (or `None` to preserve the size), or `session.attach_view_for(pid, cols, rows)`. These check the host on the connection itself. A different PID returns `AlreadyExists` before reading the screen, taking the seat or resizing. Refresh the selection rather than retrying by name. The PID is not a credential or a permanent identifier.
 
+After confirmation, `session.terminate_for(pid)` applies the same PID check to shutdown. Prefer `session.terminate_if(pid, host.attached)` to also require the seat state the user confirmed. If the seat changed or an attach is pending the host returns `ResourceBusy`. Older hosts do not support the seat guard. Do not downgrade a guarded request on failure.
+
+`runtime.sessions()` and `session.info()` expose live metadata through `host.extra`. On Windows, `started_at_ms` is the verified host's creation time in Unix milliseconds, and `title` is the current native console title when supported. Treat it as untrusted display text. `profile` is an optional alias inferred from a unique current launch template matching the saved arguments (ignoring the COM port); renamed or deleted profiles may change it. `SessionInfo::cwd` is the launch directory, not a live shell path.
+
 ## Rendering and scrollback
 
 Use `session.attach_view(cols, rows)` instead of `attach_sized` to request host scrollback and activity events. This still acquires only one interactive seat. Keep one `view.decoder()` per connection. Feed it every nonempty `view.read_chunk()` result in order, across timeouts, and call `finish()` at EOF. The chunks are **not** necessarily raw terminal output.

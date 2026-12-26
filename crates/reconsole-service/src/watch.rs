@@ -175,14 +175,16 @@ fn changes<'a>(
     })
 }
 
-// Age advances on every query, including while completely quiet. Only a new
-// output count, rate change, application hint or lifecycle change matters.
+// Age advances even while quiet. Compare the fixed creation time, not uptime.
 fn same(a: &Value, b: &Value) -> bool {
     if a["status"] != b["status"] {
         return false;
     }
     let (a, b) = (&a["host"], &b["host"]);
-    if a["pid"] != b["pid"] || a["cols"] != b["cols"] || a["rows"] != b["rows"] {
+    if ["pid", "cols", "rows", "title", "started_at_ms"]
+        .iter()
+        .any(|&key| a[key] != b[key])
+    {
         return false;
     }
     let (a, b) = (&a["telemetry"], &b["telemetry"]);
@@ -218,6 +220,23 @@ mod tests {
             changes(Some(&rows), &exited, None).unwrap().sessions[0]["status"],
             "exited"
         );
+    }
+
+    #[test]
+    fn a_title_change_or_reused_pid_updates_an_otherwise_quiet_host() {
+        let mut rows = Rows::from([(
+            "work".into(),
+            json!({"name":"work","status":"detached","host":{
+                "pid":7,"title":"shell","started_at_ms":1000
+            }}),
+        )]);
+        for (key, value) in [("title", json!("editor")), ("started_at_ms", json!(2000))] {
+            let previous = rows.clone();
+            rows.get_mut("work").unwrap()["host"][key] = value;
+            let delta = changes(Some(&previous), &rows, None).unwrap();
+            assert_eq!(delta.sessions, [&rows["work"]]);
+            assert!(changes(Some(&rows), &rows, None).is_none());
+        }
     }
 
     #[test]

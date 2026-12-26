@@ -6,6 +6,15 @@ fn main() {
         env::var_os("OPENCONSOLE_CORE_SDK")
             .expect("supply the prebuilt Windows Core SDK with cargo --config PATH/TO/core.toml"),
     );
+    println!("cargo:rustc-check-cfg=cfg(core_title)");
+    let features = sdk.join("features");
+    if features.is_file() {
+        println!("cargo:rerun-if-changed={}", features.display());
+        let features = std::fs::read_to_string(features).expect("cannot read Core SDK features");
+        if features.lines().any(|feature| feature == "title") {
+            println!("cargo:rustc-cfg=core_title");
+        }
+    }
     let resource = sdk.join("host.res");
     let manifest = sdk.join("openconsole.exe.manifest");
     for file in [&resource, &manifest] {

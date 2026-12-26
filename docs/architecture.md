@@ -79,6 +79,8 @@ ReConsole 管理多个独立会话，`reconsole.exe` 既是客户端，也是普
 
 `ctl` 每连接一次 UTF-8 JSON-RPC 2.0 调用，数字 ID，单行含 LF 最多 4096 字节。`session.info` 查询；`session.attach` 预留独占 `vt`；`session.resize` 指定 `cols` 2–500、`rows` 2–300；`session.detach` / `session.terminate` 分别释放席位与终止。`session.snapshot` / `session.history` 预留只读 `snap` / `hist`；导出通道为小端 u32 长度和最多 32 KiB 的块，零长度结束。数据连接须与原控制连接的双方 PID 相同。未实现的能力必须明确报错。
 
+支持标题的 Windows 宿主直接读取原生控制台，分离后也会在 `session.info` 中返回非空的 `title`。去除控制字符后最多保留 512 个 Unicode 标量值。标题由应用控制，按不可信纯文本显示，可能包含敏感内容。SDK 通过已验证的宿主进程句柄读取 `started_at_ms`（Unix 毫秒），无需宿主自报运行时长。`list`、`info` 在注册命令和参数与当前唯一模板匹配时给出 `host.profile`（串口匹配忽略设备号），它不代表原始启动来源。顶层 `cwd` 是注册目录，不是 Shell 当前路径。
+
 ### 图形接入和可选输出分帧
 
 SDK 提供两个不混用的接口。`attach()` 和 `attach_sized()` 只消费原始 VT，服务转发同样使用该模式。`attach_view()` 显式请求 `scrollback:1` 和 `activity:1`，只以响应中各自的版本字段为准。协议版本错误不能当作“不支持”。两项都未获确认时按原始 VT 处理，不探测输出内容。在 Windows 上，普通应用验证同目录 `OpenConsole.exe`；显式组合模式仅供 `openconsole-cpui.exe` 使用。非注册直连必须在首次连接前选择用户身份或外部密钥，密钥失败不得切换身份。SDK 注册会话仍始终使用会话密钥。
@@ -206,7 +208,7 @@ Windows 桥接使用 `CREATE_BREAKAWAY_FROM_JOB` 让管理器脱离 OpenSSH 作�
 {"event":"change","sessions":[],"removed":["work"]}
 ```
 
-`initial` 是全量基线，之后按名称替换 `sessions` 中的整条记录，并删除 `removed` 中的名称。`host.telemetry` 在支持它的宿主上额外携带活动提示、命令结果和 VT 统计；老宿主省略。`last_output_ms_ago` 为采样当时的值，单纯的时间流逝不触发事件。收不到更新不代表任务结束。客户端重连后丢弃旧基线。
+`initial` 是全量基线，之后按名称替换 `sessions` 中的整条记录，并删除 `removed` 中的名称。可选的 `host.title`、`host.started_at_ms` 变化时也更新整行；客户端自行计算运行时长。`host.telemetry` 在支持它的宿主上额外携带活动提示、命令结果和 VT 统计；老宿主省略。`last_output_ms_ago` 为采样当时的值，单纯的时间流逝不触发事件。收不到更新不代表任务结束。客户端重连后丢弃旧基线。
 
 图形客户端可在工作线程用 `reconsole_protocol::watch::read_event` 读取已认证的服务流，或从 `reconsole watch` 子进程每行读取一条 JSON。两种方式都可用 `watch::State::apply` 按名称合并，窗口自己决定排序、筛选和提醒。每次重新订阅都创建新的 `State`，不通过 `attach` 轮询。
 
@@ -221,6 +223,8 @@ Windows 桥接使用 `CREATE_BREAKAWAY_FROM_JOB` 让管理器脱离 OpenSSH 作�
 每个服务最多 16 条观察连接，同一会话和 PID 共享最新快照。约每 250 毫秒采样，页面变化才发送，空闲约两秒发送空帧。慢读者可跳过中间画面，不保留历史队列。已有人接入时仍可观察，观察不会取得或释放交互席位。
 
 控制或管理设备需要输入时，另开连接请求 `{"op":"attach_for","name":"work","pid":123}`，可同时指定 `cols` 和 `rows`。管理器在接入和调整网格之前校验目标宿主，不抢占已有连接。`pid` 必填，不接受 `null`、零、负数或越界值。PID 只是本次选择的校验条件，不代替认证，也不能防止系统日后重用 PID。旧客户端仍可用不带 `pid` 的 `attach` 按名称接入。单独的操作名可防止旧管理器忽略附加字段而误接其他进程；失败时不可退回 `attach` 或 `open`。
+
+用户确认终止所选会话后，所有者或对该名称有管理权限的设备可发送 `{"op":"kill_for","name":"work","pid":123,"attached":false}`。`pid` 与 `attach_for` 规则相同，`attached` 必须是用户确认时的布尔状态。管理器在认证连接上核对 PID，宿主处理 `session.terminate_if`（参数仅含 `attached`）时核对席位；若接入尚未完成或状态不符则返回 `-32001`，不终止会话。旧管理器或旧宿主拒绝新操作，不得退回按名称 `kill`。成功回复仅确认接受终止请求，退出状态需重新查询。
 
 ## 4. 移动端与多观察者提案（未实现）
 

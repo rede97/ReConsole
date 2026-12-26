@@ -32,6 +32,8 @@ When acting on a selected row, send `{"op":"attach_for","name":"work","pid":123}
 
 Use the distinct operation so older managers reject the request instead of ignoring an unknown field. Do not send a PID with the original name-only `attach`. Refresh the row after a mismatch; never fall back to `attach` or `open` on failure.
 
+After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"attached":false}` to stop the selected session. This requires the local owner or **manage** access to that name. Both the nonzero host PID and the boolean seat state are required. Use `true` only when the user confirmed stopping an occupied session. The manager checks the PID on the authenticated host connection; the host checks the seat as it accepts shutdown. A pending attachment, a mismatch, or an older manager or host fails without stopping the session. On failure refresh the selection; **never** fall back to name-only `kill`. Success returns `{"ok":true}`; query again to confirm exit.
+
 For remote use, authenticate the SSH host and account first. Use the fixed `reconsole bridge SERVICE` command (`reconsole.exe` on Windows) with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
 
 ## Shared profiles
@@ -68,6 +70,8 @@ Send no session `name` on these requests. An `id` is an opaque string of 1–64 
 One entry represents the initial absolute directory and exact program/argument array, regardless of session name or number of instances. `history` in the response is the scrollback budget in bytes; `last_used_ms` is Unix time in milliseconds. Replay starts a **new unnamed session**, never attaches to an existing one, and moves the same ID to the front on success. Removing or clearing entries never stops sessions or deletes named registrations.
 
 `info` and `list` include `auto_remove` (generated instance) and `remember` (launch history policy). Clearing the recent list does not change either flag. A legacy registration defaults to false for both.
+
+For a live Windows session, `info` and `list` may also include `host.title` (the current console title) and `host.started_at_ms` (host process creation time, Unix milliseconds). Render titles as untrusted text; they can contain sensitive information. `host.profile` is the full alias if exactly one current template matches the registered command and arguments, excluding the selected serial port. This is a display hint, not a record of how the session was launched. The top-level `cwd` is the original directory, not the shell's current directory.
 
 ## Directory picker
 
@@ -109,6 +113,6 @@ fn subscribe(stream: &mut impl Read) -> io::Result<()> {
 }
 ```
 
-For `reconsole watch` subprocess output, pass each parsed JSON line to `State::apply` instead. `initial` replaces all rows; `change` replaces complete rows by name and drops removed names. Live rows include `host.pid`, `host.cols`, `host.rows` and optional `host.telemetry` (activity, command and VT counters). Missing telemetry means unknown, not idle. Discard state on EOF, revocation or malformed input and start a new subscription on reconnect. The stream samples current state, not a lossless event history.
+For `reconsole watch` subprocess output, pass each parsed JSON line to `State::apply` instead. `initial` replaces all rows; `change` replaces complete rows by name and drops removed names. Live rows include `host.pid`, `host.cols`, `host.rows` and optional `host.title`, `host.started_at_ms` and `host.telemetry` (activity, command and VT counters). A change of title or creation time updates the row. Elapsed time alone does not; compute uptime locally. Watch omits the launch command, directory and profile. Missing telemetry means unknown, not idle. Discard state on EOF, revocation or malformed input and start a new subscription on reconnect. The stream samples current state, not a lossless event history.
 
 [API](https://docs.rs/reconsole-protocol) · [Protocol details](https://github.com/rede97/ReConsole/blob/main/docs/architecture.md) · Rust 1.89+ · MIT OR Apache-2.0

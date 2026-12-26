@@ -180,7 +180,9 @@ impl Runtime {
 
     /// Query registrations in name order, including exited and unavailable hosts.
     pub fn sessions(&self) -> io::Result<Vec<SessionInfo>> {
-        self.registry.list()
+        let mut rows = self.registry.list()?;
+        self.label_profiles(&mut rows);
+        Ok(rows)
     }
 
     /// Sample only the selected names, before accessing any credentials. These
@@ -285,7 +287,9 @@ impl Session {
 
     /// Refresh the metadata and authenticated host status without attaching.
     pub fn info(&self) -> io::Result<SessionInfo> {
-        self.runtime.registry.info(&self.name)
+        let mut row = self.runtime.registry.info(&self.name)?;
+        self.runtime.label_profiles(std::slice::from_mut(&mut row));
+        Ok(row)
     }
 
     /// Read the current screen without taking the interactive seat.
@@ -412,6 +416,23 @@ impl Session {
     /// Request termination. Only explicitly named registrations survive exit.
     pub fn terminate(&self) -> io::Result<()> {
         self.backend().terminate(self.name())
+    }
+
+    /// Like [`Self::terminate`], but check the nonzero [`HostInfo::pid`] on the
+    /// authenticated connection. A replacement host returns [`ErrorKind::AlreadyExists`].
+    pub fn terminate_for(&self, pid: u32) -> io::Result<()> {
+        check_pid(pid)?;
+        self.backend()
+            .terminate_expected(self.name(), Some(pid), None)
+    }
+
+    /// Also require the confirmed interactive seat state. The host rejects a
+    /// changed or pending seat with [`ErrorKind::ResourceBusy`]. Older hosts
+    /// return [`ErrorKind::Unsupported`]; never retry without the guard.
+    pub fn terminate_if(&self, pid: u32, attached: bool) -> io::Result<()> {
+        check_pid(pid)?;
+        self.backend()
+            .terminate_expected(self.name(), Some(pid), Some(attached))
     }
 
     /// Remove a confirmed exited session and its credential. Fails for live or

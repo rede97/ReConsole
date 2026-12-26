@@ -155,12 +155,16 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     };
     runtime.create_profile(&profile)?;
     let from_profile = runtime.launch_profile("current shell", Some(&cwd), 0)?;
-    assert_eq!(from_profile.info()?.command, profile.command);
-    assert_eq!(from_profile.info()?.cwd.as_ref(), Some(&cwd));
+    let launched = from_profile.info()?;
+    assert_eq!(launched.command, profile.command);
+    assert_eq!(launched.host.unwrap().extra["profile"], profile.name);
+    assert_eq!(launched.cwd.as_ref(), Some(&cwd));
     let mut changed = profile.clone();
     changed.command[0] = "reconsole-profile-missing-program".into();
     runtime.update_profile(&profile, &changed)?;
     runtime.remove_profile(&changed)?;
+    let current = from_profile.info()?.host.unwrap();
+    assert!(!current.extra.contains_key("profile"));
     let after_profile = runtime.recent()?;
     assert_eq!(after_profile.len(), 1);
     assert_eq!(after_profile[0].id, *id);
@@ -413,15 +417,34 @@ fn persistent_shell() -> io::Result<()> {
         (host["cols"].as_u64(), host["rows"].as_u64()),
         (Some(100), Some(32))
     );
-    assert!(
-        host.as_object()
-            .unwrap()
-            .keys()
-            .all(|key| matches!(key.as_str(), "pid" | "cols" | "rows" | "telemetry"))
+    assert!(host.as_object().unwrap().keys().all(|key| matches!(
+        key.as_str(),
+        "pid" | "cols" | "rows" | "telemetry" | "title" | "started_at_ms"
+    )));
+    #[cfg(windows)]
+    {
+        let start = host["started_at_ms"].as_u64().unwrap();
+        assert!(start >= (nonce / 1_000_000) as u64);
+        assert_eq!(session.info()?.host.unwrap().extra["started_at_ms"], start);
+        let listed = runtime.sessions()?;
+        let host = listed[0].host.as_ref().unwrap();
+        assert_eq!(host.extra["started_at_ms"], start);
+    }
+    assert_eq!(
+        session.terminate_for(0).unwrap_err().kind(),
+        ErrorKind::InvalidInput
     );
+    // The legacy v1 host has no conditional shutdown method. It must not
+    // interpret an unsupported request as an unconditional shutdown.
+    let guard = session.terminate_if(pid, false).unwrap_err().kind();
+    assert!(matches!(
+        guard,
+        ErrorKind::ResourceBusy | ErrorKind::Unsupported
+    ));
     session.detach()?;
     drop(terminal);
     wait_for(&session, Status::Detached)?;
+    assert_eq!(session.terminate_if(pid, true).unwrap_err().kind(), guard);
     session.resize(80, 24)?;
     let same = runtime.session("WORK").get_or_start("unused", &[])?;
     assert_eq!(same.info()?.host.unwrap().pid, pid);
@@ -486,6 +509,8 @@ fn persistent_shell() -> io::Result<()> {
         session.snapshot_for(pid).unwrap_err(),
         session.attach_for(pid, Some((77, 21))).err().unwrap(),
         session.attach_view_for(pid, 77, 21).err().unwrap(),
+        session.terminate_for(pid).unwrap_err(),
+        session.terminate_if(pid, false).unwrap_err(),
     ] {
         assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{error}");
     }
@@ -513,7 +538,7 @@ fn persistent_shell() -> io::Result<()> {
     assert_eq!(session.info()?.host.unwrap().pid, fresh_host.pid);
     drop(view);
     wait_for(&session, Status::Detached)?;
-    session.terminate()?;
+    session.terminate_for(fresh_host.pid)?;
     wait_for(&session, Status::Exited)?;
 
     // Legacy records have no history field. Two contenders must share one

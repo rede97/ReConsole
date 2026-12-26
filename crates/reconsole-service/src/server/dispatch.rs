@@ -247,6 +247,16 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         "snapshot" => return Reply::data(session.snapshot()?),
         "forget" => session.forget()?,
         "detach" => session.detach()?,
+        "kill_for" => {
+            let pid = host_pid(req)?;
+            let attached = req["attached"]
+                .as_bool()
+                .ok_or_else(|| invalid("expected a boolean attached state"))?;
+            session.terminate_if(pid, attached)?;
+        }
+        "kill" if req.get("pid").is_some() || req.get("attached").is_some() => {
+            return Err(invalid("use kill_for to check the host and attachment"));
+        }
         "kill" => session.terminate()?,
         "resize" => {
             let (cols, rows) = grid(req)?;

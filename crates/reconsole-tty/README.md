@@ -39,6 +39,12 @@ The Windows and Unix implementations live in the separate [hosts workspace](http
 
 The proof authenticates possession of the local key, not subsequent traffic. Never expose this protocol on a network. The [service protocol](https://docs.rs/reconsole-protocol) uses different framing and credentials.
 
+### Session metadata and conditional shutdown
+
+On a Windows host built with title support, `session.info` includes `title` when the native console title is nonempty. This is application-controlled text, including while detached. The host removes control characters and limits it to 512 Unicode scalar values to fit the control line. An absent title does not identify the program. The Windows SDK adds `started_at_ms` from the verified OS process handle, not from a clock running in a client.
+
+To stop a selected host conditionally, verify its expected PID on the control connection, then request `session.terminate_if` with exactly `{"attached":false}` or `{"attached":true}`. The host accepts shutdown only if the seat state matches and no attachment is pending. Success returns `true`; an attachment conflict returns `-32001`. An older host rejects the unknown method. Do not retry with `session.terminate`, which has no parameters or seat guard.
+
 ### Windows serial extension
 
 A key-authenticated serial host additionally returns `serial` in `session.info`, containing the current `serial::Settings`. Use `session.configure_serial` with the complete settings object as `params` and the same port. A successful reply is `true`; an unsupported host returns `-32601`, invalid settings `-32602`, and an unsuccessful driver change `-32006`. This is a control operation, never terminal input. Ordinary hosts do not advertise `serial`.
