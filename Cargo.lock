@@ -504,6 +504,7 @@ dependencies = [
 name = "reconsole-tty-unix"
 version = "0.2.0"
 dependencies = [
+ "anstyle-parse",
  "getrandom",
  "libc",
  "reconsole-tty",

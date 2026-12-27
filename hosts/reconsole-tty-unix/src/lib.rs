@@ -2,6 +2,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod host;
+mod modes;
 mod pty;
 
 pub use host::run;

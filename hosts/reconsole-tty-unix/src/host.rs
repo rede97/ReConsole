@@ -1,3 +1,4 @@
+use crate::modes::Tracker;
 use crate::pty::Pty;
 use reconsole_tty::unix::{Channel, Namespace, TIMEOUT, Timed, peer};
 use reconsole_tty::{CHUNK_LIMIT, authenticate_server, read_server_request, write_reply};
@@ -95,12 +96,69 @@ struct Reservation {
     size: Option<(u16, u16)>,
 }
 
+// A new shell can write its prompt before the launcher has even received
+// the PID. Keep only an intact prefix, never a rolling suffix of VT data.
+const STARTUP_WINDOW: Duration = Duration::from_secs(5);
+const STARTUP_LIMIT: usize = 16 * 1024;
+const _: () = assert!(STARTUP_LIMIT < CHUNK_LIMIT);
+
+struct Startup {
+    deadline: Instant,
+    len: usize,
+}
+
+struct Output {
+    bytes: [u8; CHUNK_LIMIT],
+    startup: Option<Startup>,
+}
+
+impl Output {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            bytes: [0; CHUNK_LIMIT],
+            startup: Some(Startup { deadline, len: 0 }),
+        }
+    }
+
+    fn expire(&mut self) {
+        if self
+            .startup
+            .as_ref()
+            .is_some_and(|s| Instant::now() >= s.deadline)
+        {
+            self.startup = None;
+        }
+    }
+
+    fn read(&mut self, master: &mut impl Read) -> io::Result<&[u8]> {
+        // Share the normal read buffer. Even at the limit there is room
+        // to keep draining the PTY and detect overflow without waiting.
+        let start = self.startup.as_ref().map_or(0, |s| s.len);
+        let n = master.read(&mut self.bytes[start..])?;
+        if let Some(startup) = &mut self.startup {
+            startup.len += n;
+            if startup.len > STARTUP_LIMIT {
+                self.startup = None;
+            }
+        }
+        Ok(&self.bytes[start..start + n])
+    }
+
+    fn take_startup(&mut self) -> &[u8] {
+        self.expire();
+        let len = self.startup.take().map_or(0, |s| s.len);
+        &self.bytes[..len]
+    }
+}
+
 struct Host {
     scope: Namespace,
     name: String,
     ctl: Listener,
     vt: Listener,
     pty: Pty,
+    modes: Tracker,
+    startup_deadline: Instant,
     pending: Option<Reservation>,
     active: Option<UnixStream>,
     unsent: Range<usize>,
@@ -128,6 +186,8 @@ impl Host {
             ctl,
             vt,
             pty,
+            modes: Tracker::new(),
+            startup_deadline: Instant::now() + STARTUP_WINDOW,
             pending: None,
             active: None,
             unsent: 0..0,
@@ -216,17 +276,28 @@ impl Host {
         write_reply(&mut io, id, Ok(&Value::Bool(true)))
     }
 
-    fn attach(&mut self) -> io::Result<()> {
+    fn attach(&mut self, output: &mut Output) -> io::Result<()> {
         if let Some(pending) = &self.pending
             && Instant::now() < pending.deadline
         {
-            let (stream, _) = self.vt.accept(Some(pending.pid), &self.reg.key)?;
+            let (mut stream, _) = self.vt.accept(Some(pending.pid), &self.reg.key)?;
             stream.set_nonblocking(true)?;
+            let resized = pending
+                .size
+                .is_some_and(|size| size != (self.pty.cols, self.pty.rows));
             if let Some((cols, rows)) = pending.size {
                 self.pty.resize(cols, rows)?;
             }
-            self.active = Some(stream);
             self.pending = None;
+            // After authentication, send either the intact startup prefix or
+            // the current modes, never both (re-entering 1049 clears the page).
+            let startup = output.take_startup();
+            if !startup.is_empty() {
+                stream.write_all(startup)?;
+            } else if self.modes.resume(&mut stream)? && !resized {
+                self.pty.request_redraw();
+            }
+            self.active = Some(stream);
         } else {
             // No successful session.attach from this peer: no VT handshake.
             drop(self.vt.socket.accept()?);
@@ -236,7 +307,7 @@ impl Host {
 
     fn serve(mut self) -> io::Result<()> {
         let mut input = [0u8; CHUNK_LIMIT];
-        let mut output = [0u8; CHUNK_LIMIT];
+        let mut output = Output::new(self.startup_deadline);
         loop {
             let master = self.pty.master.as_raw_fd();
             let mut events = [
@@ -267,6 +338,7 @@ impl Host {
                 }
                 return Err(e);
             }
+            output.expire();
             if self
                 .pending
                 .as_ref()
@@ -301,12 +373,10 @@ impl Host {
             // Drain output even while detached. A full VT send buffer drops a
             // slow reader rather than stalling the shell or growing a log.
             if events[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                match self.pty.master.read(&mut output) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Some(stream) = &mut self.active
-                            && stream.write_all(&output[..n]).is_err()
-                        {
+                match output.read(&mut self.pty.master) {
+                    Ok([]) => break,
+                    Ok(bytes) => {
+                        if self.modes.forward(bytes, self.active.as_mut()).is_err() {
                             self.detach();
                         }
                     }
@@ -332,7 +402,7 @@ impl Host {
                 }
             }
             if events[1].revents & libc::POLLIN != 0 {
-                let _ = self.attach();
+                let _ = self.attach(&mut output);
             }
         }
         Ok(())
@@ -378,4 +448,28 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     host.reg.committed = true;
     drop(startup);
     host.serve()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_overflow_discards_the_whole_stream() -> io::Result<()> {
+        let mut output = Output::new(Instant::now() + STARTUP_WINDOW);
+        let prefix = [b'x'; STARTUP_LIMIT];
+        output.read(&mut &prefix[..])?;
+        output.read(&mut &b"\x1b["[..])?;
+        output.read(&mut &b"31mred"[..])?;
+        assert!(output.take_startup().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_expires_even_during_authentication() -> io::Result<()> {
+        let mut output = Output::new(Instant::now());
+        output.read(&mut &b"old prompt"[..])?;
+        assert!(output.take_startup().is_empty());
+        Ok(())
+    }
 }

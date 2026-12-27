@@ -41,6 +41,86 @@ fn expect(term: &impl Terminal, marker: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn expect_exact(term: &impl Terminal, mut expected: &[u8]) -> io::Result<()> {
+    let mut buf = [0; 128];
+    while !expected.is_empty() {
+        let n = term.read(&mut buf[..expected.len()], 3000)?;
+        assert_ne!(n, 0, "missing VT bytes: {expected:?}");
+        assert_eq!(&buf[..n], &expected[..n]);
+        expected = &expected[n..];
+    }
+    Ok(())
+}
+
+fn startup_handoff(backend: &UnixBackend, cwd: &Path) -> io::Result<()> {
+    // Synchronize through files rather than guessing when the PTY has
+    // produced output. The host drains ready output before servicing info.
+    let script = r#"
+        stty -echo
+        printf '\033[32mfirst\033[0m>'
+        : >prompt
+        read line
+        printf 'live:%s' "$line"
+        while [ ! -f detached ]; do sleep 0.02; done
+        printf 'offline'
+        : >written
+        read line
+        printf 'again:%s' "$line"
+        read line
+    "#;
+    backend.start(SESSION, cwd, &["/bin/sh", "-c", script], 0)?;
+    until(|| Path::new("prompt").exists());
+    assert!(!backend.info(SESSION)?.unwrap().attached);
+    let term = backend.attach(SESSION, Some((100, 30)))?;
+    term.input(b"one\n")?;
+    expect_exact(&term, b"\x1b[32mfirst\x1b[0m>live:one")?;
+    backend.detach(SESSION)?;
+    fs::write("detached", b"")?;
+    until(|| Path::new("written").exists());
+    assert!(!backend.info(SESSION)?.unwrap().attached);
+    let again = backend.attach(SESSION, None)?;
+    again.input(b"two\n")?;
+    expect_exact(&again, b"again:two")?;
+    backend.terminate(SESSION)?;
+    backend.forget(SESSION)?;
+    Ok(())
+}
+
+fn fullscreen_reconnect(backend: &UnixBackend, cwd: &Path) -> io::Result<()> {
+    // The application enables tracking once. Like a TUI, it paints a full
+    // frame on WINCH, not on every update. No input is needed to wake it.
+    let script = r#"
+        stty -echo
+        trap 'printf "redraw:"; stty size; : >painted' WINCH
+        printf '\033[?1049h\033[?25l\033[?1000hfirst'
+        while [ ! -f dropped ]; do sleep 0.02; done
+        printf '\033[?1000l\033[?1002;1006hoffline'
+        : >tracking
+        while [ ! -f painted ]; do sleep 0.02; done
+        IFS= read -r event
+        printf 'input:%s' "$event"
+        IFS= read -r end
+    "#;
+    backend.start(SESSION, cwd, &["/bin/sh", "-c", script], 0)?;
+    let first = backend.attach(SESSION, None)?;
+    expect_exact(&first, b"\x1b[?1049h\x1b[?25l\x1b[?1000hfirst")?;
+    let pid = backend.info(SESSION)?.unwrap().pid;
+    drop(first);
+    until(|| !backend.info(SESSION).unwrap().unwrap().attached);
+    fs::write("dropped", b"")?;
+    until(|| Path::new("tracking").exists());
+    assert_eq!(backend.info(SESSION)?.unwrap().pid, pid);
+    let again = backend.attach(SESSION, Some((80, 24)))?;
+    expect_exact(
+        &again,
+        b"\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006hredraw:24 80\r\n",
+    )?;
+    again.input(b"\x1b[<65;48;16Mq\n")?;
+    expect_exact(&again, b"input:\x1b[<65;48;16Mq")?;
+    backend.terminate(SESSION)?;
+    backend.forget(SESSION)
+}
+
 fn manager(stage: &str) -> io::Result<()> {
     let cwd = std::env::current_dir()?;
     let backend = UnixBackend::new("smoke")?;
@@ -60,6 +140,8 @@ fn manager(stage: &str) -> io::Result<()> {
             backend.info(SESSION).unwrap_err().kind(),
             ErrorKind::NotFound
         );
+        startup_handoff(&backend, &cwd)?;
+        fullscreen_reconnect(&backend, &cwd)?;
         // A non-CLOEXEC lock from the embedding application must not survive
         // in the persistent host or its shell.
         let lock = File::create("editor.lock")?;

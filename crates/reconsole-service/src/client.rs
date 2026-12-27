@@ -236,7 +236,9 @@ pub(super) fn interactive(relay: impl FnOnce() -> io::Result<()>) -> io::Result<
     // Never append cleanup bytes to redirected output or the SSH bridge.
     if output.is_some() {
         let mut out = io::stdout().lock();
-        let _ = out.write_all(b"\x1b[?1049l\x1b[?1;1000;1002;1003;1004;1006;2004l\x1b[0m\x1b[?25h");
+        let _ = out.write_all(
+            b"\x1b[?1049l\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[20l\x1b[0m\x1b[?7;25h",
+        );
         let _ = out.flush();
     }
     result

@@ -53,6 +53,6 @@ fn main() -> io::Result<()> {
 
 Use the same namespace, UID and private, symlink-free `XDG_RUNTIME_DIR` across restarts. The default is `/tmp/reconsole-UID` on Linux and `/private/tmp/reconsole-UID` on macOS. Both peers check UID and PID (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` and `LOCAL_PEERPID` on macOS) and a per-session key over private Unix sockets. Do not put the host in a job or cgroup that is killed with the editor.
 
-Only one interactive stream can attach. The host continues draining output while detached. Reattachment resumes live bytes; it does **not** reconstruct missed output. Screen snapshots and nonzero history budgets return `Unsupported`.
+Only one interactive stream can attach. The host continues draining output while detached. A new terminal receives the active alternate-screen, cursor, mouse and input modes before live output. For full-screen applications the host requests a repaint from the foreground job even when the grid is unchanged. Applications that ignore `SIGWINCH` may still need a manual refresh. Reattachment does **not** replay missed output. Screen snapshots and nonzero history budgets return `Unsupported`.
 
 Call `session.terminate()` to stop the program. After a normal exit or termination, `session.info()?.status` becomes `reconsole::Status::Exited`; `session.forget()` releases the name for reuse.

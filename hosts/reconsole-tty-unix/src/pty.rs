@@ -104,6 +104,19 @@ impl Pty {
         Ok(())
     }
 
+    // TIOCSWINSZ does not notify on an unchanged grid. Ask the foreground
+    // job, not necessarily our shell, to repaint for the new VT consumer.
+    pub fn request_redraw(&self) {
+        // SAFETY: use the live master and only a positive foreground group
+        // in this PTY's session. The job may exit during the handoff.
+        unsafe {
+            let fg = libc::tcgetpgrp(self.master.as_raw_fd());
+            if fg > 0 && libc::getsid(fg) == self.child.id() as libc::pid_t {
+                libc::killpg(fg, libc::SIGWINCH);
+            }
+        }
+    }
+
     pub fn exited(&mut self) -> io::Result<bool> {
         Ok(self.child.try_wait()?.is_some())
     }
