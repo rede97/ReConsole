@@ -537,8 +537,8 @@ impl Registry {
         Ok(self.names()?.next().transpose()?.is_none())
     }
 
-    /// Sample only registered, requested hosts. Never load command lines or
-    /// working directories, acquire the interactive seat, or read screen text.
+    /// Sample only registered, requested hosts. Never load launch records,
+    /// acquire the interactive seat, or read screen text.
     pub fn statuses(&self, selected: impl Fn(&str) -> bool) -> io::Result<BTreeMap<String, Value>> {
         let mut rows = BTreeMap::new();
         for name in self.names()? {
@@ -551,7 +551,7 @@ impl Registry {
                     let mut row = json!({"status":Status::live(&host), "host":{
                         "pid":host.pid, "cols":host.cols, "rows":host.rows
                     }});
-                    for key in ["telemetry", "title", "started_at_ms"] {
+                    for key in ["telemetry", "title", "cwd", "started_at_ms"] {
                         if let Some(value) = host.extra.remove(key) {
                             row["host"][key] = value;
                         }

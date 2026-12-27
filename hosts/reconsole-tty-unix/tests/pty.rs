@@ -62,25 +62,37 @@ fn startup_handoff(backend: &UnixBackend, cwd: &Path) -> io::Result<()> {
         read line
         printf 'live:%s' "$line"
         while [ ! -f detached ]; do sleep 0.02; done
-        printf 'offline'
-        : >written
+        root=$PWD
+        cd /
+        printf 'offline\033]2;detached\007\033]7;file:///reported\007'
+        : >"$root/written"
         read line
-        printf 'again:%s' "$line"
+        printf '\033]0;\007again:%s' "$line"
         read line
     "#;
     backend.start(SESSION, cwd, &["/bin/sh", "-c", script], 0)?;
     until(|| Path::new("prompt").exists());
-    assert!(!backend.info(SESSION)?.unwrap().attached);
+    let info = backend.info(SESSION)?.unwrap();
+    assert!(!info.attached);
+    #[cfg(target_os = "linux")]
+    assert_eq!(info.extra["cwd"].as_str(), cwd.to_str());
     let term = backend.attach(SESSION, Some((100, 30)))?;
     term.input(b"one\n")?;
     expect_exact(&term, b"\x1b[32mfirst\x1b[0m>live:one")?;
     backend.detach(SESSION)?;
     fs::write("detached", b"")?;
     until(|| Path::new("written").exists());
-    assert!(!backend.info(SESSION)?.unwrap().attached);
+    let info = backend.info(SESSION)?.unwrap();
+    assert!(!info.attached);
+    assert_eq!(info.extra["title"], "detached");
+    #[cfg(target_os = "linux")]
+    assert_eq!(info.extra["cwd"], "/");
+    #[cfg(target_os = "macos")]
+    assert_eq!(info.extra["cwd"], "/reported");
     let again = backend.attach(SESSION, None)?;
     again.input(b"two\n")?;
-    expect_exact(&again, b"again:two")?;
+    expect_exact(&again, b"\x1b]0;\x07again:two")?;
+    assert!(!backend.info(SESSION)?.unwrap().extra.contains_key("title"));
     backend.terminate(SESSION)?;
     backend.forget(SESSION)?;
     Ok(())

@@ -71,7 +71,7 @@ One entry represents the initial absolute directory and exact program/argument a
 
 `info` and `list` include `auto_remove` (generated instance) and `remember` (launch history policy). Clearing the recent list does not change either flag. A legacy registration defaults to false for both.
 
-For a live Windows session, `info` and `list` may also include `host.title` (the current console title) and `host.started_at_ms` (host process creation time, Unix milliseconds). Render titles as untrusted text; they can contain sensitive information. `host.profile` is the full alias if exactly one current template matches the registered command and arguments, excluding the selected serial port. This is a display hint, not a record of how the session was launched. The top-level `cwd` is the original directory, not the shell's current directory.
+For a live session, `info` and `list` may also include `host.title`, `host.cwd` (a live working directory hint) and `host.started_at_ms` (host process creation time, Unix milliseconds). Treat titles and directory hints as untrusted display text; never execute them or use them to open a path. `host.profile` is the full alias if exactly one current template matches the registered command and arguments, excluding the selected serial port. This is a display hint, not a record of how the session was launched. The top-level `cwd` is the original directory, not the shell's current directory.
 
 ## Directory picker
 
@@ -98,6 +98,8 @@ This samples the active page, not history or every intermediate write. A reader 
 
 Send `{"op":"watch"}` or `{"op":"watch","name":"work"}` over an authenticated service connection. A scoped device must supply its authorized name. After the `{"ok":true}` response, consume frames on a worker thread. This never attaches or forwards terminal bytes.
 
+The `initial` event includes the manager's `platform` (for example `linux` or `windows`), even if the session list is empty. This is not the connecting device's `client.platform`. Linux managers can also report `distro`, the `ID` from `os-release`. Treat absent or unfamiliar values as unknown. `change` events do not repeat these fields.
+
 ```rust
 use reconsole_protocol::watch::{read_event, State};
 use std::io::{self, Read};
@@ -113,6 +115,6 @@ fn subscribe(stream: &mut impl Read) -> io::Result<()> {
 }
 ```
 
-For `reconsole watch` subprocess output, pass each parsed JSON line to `State::apply` instead. `initial` replaces all rows; `change` replaces complete rows by name and drops removed names. Live rows include `host.pid`, `host.cols`, `host.rows` and optional `host.title`, `host.started_at_ms` and `host.telemetry` (activity, command and VT counters). A change of title or creation time updates the row. Elapsed time alone does not; compute uptime locally. Watch omits the launch command, directory and profile. Missing telemetry means unknown, not idle. Discard state on EOF, revocation or malformed input and start a new subscription on reconnect. The stream samples current state, not a lossless event history.
+For `reconsole watch` subprocess output, pass each parsed JSON line to `State::apply` instead. `initial` replaces all rows; `change` replaces complete rows by name and drops removed names. Live rows include `host.pid`, `host.cols`, `host.rows` and optional `host.title`, `host.cwd`, `host.started_at_ms` and `host.telemetry` (activity, command and VT counters). A change of title, current directory or creation time updates the row. Elapsed time alone does not; compute uptime locally. Watch omits the launch command, launch directory and profile. Match `list` entries by name and host PID to supplement those details. Missing telemetry means unknown, not idle. Discard state on EOF or malformed input and start a new subscription on reconnect. The stream samples current state, not a lossless event history.
 
 [API](https://docs.rs/reconsole-protocol) · [Protocol details](https://github.com/rede97/ReConsole/blob/main/docs/architecture.md) · Rust 1.89+ · MIT OR Apache-2.0

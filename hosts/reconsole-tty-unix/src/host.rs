@@ -205,6 +205,28 @@ impl Host {
         })
     }
 
+    fn session_info(&self) -> Value {
+        let mut info = self.info();
+        let display = &self.modes.display;
+        if !display.title.is_empty() {
+            info["title"] = Value::from(display.title.as_str());
+        }
+        let cwd = display.cwd.as_str();
+        // A previous OSC 7 may be stale after cd or a foreground job change.
+        #[cfg(target_os = "linux")]
+        let mut buf = [0; crate::modes::CWD_LIMIT + 1];
+        #[cfg(target_os = "linux")]
+        let cwd = self
+            .pty
+            .cwd(&mut buf)
+            .and_then(crate::modes::directory)
+            .unwrap_or(cwd);
+        if !cwd.is_empty() {
+            info["cwd"] = Value::from(cwd);
+        }
+        info
+    }
+
     fn detach(&mut self) {
         self.active = None;
         self.pending = None;
@@ -229,7 +251,7 @@ impl Host {
             )
         };
         match req["method"].as_str() {
-            Some("session.info") => return write_reply(&mut io, id, Ok(&self.info())),
+            Some("session.info") => return write_reply(&mut io, id, Ok(&self.session_info())),
             Some("session.attach") => {
                 if self.pending.is_some() || self.active.is_some() {
                     return write_reply(&mut io, id, Err((-32001, "terminal already attached")));

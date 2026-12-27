@@ -130,9 +130,43 @@ impl Subscription {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn distribution_id(release: &str) -> Option<&str> {
+    let value = release
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ID="))?;
+    let id = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'')?.strip_suffix('\''))
+        .unwrap_or(value);
+    (!id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)))
+    .then_some(id)
+}
+
+#[cfg(target_os = "linux")]
+fn distribution() -> Option<&'static str> {
+    static ID: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        let release = std::fs::read_to_string("/etc/os-release")
+            .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+            .ok()?;
+        distribution_id(&release).map(str::to_owned)
+    });
+    ID.as_deref()
+}
+
 #[derive(Serialize)]
 struct Event<'a> {
     event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<&'static str>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distro: Option<&'static str>,
     sessions: Vec<&'a Value>,
     removed: Vec<&'a str>,
 }
@@ -170,6 +204,9 @@ fn changes<'a>(
         } else {
             "change"
         },
+        platform: previous.is_none().then_some(std::env::consts::OS),
+        #[cfg(target_os = "linux")]
+        distro: previous.is_none().then(distribution).flatten(),
         sessions,
         removed,
     })
@@ -181,7 +218,7 @@ fn same(a: &Value, b: &Value) -> bool {
         return false;
     }
     let (a, b) = (&a["host"], &b["host"]);
-    if ["pid", "cols", "rows", "title", "started_at_ms"]
+    if ["pid", "cols", "rows", "title", "cwd", "started_at_ms"]
         .iter()
         .any(|&key| a[key] != b[key])
     {
@@ -198,6 +235,36 @@ fn same(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn os_release_uses_the_distribution_not_its_parent_or_shell_expressions() {
+        assert_eq!(
+            distribution_id("ID_LIKE=debian\nID=\"ubuntu\"\n"),
+            Some("ubuntu")
+        );
+        assert_eq!(distribution_id("ID='opensuse-leap'"), Some("opensuse-leap"));
+        assert_eq!(distribution_id("ID=arch"), Some("arch"));
+        for invalid in ["ID_LIKE=fedora", "ID=", "ID=$(uname)", "ID=foo/bar"] {
+            assert_eq!(distribution_id(invalid), None);
+        }
+    }
+
+    #[test]
+    fn empty_baseline_identifies_the_server_without_repeating_it_in_deltas() {
+        let empty = Rows::new();
+        let initial = serde_json::to_value(changes(None, &empty, None)).unwrap();
+        assert_eq!(initial["platform"], std::env::consts::OS);
+        #[cfg(target_os = "linux")]
+        assert_eq!(initial["distro"].as_str(), distribution());
+        let rows = Rows::from([("work".into(), json!({"name":"work","status":"exited"}))]);
+        let delta = serde_json::to_value(changes(Some(&empty), &rows, None)).unwrap();
+        assert!(delta.get("platform").is_none());
+        assert!(delta.get("distro").is_none());
+
+        let mut client = reconsole_protocol::watch::State::default();
+        assert!(client.apply(initial).unwrap().is_empty());
+        assert_eq!(client.apply(delta).unwrap()["work"]["status"], "exited");
+    }
 
     #[test]
     fn quiet_age_is_not_a_change_but_rate_decay_and_exit_are() {
@@ -223,14 +290,18 @@ mod tests {
     }
 
     #[test]
-    fn a_title_change_or_reused_pid_updates_an_otherwise_quiet_host() {
+    fn a_title_directory_or_start_time_change_updates_an_otherwise_quiet_host() {
         let mut rows = Rows::from([(
             "work".into(),
             json!({"name":"work","status":"detached","host":{
                 "pid":7,"title":"shell","started_at_ms":1000
             }}),
         )]);
-        for (key, value) in [("title", json!("editor")), ("started_at_ms", json!(2000))] {
+        for (key, value) in [
+            ("title", json!("editor")),
+            ("cwd", json!("/work")),
+            ("started_at_ms", json!(2000)),
+        ] {
             let previous = rows.clone();
             rows.get_mut("work").unwrap()["host"][key] = value;
             let delta = changes(Some(&previous), &rows, None).unwrap();

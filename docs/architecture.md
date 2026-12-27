@@ -213,16 +213,18 @@ Windows 桥接使用 `CREATE_BREAKAWAY_FROM_JOB` 让管理器脱离 OpenSSH 作�
 本机管理通道或签名设备请求 `{"op":"watch"}`，可带 `"name":"work"`；按名称授权的设备必须明确指定匹配的会话。服务先返回普通 `{"ok":true}`，然后只向客户端发送小端 u32 长度的 UTF-8 JSON 帧，不切换到 VT 模式。单帧上限 16 MiB。空帧是空闲心跳，不是状态事件，CLI 不输出它。错误帧 `{"error":"…"}` 或 EOF 结束本次订阅。撤销授权会终止已有订阅。
 
 ```json
-{"event":"initial","sessions":[{"name":"work","status":"detached","host":{"pid":123,"cols":120,"rows":30}}],"removed":[]}
+{"event":"initial","platform":"linux","distro":"ubuntu","sessions":[{"name":"work","status":"detached","host":{"pid":123,"cols":120,"rows":30,"cwd":"/srv/app"}}],"removed":[]}
 {"event":"change","sessions":[{"name":"work","status":"exited"}],"removed":[]}
 {"event":"change","sessions":[],"removed":["work"]}
 ```
 
-`initial` 是全量基线，之后按名称替换 `sessions` 中的整条记录，并删除 `removed` 中的名称。可选的 `host.title`、`host.started_at_ms` 变化时也更新整行；客户端自行计算运行时长。`host.telemetry` 在支持它的宿主上额外携带活动提示、命令结果和 VT 统计；老宿主省略。`last_output_ms_ago` 为采样当时的值，单纯的时间流逝不触发事件。收不到更新不代表任务结束。客户端重连后丢弃旧基线。
+`initial.platform` 表示管理器所在主机的操作系统（如 `linux`、`windows`），即使没有会话也会发送。Linux 还可以在 `initial.distro` 中报告 `os-release` 的 `ID`。它们不同于连接设备自报的 `client.platform`，旧版服务可能省略。`change` 不重复发送这些字段。
+
+`initial` 是全量基线，之后按名称替换 `sessions` 中的整条记录，并删除 `removed` 中的名称。可选的 `host.title`、`host.cwd`、`host.started_at_ms` 变化时也更新整行；客户端自行计算运行时长。`host.cwd` 是宿主报告的当前目录提示，不等于 `list` 顶层的启动目录 `cwd`。目录提示和标题均为不可信显示文本，不可直接用于打开路径或执行命令。`host.telemetry` 在支持它的宿主上额外携带活动提示、命令结果和 VT 统计；老宿主省略。`last_output_ms_ago` 为采样当时的值，单纯的时间流逝不触发事件。收不到更新不代表任务结束。客户端重连后丢弃旧基线。
 
 图形客户端可在工作线程用 `reconsole_protocol::watch::read_event` 读取已认证的服务流，或从 `reconsole watch` 子进程每行读取一条 JSON。两种方式都可用 `watch::State::apply` 按名称合并，窗口自己决定排序、筛选和提醒。每次重新订阅都创建新的 `State`，不通过 `attach` 轮询。
 
-每个服务实例仅在有订阅时运行一个采样线程，约每秒对关注范围的并集查询一次 `session.info`。不建立 VT 连接，不导出屏幕、历史、命令行或工作目录。每个订阅者最多排队一份共享样本，差异相对该连接自己的上次状态计算，慢读者可跳过中间状态，不拖慢其他人。最多 64 个订阅，预留管理连接。空闲约两秒发送心跳以发现断线，最后一个订阅退出后采样线程自动结束。服务或客户端重启不保留事件日志。
+每个服务实例仅在有订阅时运行一个采样线程，约每秒对关注范围的并集查询一次 `session.info`。不建立 VT 连接，不导出屏幕、历史、命令行或启动目录。每个订阅者最多排队一份共享样本，差异相对该连接自己的上次状态计算，慢读者可跳过中间状态，不拖慢其他人。最多 64 个订阅，预留管理连接。空闲约两秒发送心跳以发现断线，最后一个订阅退出后采样线程自动结束。服务或客户端重启不保留事件日志。
 
 ### 只读屏幕订阅与按 PID 接入（已实现）
 

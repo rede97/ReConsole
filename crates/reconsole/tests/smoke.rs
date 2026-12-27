@@ -423,7 +423,7 @@ fn persistent_shell() -> io::Result<()> {
     );
     assert!(host.as_object().unwrap().keys().all(|key| matches!(
         key.as_str(),
-        "pid" | "cols" | "rows" | "telemetry" | "title" | "started_at_ms"
+        "pid" | "cols" | "rows" | "telemetry" | "title" | "cwd" | "started_at_ms"
     )));
     #[cfg(windows)]
     {

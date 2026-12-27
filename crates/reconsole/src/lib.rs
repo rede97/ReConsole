@@ -186,7 +186,8 @@ impl Runtime {
     }
 
     /// Sample only the selected names, before accessing any credentials. These
-    /// compact v1 rows omit working directories, arguments and screen contents.
+    /// compact v1 rows can include a live host directory hint, but never load
+    /// launch directories, command arguments or screen contents.
     pub fn statuses(
         &self,
         selected: impl Fn(&str) -> bool,

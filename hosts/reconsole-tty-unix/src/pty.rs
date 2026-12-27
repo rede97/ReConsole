@@ -117,6 +117,50 @@ impl Pty {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn cwd<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+        use std::os::unix::fs::MetadataExt;
+
+        // A container can inherit a procfs mounted for a different PID namespace.
+        let this = std::fs::read_link("/proc/self").ok()?;
+        if this.to_str()?.parse::<u32>().ok()? != process::id() {
+            return None;
+        }
+        let master = self.master.as_raw_fd();
+        let shell = self.child.id() as libc::pid_t;
+        // This single-threaded host never serves a request after reaping the
+        // session leader. Only consider it and the PTY's foreground leader.
+        let fg = unsafe { libc::tcgetpgrp(master) };
+        let read = |pid, buf: &mut [u8]| {
+            // Pin the proc directory *before* checking membership. readlinkat
+            // cannot switch to a recycled PID if the job exits under us.
+            let proc = File::open(format!("/proc/{pid}")).ok()?;
+            if proc.metadata().ok()?.uid() != unsafe { libc::geteuid() }
+                || unsafe { libc::getsid(pid) } != shell
+                || unsafe { libc::tcgetsid(master) } != shell
+            {
+                return None;
+            }
+            // SAFETY: the descriptor is live and buf is writable for its
+            // full length. A full buffer may be truncated, so reject it.
+            let n = unsafe {
+                libc::readlinkat(
+                    proc.as_raw_fd(),
+                    c"cwd".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            (n > 0 && (n as usize) < buf.len()).then_some(n as usize)
+        };
+        let size = if fg > 0 && fg != shell {
+            read(fg, buf).or_else(|| read(shell, buf))?
+        } else {
+            read(shell, buf)?
+        };
+        Some(&buf[..size])
+    }
+
     pub fn exited(&mut self) -> io::Result<bool> {
         Ok(self.child.try_wait()?.is_some())
     }
