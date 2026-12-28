@@ -111,7 +111,7 @@ Windows 上，GUI 还可用 [observe 接口](../crates/reconsole-protocol/README
 
 | 部署方式 | 文件 | 用法 |
 | --- | --- | --- |
-| 当前用户安装 | `reconsole-setup-{x64,arm64}.exe` | 默认安装到 `%LOCALAPPDATA%\Programs\ReConsole`，可选用户 PATH、登录自启和立即启动。SSH 默认关闭。 |
+| 当前用户安装 | `reconsole-setup-{x64,arm64}.exe` | 默认安装到 `%LOCALAPPDATA%\Programs\ReConsole`，自动加入当前用户的 `PATH`。登录自启和立即启动可选，SSH 默认关闭。 |
 | 完整便携包 | `reconsole-windows-{x64,arm64}.zip` | 解压到可信目录，执行 `reconsole service start`。不自动添加启动项或修改 PATH。 |
 
 两种包都包含 `reconsole.exe`、`luncher.exe` 和持久版 `OpenConsole.exe`，无需另行下载组件。嵌入应用只需将对应架构的宿主及微软许可放在应用旁。不要替换 Windows 系统文件。

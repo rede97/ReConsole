@@ -49,7 +49,7 @@ For the single-file build, rename `reconsole-linux-x64-single` or `reconsole-lin
 
 ### Windows
 
-Run the installer or extract the entire ZIP to a trusted directory. Keep the bundled executables together. Windows also supports read-only screen observation, optional scrollback and serial sessions.
+Setup adds the installation folder to your user `PATH`. The portable ZIP leaves `PATH` unchanged; extract it to a trusted directory and keep the executables together. Windows also supports read-only screen observation, optional scrollback and serial sessions.
 
 ## Work across machines
 

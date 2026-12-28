@@ -38,7 +38,6 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 #endif
 
 [CustomMessages]
-AddPath=Add ReConsole to my PATH
 AutoStart=Start the manager when I sign in
 StartNow=Start the manager now
 AllowSSH=Allow paired devices to connect over SSH
@@ -51,7 +50,6 @@ LauncherError=ReConsole launcher %1 failed (code %2).
 PathError=Could not safely update your PATH. Check the user environment settings and installation path.
 SetupError=ReConsole configuration incomplete
 #ifdef Chinese
-chinesesimplified.AddPath=将 ReConsole 添加到当前用户的 PATH
 chinesesimplified.AutoStart=当前用户登录时自动启动管理服务
 chinesesimplified.StartNow=安装完成后立即启动管理服务
 chinesesimplified.AllowSSH=允许已配对的设备通过 SSH 访问
@@ -66,7 +64,6 @@ chinesesimplified.SetupError=ReConsole 配置未完成
 #endif
 
 [Tasks]
-Name: "addpath"; Description: "{cm:AddPath}"
 Name: "autostart"; Description: "{cm:AutoStart}"
 Name: "startnow"; Description: "{cm:StartNow}"
 Name: "allowssh"; Description: "{cm:AllowSSH}"; Flags: unchecked
@@ -277,7 +274,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   try
-    if WizardIsTaskSelected('addpath') and (Pos(';', ExpandConstant('{app}')) <> 0) then
+    if (Pos(';', ExpandConstant('{app}')) <> 0) or (Pos('%', ExpandConstant('{app}')) <> 0) then
       RaiseException(CustomMessage('PathError'));
     if RegKeyExists(HKCU, InstallerKey) then PrepareExisting(False)
     else RequireEmptyDirectory;
@@ -307,7 +304,7 @@ begin
         RaiseException(CustomMessage('ClientBusy'));
       RegDeleteValue(HKCU, InstallerKey, 'LoginHash');
     end;
-    UpdatePath(WizardIsTaskSelected('addpath'));
+    UpdatePath(True);
     if WizardIsTaskSelected('startnow') then RunLauncher(Launcher, 'start');
   except
     { Files and the uninstaller are committed at this point. Report partial failure. }
