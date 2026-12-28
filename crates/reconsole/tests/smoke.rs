@@ -394,7 +394,23 @@ fn persistent_shell() -> io::Result<()> {
     terminal.resize(100, 32)?;
     interact(&mut terminal)?;
     #[cfg(windows)]
-    assert!(session.snapshot()?.text.contains("sdk-ok"));
+    {
+        // A raw VT read has no frame boundary. Establish visibility on the
+        // native page before requiring every concurrent reader to see it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen = session.snapshot()?;
+            if screen.text.contains("sdk-ok") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shell responded but native readback did not show sdk-ok: {:?}",
+                screen.text
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     #[cfg(windows)]
     std::thread::scope(|scope| {
         let together = std::sync::Arc::new(std::sync::Barrier::new(4));
