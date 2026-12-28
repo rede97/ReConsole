@@ -1,5 +1,5 @@
 //! Human-readable CLI responses. Stream commands own stdout themselves.
-use crate::cli::{Cli, Command, DeviceAction, PairAction, RecentAction, Service as ServiceAction};
+use crate::cli::{Cli, Command, RecentAction, Service as ServiceAction};
 use crate::profiles::Action as ProfileAction;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -213,64 +213,29 @@ fn info(out: &mut impl Write, session: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn devices(out: &mut impl Write, result: &Value) -> io::Result<()> {
-    let devices = result["devices"]
-        .as_array()
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let pending = result.get("pending").filter(|v| !v.is_null());
-    if devices.is_empty() && pending.is_none() {
-        return writeln!(
-            out,
-            "No paired devices. Use 'reconsole pair' to invite one."
-        );
+fn clients(out: &mut impl Write, result: &Value) -> io::Result<()> {
+    let clients = result.as_array().ok_or(io::ErrorKind::InvalidData)?;
+    if clients.is_empty() {
+        return writeln!(out, "No active SSH clients.");
     }
     writeln!(
         out,
-        "{:<10}  {:<9}  {:<16}  SESSION",
-        "STATE", "ACCESS", "DEVICE"
+        "{:<16}  {:<12}  {:<12}  CONNECTIONS",
+        "CLIENT", "APP", "PLATFORM"
     )?;
-    for (state, row) in pending
-        .into_iter()
-        .map(|p| ("pending", p))
-        .chain(devices.iter().map(|d| ("approved", d)))
-    {
-        let scope = if row["session"].is_null() {
-            Cow::Borrowed("all")
-        } else {
-            text(&row["session"])
-        };
+    for row in clients {
         writeln!(
             out,
-            "{state:<10}  {:<9}  {:<16}  {scope}\n            Fingerprint: {}",
-            text(&row["role"]),
+            "{:<16}  {:<12}  {:<12}  {}",
             text(&row["name"]),
-            text(&row["fingerprint"])
+            text(&row["app"]),
+            text(&row["platform"]),
+            row["connections"]
+                .as_u64()
+                .ok_or(io::ErrorKind::InvalidData)?
         )?;
     }
     Ok(())
-}
-
-fn invite(out: &mut impl Write, service: &str, result: &Value) -> io::Result<()> {
-    use qrcode::render::unicode::Dense1x2;
-    let payload = result["key"].as_str().ok_or(io::ErrorKind::InvalidData)?;
-    if payload.len() == 8 {
-        writeln!(out, "Pairing code (10 minutes): {payload}")?;
-    } else {
-        let qr = qrcode::QrCode::new(payload).map_err(io::Error::other)?;
-        let rendered = qr
-            .render::<Dense1x2>()
-            .dark_color(Dense1x2::Light)
-            .light_color(Dense1x2::Dark)
-            .build();
-        writeln!(
-            out,
-            "{rendered}\nOne-time pairing key (10 minutes):\n{payload}"
-        )?;
-    }
-    writeln!(
-        out,
-        "Approval grants management of all current and future sessions.\nVerify the device fingerprint, then run: reconsole --service {service} devices approve NAME FINGERPRINT"
-    )
 }
 
 pub fn request_error(cli: &Cli, error: io::Error) -> io::Error {
@@ -289,11 +254,6 @@ pub fn request_error(cli: &Cli, error: io::Error) -> io::Error {
         ),
         _ => return error,
     };
-    let access = if cli.device.is_some() {
-        " (requires manage access)"
-    } else {
-        ""
-    };
     let mut command = String::from("reconsole");
     for (flag, value) in cli.connection_args() {
         // Don't suggest pasting control characters or cmd.exe expansions.
@@ -306,9 +266,7 @@ pub fn request_error(cli: &Cli, error: io::Error) -> io::Error {
         {
             return io::Error::new(
                 error.kind(),
-                format!(
-                    "{error}. {action}, use '{op} {name}' with the same connection options{access}."
-                ),
+                format!("{error}. {action}, use '{op} {name}' with the same connection options."),
             );
         }
         command.push(' ');
@@ -325,7 +283,7 @@ pub fn request_error(cli: &Cli, error: io::Error) -> io::Error {
     let separator = if name.starts_with('-') { "-- " } else { "" };
     io::Error::new(
         error.kind(),
-        format!("{error}. {action}{access}:\n  {command} {op} {separator}{name}"),
+        format!("{error}. {action}:\n  {command} {op} {separator}{name}"),
     )
 }
 
@@ -335,9 +293,6 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         return Ok(());
     }
     let mut out = io::stdout().lock();
-    if !cli.json && matches!(cli.command, Pair { action: None, .. }) {
-        return invite(&mut out, cli.service(), value);
-    }
     if let Ps { quiet: true, .. } = cli.command {
         for row in value.as_array().ok_or(io::ErrorKind::InvalidData)? {
             let name = row["name"]
@@ -420,19 +375,6 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
             }
         }
         Service(action) => match action {
-            #[cfg(target_os = "linux")]
-            ServiceAction::SshEnable | ServiceAction::SshDisable | ServiceAction::SshStatus => {
-                writeln!(
-                    out,
-                    "Service '{}' SSH cold start: {}",
-                    cli.service(),
-                    if value["ssh_on_demand"] == true {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    }
-                )
-            }
             ServiceAction::Stop => writeln!(
                 out,
                 "Service '{}' stopped. Hosted programs are unaffected.",
@@ -443,32 +385,23 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
             }
             _ => writeln!(
                 out,
-                "Service '{}' running   PID {}   SSH {}",
+                "Service '{}' running   PID {}",
                 cli.service(),
-                value["pid"],
-                if value["allow_ssh"] == true {
-                    "enabled"
-                } else {
-                    "off"
-                }
+                value["pid"]
             ),
         },
-        Pair { action, .. } => match action {
-            Some(PairAction::Cancel) => writeln!(out, "Pairing invitation cancelled."),
-            Some(PairAction::Request { name }) => writeln!(
+        Clients => clients(&mut out, value),
+        SshKey(_) => {
+            let status = match value["added"].as_bool().ok_or(io::ErrorKind::InvalidData)? {
+                true => "installed",
+                false => "already present",
+            };
+            writeln!(
                 out,
-                "Device '{name}' is awaiting approval.\nFingerprint: {}",
+                "SSH public key {status}: {}",
                 text(&value["fingerprint"])
-            ),
-            None => Err(io::ErrorKind::InvalidData.into()),
-        },
-        Devices { action: None } => devices(&mut out, value),
-        Devices {
-            action: Some(DeviceAction::Approve { name, .. }),
-        } => writeln!(out, "Approved device '{name}'."),
-        Devices {
-            action: Some(DeviceAction::Revoke { name }),
-        } => writeln!(out, "Revoked device '{name}'."),
+            )
+        }
         #[cfg(windows)]
         Direct(_) => Ok(()),
         Watch(_) | Bridge { .. } | Attach(_) | Open(_) => Ok(()),

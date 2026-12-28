@@ -1,5 +1,5 @@
 //! Linux manager IPC. Only the installed client image can initiate a local
-//! request. Its bridge sends the device preface before forwarding any SSH data.
+//! request. Its bridge identifies itself at both IPC and request framing layers.
 use reconsole_tty::unix::{Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -152,7 +152,7 @@ fn verified_pid(stream: &UnixStream) -> io::Result<u32> {
     // saved and effective IDs when following /proc/PID/exe (PTRACE_MODE_READ_FSCREDS).
     // Compare the executable itself, never a mutable argv or a path string.
     let pid = peer(stream, None)?;
-    let ours = fs::metadata("/proc/self/exe")?;
+    let ours = fs::metadata("/proc/self/exe").map_err(|_| denied())?;
     let theirs = fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| denied())?;
     if (ours.dev(), ours.ino()) != (theirs.dev(), theirs.ino()) {
         return Err(denied());
@@ -176,12 +176,21 @@ fn preface(name: &str, role: u8, manager: u32, client: u32) -> Preface {
 }
 
 fn open(service: &str, role: u8) -> io::Result<Stream> {
-    let scope = Namespace::new(service)?;
-    let endpoint = Endpoint::open(&scope)?;
+    // An unavailable runtime directory isn't evidence of a missing manager.
+    let namespace_error = |e: io::Error| {
+        if e.kind() == ErrorKind::NotFound {
+            denied()
+        } else {
+            e
+        }
+    };
+    let scope = Namespace::new(service).map_err(namespace_error)?;
+    let endpoint = Endpoint::open(&scope).map_err(namespace_error)?;
     endpoint.node()?;
     let stream = dial(&endpoint.path).map_err(|e| {
-        if e.kind() == ErrorKind::ConnectionRefused {
-            // Only the next lease holder is allowed to retire a stale node.
+        if role == LOCAL && e.kind() == ErrorKind::ConnectionRefused {
+            // An explicit owner start can retire a stale node under the lease.
+            // A bridge must not start a replacement for a refused endpoint.
             ErrorKind::NotFound.into()
         } else {
             e
@@ -234,7 +243,6 @@ pub(crate) struct Listener {
     endpoint: Endpoint,
     node: Metadata,
     name: String,
-    allow_ssh: bool,
     pending: Vec<Pending>,
 }
 
@@ -245,17 +253,17 @@ impl Drop for Listener {
 }
 
 impl Listener {
-    pub(crate) fn new(service: &str, allow_ssh: bool) -> io::Result<Self> {
+    pub(crate) fn new(service: &str) -> io::Result<Self> {
         if unsafe { libc::getuid() } == 0 {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "run the service as an ordinary user",
             ));
         }
-        Self::bind(&Namespace::new(service)?, allow_ssh)
+        Self::bind(&Namespace::new(service)?)
     }
 
-    fn bind(scope: &Namespace, allow_ssh: bool) -> io::Result<Self> {
+    fn bind(scope: &Namespace) -> io::Result<Self> {
         let endpoint = Endpoint::open(scope)?;
         endpoint.retire()?;
         let socket = UnixListener::bind(&endpoint.path)?;
@@ -264,7 +272,6 @@ impl Listener {
             socket,
             endpoint,
             name: scope.name().into(),
-            allow_ssh,
             pending: Vec::new(),
         };
         fs::set_permissions(&listener.endpoint.path, Permissions::from_mode(0o600))?;
@@ -282,13 +289,9 @@ impl Listener {
         if !matches!(role, LOCAL | BRIDGE) || request.bytes != expected {
             return Err(denied());
         }
-        let allowed = role == LOCAL || self.allow_ssh;
-        expected[4] = if allowed { role | 0x80 } else { 0 };
+        expected[4] |= 0x80;
         request.stream.set_nonblocking(false)?;
         Timed::new(&request.stream, PROOF_TIMEOUT).write_all(&expected)?;
-        if !allowed {
-            return Err(denied());
-        }
         Ok((Stream(request.stream), role == LOCAL))
     }
 
@@ -411,7 +414,7 @@ mod tests {
     fn partial_client_does_not_block_owner_or_promote_bridge() {
         let scope = Scope::new();
         let name = scope.0.name();
-        let mut listener = Listener::bind(&scope.0, true).unwrap();
+        let mut listener = Listener::bind(&scope.0).unwrap();
         let mut stalled = dial(&listener.endpoint.path).unwrap();
         stalled.write_all(b"R").unwrap();
         thread::scope(|threads| {
@@ -438,15 +441,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_instance_pid_or_disabled_bridge() {
+    fn rejects_wrong_instance_pid_or_ingress_role() {
         let scope = Scope::new();
-        let mut listener = Listener::bind(&scope.0, false).unwrap();
+        let mut listener = Listener::bind(&scope.0).unwrap();
         let pid = std::process::id();
         for hello in [
             preface("other", LOCAL, pid, pid),
             preface(scope.0.name(), LOCAL, pid, 0),
             preface(scope.0.name(), LOCAL, 0, pid),
-            preface(scope.0.name(), BRIDGE, pid, pid),
+            preface(scope.0.name(), BRIDGE, pid, 0),
+            preface(scope.0.name(), 0, pid, pid),
         ] {
             let mut client = dial(&listener.endpoint.path).unwrap();
             client.write_all(&hello).unwrap();
@@ -462,9 +466,17 @@ mod tests {
         let scope = Scope::new();
         let endpoint = Endpoint::open(&scope.0).unwrap();
         let path = &endpoint.path;
+        assert_eq!(
+            connect_bridge(scope.0.name()).err().unwrap().kind(),
+            ErrorKind::NotFound
+        );
         symlink("missing", path).unwrap();
         assert_eq!(
-            Listener::bind(&scope.0, false).err().unwrap().kind(),
+            connect_bridge(scope.0.name()).err().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            Listener::bind(&scope.0).err().unwrap().kind(),
             ErrorKind::PermissionDenied
         );
         assert!(path.is_symlink());
@@ -474,16 +486,20 @@ mod tests {
             connect(scope.0.name()).err().unwrap().kind(),
             ErrorKind::NotFound
         );
-        let listener = Listener::bind(&scope.0, true).unwrap();
         assert_eq!(
-            Listener::bind(&scope.0, false).err().unwrap().kind(),
+            connect_bridge(scope.0.name()).err().unwrap().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        let listener = Listener::bind(&scope.0).unwrap();
+        assert_eq!(
+            Listener::bind(&scope.0).err().unwrap().kind(),
             ErrorKind::AddrInUse
         );
         fs::remove_file(path).unwrap();
         fs::write(path, b"keep").unwrap();
         drop(listener);
         assert_eq!(
-            Listener::bind(&scope.0, false).err().unwrap().kind(),
+            Listener::bind(&scope.0).err().unwrap().kind(),
             ErrorKind::PermissionDenied
         );
         assert_eq!(fs::read(path).unwrap(), b"keep");

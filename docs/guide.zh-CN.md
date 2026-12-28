@@ -27,11 +27,15 @@ reconsole recent clear
 - **普通实例**：分离后继续运行。程序自行退出或 `stop` 后，ReConsole 确认宿主退出才自动清理注册和凭据。服务停机期间退出的实例会在下次启动管理器或打开同一 SDK 命名空间时清理。通信失败和凭据缺失不等于退出。
 - **最近启动**：由服务端按账户和服务实例保存，最多 100 项、8 MiB，最近使用的在前。只比较初始绝对目录与完整命令数组（包括程序、参数顺序、空参数），不按标签标题、PID 或当前 Shell 目录区分。重放会沿用最近一次的回滚预算。`ID` 是列表提供的稳定标识，不是序号。删除或清空历史不影响任何运行中的会话。
 - **隐私**：`--no-recent` 不写入或更新最近启动，不影响会话注册，也不删除已有历史。历史不保存环境变量、宿主密钥或终端输出，**但会保存命令参数，不要把密码或令牌放在命令行里**。`--history` 只控制输出回滚，与启动历史无关。
-- **远程**：`reconsole --ssh user@server --device phone.rckey recent --json` 读取远端服务的列表。其他 `recent` 命令可使用相同连接参数。未命名启动和历史操作仅允许本机所有者和未限定会话的管理设备。客户端无需维护副本。
+- **远程**：`reconsole --ssh user@server --client laptop recent --json` 读取远端服务的列表。其他 `recent` 命令可使用相同连接参数，客户端无需维护副本。
 
 ### 共享启动配置
 
-把常用程序和参数保存为配置，每次启动时再选择目录。Windows 串口配置保存波特率、帧格式、流控和模式，不绑定 COM 号。配置由主机按账户和服务实例保存，在 SDK 与命令行间共享，仅限本机所有者和未限定会话的管理设备访问。
+把常用程序和参数保存为配置，每次启动时再选择目录。Windows 串口配置保存波特率、帧格式、流控和模式，不绑定 COM 号。配置由主机按账户和服务实例保存，在 SDK 与命令行间共享，可通过本机或SSH 桥接访问。
+
+图形客户端可通过[启动器请求](../crates/reconsole-protocol/README.md#shared-profiles)获取登录 Shell、主目录和已安装的程序。Linux 优先使用账户设置的 Shell，不可用时使用 `/bin/sh`。这些建议不会写入 `reconsole profile`。Linux PTY 在首次接入时可交付启动后 5 秒内、最多 16 KiB 的初始输出，超时或超量时丢弃整个前缀。
+
+重新接入 Linux 会话时，宿主恢复备用屏、光标、鼠标上报和输入模式。对于 `btop` 等全屏程序，即使窗口大小没有变化也会通知前台任务重绘，不会向程序发送按键。未响应 `SIGWINCH` 的程序仍可能需要手动刷新。此功能不回放离线输出；升级前启动的会话沿用原宿主。
 
 ```sh
 reconsole profile add Work -- cmd.exe /d /q
@@ -80,7 +84,7 @@ reconsole fs stat "/srv/my project"
 reconsole run -it --name build -w "/srv/my project" -- /bin/bash
 ```
 
-查看远端时，在子命令前加上相同的连接参数，例如 `reconsole --ssh alice@server --remote reconsole --device laptop.rckey fs home`。CLI 和 GUI 可以用 [目录查询接口](../crates/reconsole-protocol/README.md#directory-picker) 逐页选取 `path`，直接传给 `-w`。只列目录，不读取文件内容、不跟随符号链接或 Windows 重解析点；Windows 只接受本地卷路径。除本机所有者外，只有**未限定会话的管理设备**可查询。不要只为浏览目录就给不受信任的设备授予执行程序的权限。
+查看远端时，在子命令前加上相同的连接参数，例如 `reconsole --ssh alice@server --remote reconsole --client laptop fs home`。CLI 和 GUI 可以用 [目录查询接口](../crates/reconsole-protocol/README.md#directory-picker) 逐页选取 `path`，直接传给 `-w`。只列目录，不读取文件内容、不跟随符号链接或 Windows 重解析点；Windows 只接受本地卷路径。
 
 ### 只看状态，不接管输入
 
@@ -95,11 +99,11 @@ reconsole watch
 
 `ps` 只列出运行中的会话，`ps -a` 和 `list` 还包含已退出的具名注册及暂不可用的注册，不包含启动历史。`-q` 仅输出名称，每行一个，可与 `-a` 组合。`info work` 显示摘要，`inspect work` 输出完整 JSON。要在脚本中读取列表，使用 `ps -a --json`。
 
-GUI 可以订阅一条 `watch` 流获取所有获准会话的状态；仅获单个会话授权的设备使用 `watch work`。CLI 逐行输出 JSON。第一条 `initial` 是完整基线，后续 `change` 只包含变化的 `sessions` 和移除的名称 `removed`。`exited` 表示注册仍在。重新连接时丢弃旧基线。Rust 客户端可以直接使用 [状态订阅接口](../crates/reconsole-protocol/README.md#watch) 合并事件，不必启动终端界面。[协议示例](architecture.md#状态订阅已实现)
+GUI 可以订阅一条 `watch` 流获取全部会话的状态；只关注指定会话时使用 `watch work`。CLI 逐行输出 JSON。第一条 `initial` 是完整基线，后续 `change` 只包含变化的 `sessions` 和移除的名称 `removed`。`exited` 表示注册仍在。重新连接时丢弃旧基线。Rust 客户端可以直接使用 [状态订阅接口](../crates/reconsole-protocol/README.md#watch) 合并事件，不必启动终端界面。[协议示例](architecture.md#状态订阅已实现)
 
 Windows 上，GUI 还可用 [observe 接口](../crates/reconsole-protocol/README.md#observe) 持续只读查看所选会话的当前屏幕，即使别的客户端正在输入。`watch` 仍只报告状态；`reconsole snapshot work` 仍是单次读取。观察流不支持输入或调整大小，也不会抢占交互连接。
 
-使用该接口或按宿主 PID 接入（`attach_for`）前，请在服务器上同时升级管理器和 SSH 桥接程序（同一个 `reconsole.exe`）；旧管理器会拒绝新操作。手动部署时先执行 `reconsole --service NAME service stop`，替换管理程序后执行 `reconsole --service NAME service start --allow-ssh`（仅本机使用时省略 `--allow-ssh`）。不用替换正在运行的 `OpenConsole.exe`，也不用重建会话。
+使用该接口或按宿主 PID 接入（`attach_for`）前，请在服务器上同时升级管理器和 SSH 桥接程序（同一个 `reconsole.exe`）；旧管理器会拒绝新操作。手动部署时先执行 `reconsole --service NAME service stop`，替换管理程序后执行 `reconsole --service NAME service start`。不用替换正在运行的 `OpenConsole.exe`，也不用重建会话。
 
 ## 安装与卸载
 
@@ -111,16 +115,16 @@ Windows 上，GUI 还可用 [observe 接口](../crates/reconsole-protocol/README
 
 | 部署方式 | 文件 | 用法 |
 | --- | --- | --- |
-| 当前用户安装 | `reconsole-setup-{x64,arm64}.exe` | 默认安装到 `%LOCALAPPDATA%\Programs\ReConsole`，自动加入当前用户的 `PATH`。登录自启和立即启动可选，SSH 默认关闭。 |
+| 当前用户安装 | `reconsole-setup-{x64,arm64}.exe` | 默认安装到 `%LOCALAPPDATA%\Programs\ReConsole`，自动加入当前用户的 `PATH`。登录自启和立即启动可选。远程连接使用系统 SSH 认证，安装程序不会开启系统 SSH 服务。 |
 | 完整便携包 | `reconsole-windows-{x64,arm64}.zip` | 解压到可信目录，执行 `reconsole service start`。不自动添加启动项或修改 PATH。 |
 
 两种包都包含 `reconsole.exe`、`luncher.exe` 和持久版 `OpenConsole.exe`，无需另行下载组件。嵌入应用只需将对应架构的宿主及微软许可放在应用旁。不要替换 Windows 系统文件。
 
 **升级或卸载前**，先用 `reconsole list` 找出需要保留的任务。仅分离不会释放宿主程序文件。等任务完成或有意结束会话后，关闭客户端，停止使用同一目录的其他实例，再运行升级包或从 Windows「已安装的应用」卸载。
 
-安装包只管理 `default` 实例。在「任务管理器 → 启动应用」中可开关 **ReConsole**，下次登录生效。卸载会停止默认管理器、移除它注册的启动项、SSH 冷启动设置和安装器添加的 PATH 条目，保留用户配置和设备凭据。
+安装包只管理 `default` 实例。在「任务管理器 → 启动应用」中可开关 **ReConsole**，下次登录生效。卸载会停止默认管理器、移除它注册的启动项和安装器添加的 PATH 条目，保留用户配置和 SSH 密钥。
 
-从旧版安装包原地升级时，安装器会迁移本目录的登录启动项，或核验旧启动器并移除原计划任务。便携版若注册过 `luncher.exe`，先用旧版 `luncher.exe stop` 停止管理器及常驻启动器，再原地替换文件并重新执行 `luncher.exe install`（需要 SSH 时带 `--allow-ssh`）。更早的计划任务版本请先用旧目录的 `reconsole-login.exe stop` 和 `reconsole-login.exe uninstall` 清理。删除便携版前先停止管理器、移除自启设置并确认宿主退出。
+从旧版安装包原地升级时，安装器会迁移本目录的登录启动项，或核验旧启动器并移除原计划任务。便携版若注册过 `luncher.exe`，先用旧版 `luncher.exe stop` 停止管理器及常驻启动器，再原地替换文件并重新执行 `luncher.exe install`。更早的计划任务版本请先用旧目录的 `reconsole-login.exe stop` 和 `reconsole-login.exe uninstall` 清理。删除便携版前先停止管理器、移除自启设置并确认宿主退出。
 
 <details>
 <summary><strong>什么时候需要 luncher.exe？</strong></summary>
@@ -135,18 +139,27 @@ start "" /wait luncher.exe install
 start "" /wait luncher.exe start
 ```
 
-- `install [--allow-ssh] [--disabled]` 注册或更新登录配置，不立即启动。`enable` / `disable` 添加或移除当前用户的启动项，不保存密码。`status` 的 `startup_entry` 表示已注册的启动项名称，是否允许它运行以任务管理器为准。
+- `install [--disabled]` 注册或更新登录配置，不立即启动。`enable` / `disable` 添加或移除当前用户的启动项，不保存密码。`status` 的 `startup_entry` 表示已注册的启动项名称，是否允许它运行以任务管理器为准。
 - `start` / `stop` / `restart` 管理的是服务，**不是 Shell**。管理器异常退出后不会自动重启。在原 Windows 登录中用 `luncher.exe start` 按已保存的设置重新启动服务，即可管理仍存活的宿主。
-- `uninstall` 移除桌面启动注册，不停止已有会话，也不删除程序。单独启用的 SSH 按需启动用 `ssh-disable` 关闭。
+- `uninstall` 移除桌面启动注册，不停止已有会话，也不删除程序。
 - 两个程序都接受 `--service NAME`。配置位于 `%USERPROFILE%\.reconsole\service-<实例名>.json`。手动执行 `reconsole service start` 或 `service run` 不读取登录配置。
 
 </details>
 
 ### Linux
 
-从 [Releases](https://github.com/rede97/ReConsole/releases) 下载 `SHA256SUMS` 和对应架构的一个文件。两种版本都要求 glibc 2.17+，都提供管理服务、CLI 和 SSH 桥接。以下以 x64 为例，在下载目录用普通用户运行，不要用 `sudo`。确认校验通过后再继续。
+**快速安装单文件版**：查看[用户安装脚本](../packaging/linux/install-single.sh)或使用[跨平台 Agent 部署提示词](deploy-agent.md)。
 
-| `uname -m` | 单文件，手动管理服务 | 完整包，含安装器和独立 SDK 宿主 |
+```bash
+curl -fL https://raw.githubusercontent.com/rede97/ReConsole/main/packaging/linux/install-single.sh -o install-single.sh
+bash install-single.sh
+```
+
+如需指定版本，用 `bash install-single.sh --version vX.Y.Z`。替换手工安装的旧文件时先确认路径、运行中实例与回滚方案，再传 `--replace`。请重新登录并从客户端检查 `ssh HOST 'command -v reconsole'`。旧发行版可能需要升级才能使用自动启动和新客户端协议。
+
+**手动安装**：从 [Releases](https://github.com/rede97/ReConsole/releases) 下载 `SHA256SUMS` 和对应架构的一个文件。两种版本都要求 glibc 2.17+，都提供管理服务、CLI 和 SSH 桥接。以下以 x64 为例，在下载目录用普通用户运行，不要用 `sudo`。确认校验通过后再继续。
+
+| `uname -m` | 单文件 | 完整包，含安装器和独立 SDK 宿主 |
 | --- | --- | --- |
 | `x86_64` | `reconsole-linux-x64-single` | `reconsole-linux-x64.tar.xz` |
 | `aarch64` | `reconsole-linux-arm64-single` | `reconsole-linux-arm64.tar.xz` |
@@ -180,11 +193,11 @@ reconsole service status
 reconsole run -it --name work -w "$HOME" -- /bin/bash
 ```
 
-- **默认**：安装到 `~/.local/lib/reconsole/`，命令入口在 `~/.local/bin/`。启用并启动 `reconsole@default.service`，默认只接收本机请求。需要 SSH 配对时用 `./reconsole-dist/install.sh --allow-ssh`。用 `systemctl --user restart reconsole@default.service` 重启管理器，已运行的 PTY 在独立作用域中继续运行。
+- **默认**：安装到 `~/.local/lib/reconsole/`，入口在 `~/.local/bin/`。启用并启动 `reconsole@default.service`。用 `systemctl --user restart reconsole@default.service` 重启管理器，已运行的 PTY 在独立作用域中继续运行。
 - **按需或便携**：`--no-enable` 安装单元但不启动、不启用。没有可用的 systemd 用户管理器时可用 `--portable`，之后手动 `reconsole service start`。这不是注销保活机制。glibc 兼容不代表旧发行版具备现代 systemd 用户服务功能。
 - **不修改命令目录**：如果 `~/.local/bin` 已有同名程序或允许其他用户写入，首次安装加 `--no-link`。改用 `~/.local/lib/reconsole/current/reconsole`，或把 `~/.local/lib/reconsole/current` 加到个人 PATH。无需放宽权限。
-- **升级**：重新解压新包并用原选项安装。不要覆盖正在使用的宿主。版本切换后保留旧目录；为旧路径授权的按需启动不会自动迁移，先用旧版关闭再用新版授权。
-- **卸载**：先处理所有活跃会话和其他实例；开启过按需启动时先执行 `reconsole service ssh-disable`。再运行 `~/.local/lib/reconsole/current/uninstall.sh`。仅分离不算退出。保留配置、设备记录和旧版本目录，不改系统 SSH 或 linger。
+- **升级**：重新解压新包并用原选项安装，不要覆盖正在使用的宿主。保留旧目录，记录回滚路径。
+- **卸载**：先处理所有活跃会话和其他实例，再运行 `~/.local/lib/reconsole/current/uninstall.sh`。仅分离不算退出。保留用户配置和旧版本目录，不改系统 SSH 或 linger。
 
 ### macOS
 
@@ -192,91 +205,50 @@ reconsole run -it --name work -w "$HOME" -- /bin/bash
 
 ## 远程接入
 
-ReConsole 复用系统 OpenSSH，不监听额外端口。SSH 验证主机和账户，ReConsole 验证已配对的设备及其权限。**SSH 登录为 Alice，就只访问 Alice 的服务。** 未安装 ReConsole 不影响普通 SSH 登录，但该账户无法运行 ReConsole 桥接命令。
+SSH 验证服务器和登录账户，不需要额外的配对步骤。**登录为 Alice，就只能通过桥接访问 Alice 的服务；同一账户下所有会话均可管理。** 旧设备权限不再生效。升级时请同时更新客户端、远端桥接和管理器。
 
-<details>
-<summary><strong>第一次配对：从另一台电脑接入 work</strong></summary>
+被访问的账户需要一个可用的 SSH 登录环境，并且非交互命令能运行 `reconsole`。第一次有效的桥接请求会自动启动尚未运行的服务；不需要管理员权限，也不必预先启动管理器。
 
-先配置可非交互登录的 OpenSSH，并验证服务器的主机密钥。在宿主机启用 SSH 访问。Windows 受管实例用 `luncher.exe install --allow-ssh` 后 `luncher.exe restart`，Linux 受管实例用 `install.sh --allow-ssh`，然后直接执行下方 `pair`。手动管理的实例先停掉原管理器，再执行：
+```sh
+# 客户端：先核对主机指纹
+reconsole --ssh user@server --client laptop ps
+reconsole --ssh user@server --client laptop attach work
 
-```cmd
-reconsole service start --allow-ssh
-reconsole pair
+# 可选：首次成功登录后安装自己的 SSH 公钥
+reconsole --ssh user@server ssh-key install ~/.ssh/id_ed25519.pub
 ```
 
-二维码和可复制的配对 Key 内容完全相同。需要手动输入时改用 `reconsole pair --digits`，仅生成 8 位数字码。每次只有一份有效凭据，只能使用一次。请私下传递，**从生成起 10 分钟内必须完成审批**。重新生成、取消、累计五次错误或重启服务都会使原凭据失效。批准后，设备可以管理此实例的全部现有和未来会话，包括以你的身份运行程序。
+只上传自己的 `.pub`，私钥留在客户端。安装的公钥可用于登录整个 SSH 账户，不限于 ReConsole；后续仍由 SSH 验证，是否接受该密钥取决于服务端配置。删除授权请从该账户的 `~/.ssh/authorized_keys` 移除相应公钥。主机执行 `reconsole clients` 可查看活动连接；客户端名称、程序和平台由对端报告，不能作为授权依据。
 
-客户端只需本机 CLI 和系统 OpenSSH。跨平台访问时，连 Linux 加 `--remote reconsole`，连 Windows 加 `--remote reconsole.exe`；若 SSH 登录环境没有对应 PATH，使用无空格、无 Shell 表达式的绝对路径，如 `--remote /home/alice/.local/bin/reconsole`。选择尚不存在的本地密钥文件，运行以下命令并在提示时粘贴配对 Key：
-
-```cmd
-reconsole --ssh user@server --device phone.rckey pair request phone
-```
-
-在宿主机运行 `reconsole devices`，核对设备名和两端显示的完整公钥指纹。仅在一致时批准，将 `FINGERPRINT` 换成客户端显示的 `SHA256:…`：
-
-```cmd
-reconsole devices approve phone FINGERPRINT
-```
-
-之后在客户端连接：
-
-```cmd
-reconsole --ssh user@server --device phone.rckey attach work
-```
-
-新版不再为新配对选择角色或单个会话。以前授予的受限访问不会自动扩大。
-
-`reconsole pair cancel` 取消邀请。`reconsole devices revoke phone` 撤销设备并断开其交互流、状态订阅和屏幕观察流，不终止程序。Windows 密钥受 DPAPI 保护；Linux 使用当前用户的 `0600` 私钥文件，请放在仅本人可写的目录。丢失后应撤销并重新配对。
+跨平台时 Linux 主机可指定 `--remote reconsole`，Windows 主机可指定 `--remote reconsole.exe`。
 
 两端使用相同 `--service NAME`。远端程序不在 PATH 时可指定 `--remote D:/Tools/reconsole.exe`，路径不能含空格或 Shell 表达式。`--ssh-config FILE` 指定本地 SSH 配置。
 
-</details>
+### Linux：SSH 启动与断线保活
 
-<details>
-<summary><strong>Linux：SSH 按需启动与断线保活</strong></summary>
+用 `ssh user@host 'command -v reconsole'` 检查非交互 SSH 能否找到程序。如果只有交互终端能找到，请检查 `~/.bashrc` 是否在配置 PATH 前提前返回。管理器优先在 systemd 用户服务中运行。没有注册或活动连接时，自动启动的管理器空闲约 30 秒退出。
 
-先在同一实例上用 `--allow-ssh` 完成配对。若已启用常驻单元，先执行 `systemctl --user disable --now reconsole@default.service`；手动管理时用 `reconsole service stop`。再以该用户执行：
+**断开一个连接不等于最后一次注销。** 如果这是账户的最后一个登录，系统可能停止整个用户管理器并回收运行目录。需要无人登录时仍能保活，请按主机策略显式启用 `loginctl enable-linger "$USER"`，用 `loginctl show-user "$USER" -p Linger` 检查。此设置影响该用户的全部服务，安装器不会修改。没有可用的 systemd 用户管理器时，能否在最后一次注销后保活取决于系统会话策略。[部署与生命周期](architecture.md#linux-用户服务部署设计)
 
-```bash
-reconsole service ssh-enable
-reconsole service ssh-status
-```
+### Windows：首次 SSH 请求自动启动
 
-以后已批准的设备发起获准请求，桥接才通过 `systemd-run --user` 启动管理器。设备仍需通过管理器的第二次认证。关闭 SSH 连接后，重新 `attach` 即可接回仍在运行的 Shell。没有任何注册或活动连接时，管理器空闲约 30 秒退出。`reconsole service ssh-disable` 只关闭后续冷启动。
+`reconsole.exe bridge` 在需要时直接启动管理器，不依赖 `luncher.exe`，不会安装 SSH 服务或添加登录启动项。托管会话的机器仍须部署持久版 `OpenConsole.exe`。
 
-**断开一个连接不等于最后一次注销。** 如果这是账户的最后一个登录，系统可能停止整个用户管理器并回收运行目录。需要无人登录时仍能保活，请按主机策略显式启用 `loginctl enable-linger "$USER"`，用 `loginctl show-user "$USER" -p Linger` 检查。此设置影响该用户的全部服务，安装器不会修改。无可用用户管理器时按需启动失败，不会退回到可能随 SSH 退出的后台进程。[部署与生命周期](architecture.md#linux-用户服务部署设计)
-
-</details>
-
-<details>
-<summary><strong>Windows：首次授权的 SSH 请求到达时再启动</strong></summary>
-
-先用独立实例完成配对和批准，停止空服务，再在宿主机的 `cmd.exe` 中执行：
+在客户端，可以直接通过独立的 SSH 连接创建并接入会话：
 
 ```cmd
-start "" /wait luncher.exe ssh-enable
-start "" /wait luncher.exe ssh-status
-```
-
-同一实例不要同时配置登录自启。`ssh-enable` 仅为同目录的 `reconsole.exe` 授权，不安装 OpenSSH，也不添加桌面启动项。配置完成后由 `reconsole.exe bridge` 直接拉起管理器，不执行 `luncher.exe`。托管会话的机器仍需部署持久版 `OpenConsole.exe`。
-
-在获准管理该名称的设备上，可以直接通过独立的 SSH 连接创建并接入会话：
-
-```cmd
-reconsole --ssh user@server --device admin.rckey run -d --name work -- cmd.exe /d /q
-reconsole --ssh user@server --device admin.rckey attach work
+reconsole --ssh user@server --client laptop run -d --name work -- cmd.exe /d /q
+reconsole --ssh user@server --client laptop attach work
 ```
 
 第一条命令结束后，SSH 通道已关闭，管理器和宿主仍在运行。Windows 必须允许新管理器脱离 SSH 作业；若主机策略禁止脱离，冷启动将失败。普通的 `ssh host reconsole service start` 不是这一保活机制。
 
-**断开 SSH 和管理器崩溃不同。** 连接断开不影响独立运行的管理器。若管理器本身崩溃，下一个获准的请求可以启动新管理器，但新 SSH 登录不能直接接管旧登录下的宿主。需要长期保留桌面会话时，建议使用桌面登录启动并允许配对设备访问。
+**断开 SSH 和管理器崩溃不同。** 连接断开不影响独立运行的管理器。若管理器本身崩溃，下一个获准的请求可以启动新管理器，但新 SSH 登录不能直接接管旧登录下的宿主。需要长期保留桌面会话时，建议使用桌面登录启动。
 
-桥接程序先验证设备签名和请求权限，再启动该用户的管理器。管理器仍会独立认证。没有注册和活动连接时，按需启动的管理器空闲约 30 秒后退出；已退出但未 `forget` 的注册仍然计数。`ssh-disable` 只阻止以后的冷启动，不撤销授权或停止已有进程。
-
-</details>
+桥接在已登录的账户下验证请求格式，管理器检查本机 IPC 身份。没有注册和活动连接时，按需启动的管理器空闲约 30 秒后退出；已退出但未 `forget` 的注册仍然计数。
 
 > [!CAUTION]
-> 终端输入等同于以该用户身份执行命令。设备授权不是针对完整 SSH Shell 的沙箱；若要限制账户能执行的命令，请在 OpenSSH 侧设置访问策略。[安全模型](architecture.md#设备配对与授权)
+> 终端输入等同于以该用户身份执行命令。请用系统 SSH 的账户和密钥策略管理访问。[安全模型](architecture.md#ssh-账户与客户端身份)
 
 ## Rust SDK
 

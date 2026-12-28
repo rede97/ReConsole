@@ -42,7 +42,7 @@ Windows 和 Linux 使用相同的用户级会话管理模型。`reconsole` 按�
 
 **运行实例与启动历史分离。** 未传 `name` 的 `start/run` 获得独立实例名。分离不回收；确认宿主退出后，SDK 或管理器清理自动实例的注册及凭据，`watch` 将其作为 `removed` 报告。`auto_remove` 标明这种生命周期。管理器重启后重新发现未清理实例。历史不计入活动会话或按需服务的保活条件。
 
-历史由 ReConsole 管理，客户端通过 [recent 协议](../crates/reconsole-protocol/README.md#recent-launches) 查询、重放和删除。初始绝对目录和完整命令数组共同标识一项，同一项可有多个独立宿主。服务端保留最近 100 项，合计不超过 8 MiB。Windows 将记录保存在 `%LOCALAPPDATA%\ReConsole-Service` 下按账户 SID 和服务名区分的目录，Unix 使用用户的 `~/.reconsole/services/service-<name>/`；它与登录范围的宿主凭据分开。只有本机所有者和未限定会话的管理设备可以管理历史和发起未命名启动。
+历史由 ReConsole 管理，客户端通过 [recent 协议](../crates/reconsole-protocol/README.md#recent-launches) 查询、重放和删除。初始绝对目录和完整命令数组共同标识一项，同一项可有多个独立宿主。服务端保留最近 100 项，合计不超过 8 MiB。Windows 将记录保存在 `%LOCALAPPDATA%\ReConsole-Service` 下按账户 SID 和服务名区分的目录，Unix 使用用户的 `~/.reconsole/services/service-<name>/`；它与登录范围的宿主凭据分开。本机所有者和经 SSH 登录同一账户的客户端可管理历史和发起未命名启动。
 
 **显式命名**的注册代表保存的启动配置，而非某次运行的 PID。宿主退出后，`start NAME`（也可用 `restart NAME`）以原程序、参数、初始目录和历史预算启动新的后台进程，返回会话信息；运行中拒绝重启。`open NAME` 先尝试接入，只有确认宿主退出才重建并接入。重建会换用新的宿主密钥，不能恢复原来的内存或屏幕。并发重建和 `forget` 使用同一命名空间锁。密钥缺失、认证失败和通信超时不能触发重建或自动回收。`attach` 和 `detach` 遇到已确认的退出时返回带 `code: "session_exited"` 的错误，客户端据此提示，不从错误文本猜测状态。
 
@@ -62,13 +62,13 @@ Windows 和 Linux 使用相同的用户级会话管理模型。`reconsole` 按�
 
 ## 2. 平台适配与运行路径
 
-- `reconsole`：嵌入应用和服务共用 `Runtime`、`Session` 和 `Terminal`，按目标平台选择后端。应用关闭或升级不结束宿主。服务请求在服务端解析，不在 SDK 中解析；直接嵌入不引入设备协议或服务进程。
+- `reconsole`：嵌入应用和服务共用 `Runtime`、`Session` 和 `Terminal`，按目标平台选择后端。应用关闭或升级不结束宿主。服务请求在服务端解析，不在 SDK 中解析；直接嵌入不引入远程访问协议或服务进程。
   SDK 内部的 `Registry` 负责会话名称、启动命令和目录的持久化、并发创建与退出清理。它只通过 `SessionBackend` 访问宿主，平台后端不依赖 SDK 或注册表。
 - `reconsole-protocol`：跨平台的服务帧格式，不是 Windows 宿主协议。一次请求使用小端 u32 长度和 UTF-8 JSON，请求最大 64 KiB，应答最大 16 MiB。成功 `run -it`、`attach` 或 `open` 后服务端输出原始 VT；客户端继续发送带长度的帧，空帧为分离，`00` 加字节流为输入，`01` 加两个小端 u16 为列、行。终端输入不得混入 JSON 回复。
 - `reconsole-tty`：定义 `SessionBackend`、双向 `Terminal`、`HostInfo` 和 `Snapshot`，提供兼容 [OpenConsole v0.1.0](https://github.com/rede97/openconsole-rs/blob/v0.1.0/docs/architecture.md) 的本机协议编解码与密钥证明，不依赖 Windows、平台实现或会话注册。
 - `reconsole` 的 `backend/windows` 和 `backend/unix` 是宿主客户端，负责启动、连接、核验宿主以及在重连时读取凭据。客户端不链接宿主，构建 `reconsole` 不会构建终端进程。
 - `hosts/` 为独立 Cargo 工作区。`reconsole-tty-windows` 生成持久版 `OpenConsole.exe`，消费预编译的 Core SDK；`reconsole-tty-unix` 生成 `reconsole-pty`，直接持有 Linux 或 macOS PTY。两者都实现 `reconsole-tty` v1。Windows 原生源码及其构建保留在独立的 openconsole-rs 工程，服务和 SDK 的 Cargo 依赖图均不含它。
-- `reconsole-platform-windows`：提供 Windows 令牌、管道与凭据保护，供 Windows 客户端、宿主、服务及登录工具共用。设备签名仅由服务启用。Unix 客户端和宿主以 `reconsole-tty` 的可选 `unix` 功能共享本机地址、对端身份与超时处理。
+- `reconsole-platform-windows`：提供 Windows 令牌、管道与凭据保护，供 Windows 客户端、宿主、服务及登录工具共用。Unix 客户端和宿主以 `reconsole-tty` 的可选 `unix` 功能共享本机地址、对端身份与超时处理。
 - Windows 用 `--persistent` 和一次性匿名管道 `--auth-handle` 启动同目录 `OpenConsole.exe`，只继承管道读端。启动前独占保存凭据，沿用用户 SID、登录 SID 和命名空间上下文，兼容旧的用户 DPAPI 文件。仅在用户 DPAPI 报拒绝访问时，用 `CryptProtectMemory(SAME_LOGON)` 将宿主能力绑定当前登录，再用机器 DPAPI 封装该密文；即使取得外层内容，另一登录也不能直接取得会话密钥。文件仍只授权当前用户。设备私钥始终只用用户 DPAPI，不能按此方式替代。
 - `.ctl` 传输 JSON-RPC 控制请求，`.vt` 传输交互字节，`.snap` 分块导出活动页。每条管道均核对服务端进程身份、映像路径和双方 HMAC-SHA256 证明；启动与数据连接另核对预期 PID。握手失败不降级，不回退到系统 ConPTY。宿主版本可独立更新，但必须保持命令行、命名管道、认证和帧格式兼容。
 - `reconsole-service`：Windows 和 Linux 共用的用户级管理器、命令行和 SSH 桥接。服务停止只释放管理连接；服务重启通过注册信息和凭据重新查询宿主，不依赖旧 PID。屏幕和历史取决于宿主能力。
@@ -114,9 +114,9 @@ flowchart LR
 
 历史默认关闭。开启后按字节预算保留主屏滚出的行、样式和软换行标记，按完整记录淘汰。备用屏重绘不写入主屏回滚。先恢复当前屏幕，再按需向前分页；页游标绑定会话代次和行号，遇到淘汰或同名重建时显式告知历史截断或失效，不能拼接不同会话的内容。历史只驻留宿主内存，不把原始 VT 日志回放为输入。
 
-**本机接口与授权。** 服务和各宿主分别在用户独占的运行目录（如 `$XDG_RUNTIME_DIR/reconsole/`，权限 `0700`）中建立路径型 Unix 流套接字，不开放 TCP。对端用平台套接字凭据双向检查 UID 等内核身份；服务与宿主再以独立的会话密钥和新鲜挑战相互认证，绑定协议版本、会话实例和通道用途。密钥经受限描述符交接，不进入命令行、环境或 Agent 继承的描述符。设备只获得服务授权，不取得宿主密钥。同一 UID 下的恶意程序隔离仍需额外的系统安全边界。
+**本机接口与授权。** 服务和各宿主分别在用户独占的运行目录（如 `$XDG_RUNTIME_DIR/reconsole/`，权限 `0700`）中建立路径型 Unix 流套接字，不开放 TCP。对端用平台套接字凭据双向检查 UID 等内核身份；服务与宿主再以独立的会话密钥和新鲜挑战相互认证，绑定协议版本、会话实例和通道用途。密钥经受限描述符交接，不进入命令行、环境或 Agent 继承的描述符。远程客户端不取得宿主密钥。同一 UID 下的恶意程序隔离仍需额外的系统安全边界。
 
-客户端沿用 `reconsole-protocol` 的长度帧、设备认证和 `SessionBackend` 对应的操作语义，远程仍走 SSH 固定桥接命令。宿主本机协议按版本协商能力，统一控制、交互、快照和历史的语义与错误处理，不要求 Linux 仿造 Windows 命名管道。`watch` 只取元数据，`snapshot` 和历史只读且不占交互席位，`attach` 或 `open` 才开启实时流；分离或撤销立即停止转发。历史分页需要另行协商，当前服务协议尚未提供该操作。
+客户端沿用 `reconsole-protocol` 的长度帧、客户端标识和 `SessionBackend` 对应的操作语义，远程仍走 SSH 固定桥接命令。宿主本机协议按版本协商能力，统一控制、交互、快照和历史的语义与错误处理，不要求 Linux 仿造 Windows 命名管道。`watch` 只取元数据，`snapshot` 和历史只读且不占交互席位，`attach` 或 `open` 才开启实时流；分离或断线立即停止转发。历史分页需要另行协商，当前服务协议尚未提供该操作。
 
 首轮 Linux 实机验收：验证无客户端持续输出不阻塞、主备屏恢复、缩放与重连、服务重启保持原进程、拒绝错误凭据、历史淘汰和多会话故障隔离。以相同负载分别测量宿主的 USS、PSS 和 RSS，不将共享页或 Agent 内存算入宿主固定开销。
 
@@ -130,17 +130,17 @@ flowchart LR
 
 ### Windows 登录启动
 
-独立的 `reconsole-launcher` 包生成 `luncher.exe`。它负责当前用户的登录配置、一次性无窗口启动和 SSH 按需启动设置。安装程序只通过这个工具管理默认实例。手动执行 `reconsole service start` 或 `service run` 不需要启动器。启动器按绝对路径调用同目录的 `reconsole.exe` 查询和停止服务，不新增管道身份，不接触会话密钥、终端数据或设备授权。
+独立的 `reconsole-launcher` 包生成 `luncher.exe`。它负责当前用户的登录配置和一次性无窗口启动。安装程序只通过这个工具管理默认实例。手动执行 `reconsole service start` 或 `service run` 不需要启动器。启动器按绝对路径调用同目录的 `reconsole.exe` 查询和停止服务，不新增管道身份，不接触会话密钥、终端数据或 SSH 登录凭据。
 
 桌面版通过 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 运行 `luncher.exe --service NAME logon`，无需管理员权限或账户密码。启动器确认注册仍启用后，通过无窗口的 `reconsole.exe service start` 启动独立管理器，收到就绪结果后退出。启动器只管理与本安装目录和实例精确匹配的值，不改写 Windows [任务管理器的启动应用](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows)开关。旧版安装包升级时由校验过的旧工具核对并删除原计划任务。安装程序发现仍在使用中的宿主会拒绝替换或删除。
 
-不部署一个以 SYSTEM 身份代所有用户创建进程的服务。管理进程必须未提权且处于中完整性级别，拒绝 LocalSystem、LocalService 和 NetworkService。服务和客户端校验用户 SID；`--allow-ssh` 仅允许同一用户的其他登录凭设备授权访问，不能跨用户。宿主及初始应用沿用服务的用户令牌，不接受客户端指定账户、令牌或提权选项。此约束防止通过服务获得系统权限，不是应用沙箱，不能阻止用户自行通过系统 UAC 批准其他程序提权。
+不部署一个以 SYSTEM 身份代所有用户创建进程的服务。管理进程必须未提权且处于中完整性级别，拒绝 LocalSystem、LocalService 和 NetworkService。服务和客户端校验用户 SID；仅允许同一用户的其他登录通过 SSH 桥接访问，不能跨用户。宿主及初始应用沿用服务的用户令牌，不接受客户端指定账户、令牌或提权选项。此约束防止通过服务获得系统权限，不是应用沙箱，不能阻止用户自行通过系统 UAC 批准其他程序提权。
 
 已安装的实例从用户令牌对应的配置文件目录读取 `.reconsole/service-<实例名>.json`；它只保存用户设置，不能指定运行身份或可执行路径。宿主注册记录和受保护凭据继续使用原来的用户及登录范围。Unix 版本同样按 UID 分离用户服务和 `~/.reconsole`，不由 root 进程直接创建用户会话。
 
 停止服务通过同一登录的管理管道请求正常退出，重启等待旧进程退出后再启动。没有常驻监督进程；管理器异常退出后，用户可在原登录下手动重启它并接回仍存活的宿主。移除启动项不发送会话终止请求。Windows 注销、系统重启或外部策略终止宿主不属于服务重启恢复。
 
-`reconsole.exe` 以普通用户运行。每个服务实例使用独立命名空间和每会话 DPAPI 密钥，按注册记录重新发现活着的宿主，不依据旧 PID 或同名管道恢复密钥。`snapshot` 不占交互席位。只有服务所在登录会话的同一用户、同一完整性级别、相同程序映像可以直接管理设备。
+`reconsole.exe` 以普通用户运行。每个服务实例使用独立命名空间和每会话 DPAPI 密钥，按注册记录重新发现活着的宿主，不依据旧 PID 或同名管道恢复密钥。`snapshot` 不占交互席位。只有服务所在登录会话的同一用户、同一完整性级别、相同程序映像可以管理实例、查询活动客户端。
 
 ```mermaid
 flowchart LR
@@ -158,59 +158,53 @@ flowchart LR
 统一的是**每个用户只管理自己的服务**，而不是要求每个系统都安装一个特权守护进程。系统负责触发启动，ReConsole 管理会话；SDK 应用可以不安装管理器。服务启动不等于启动用户以前执行过的命令。
 
 - **Windows 桌面**：安装包部署到当前用户的应用目录，登录后由 Windows 启动应用触发。不能保证开机后无人登录即启动。
-- **Windows 远程**：已有系统 OpenSSH 时，可以只启用 SSH 按需启动。先由 SSH 选择本地账户，再由设备签名授权启动该账户的管理器。无需每个用户单独监听端口。服务不是一直在线，第一条已授权请求才触发冷启动。
+- **Windows 远程**：SSH 登录账户决定管理器所属用户；第一条有效请求可自动启动该账户的管理器，无需额外的网络端口。
 - **为什么不统一成 SCM 服务**：系统开机即启动与“首次远程访问时可用”是不同要求。注册 Windows 系统服务通常需要管理员授权；即使改用普通服务账户，服务登录也不是用户交互登录，现有宿主的登录 SID、完整性和密钥范围不能直接复用。采用 SYSTEM 统一托管还会让管理器承担跨用户令牌切换和隔离责任。当前不提供这种模式。
-- **卸载**：关闭自启动只移除或禁用启动项。卸载软件前必须处理仍在使用安装目录的宿主，不能强行终止进程树。安装器仅撤销自己管理的默认实例启动项、按需启动和 PATH 条目，用户配置和设备凭据保留。其他目录和其他用户的部署不受影响。
+- **卸载**：关闭自启动只移除或禁用启动项。卸载软件前必须处理仍在使用安装目录的宿主，不能强行终止进程树。安装器仅撤销自己管理的默认实例启动项、按需启动和 PATH 条目，用户配置和SSH 密钥保留。其他目录和其他用户的部署不受影响。
 
 ### Windows SCM 服务版（未来计划，当前不提供）
 
 现阶段优先使用登录启动或 SSH 按需启动，不引入系统服务安装入口。若未来需要在没有任何客户端请求时开机即运行，再评估以下方案。
 - **服务版**：管理员[注册 SCM 服务](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)，程序放在普通用户不可写的安装目录。每个服务绑定一个明确指定的非管理员账户，内部名称用该用户 SID 和实例名，显示名可用 `ReConsole (Alice)`。不能把 UAC 凭据提供者误当作目标账户。安装器需处理[服务登录权限](https://learn.microsoft.com/en-us/windows/win32/ad/granting-logon-as-service-right-on-the-host-computer)和[账户密码变更](https://learn.microsoft.com/en-us/windows/win32/services/service-user-accounts)，凭据不得写入命令行、日志或应用配置。
-- **上线条件**：在 Session 0 中验证普通用户令牌、独立宿主、管理器崩溃后的宿主接回、设备审批与撤销。桌面、服务和 SSH 可能属于同一账户的不同登录，不能删掉登录 SID 校验来打通连接。必须验证无人登录启动、注销、凭据失效、两用户隔离和卸载只影响目标实例；失败时不得改用 SYSTEM 启动会话。
+- **上线条件**：在 Session 0 中验证普通用户令牌、独立宿主、管理器崩溃后的宿主接回、SSH 账户隔离。桌面、服务和 SSH 可能属于同一账户的不同登录，不能删掉登录 SID 校验来打通连接。必须验证无人登录启动、注销、凭据失效、两用户隔离和卸载只影响目标实例；失败时不得改用 SYSTEM 启动会话。
 
 ### Linux 用户服务部署设计
 
 1. **部署**：[按架构选择发行文件](guide.zh-CN.md#linux)，核对 `SHA256SUMS`。单文件版可在私有目录重命名为 `reconsole`，`chmod +x reconsole` 后用 `./reconsole service start` 手动启动，不需要安装脚本。完整包的 Bash 脚本将管理器和配套宿主放到 `~/.local/lib/reconsole/releases/`，切换 `current`，入口为 `~/.local/bin/reconsole`。安装器仅管理当前账户的默认实例，不使用 `sudo`，不修改系统 SSH 配置。两种版本并行时使用不同目录和 `--service` 名称。
-2. **身份与状态**：管理器拒绝 root 和变更身份运行。持久授权和实例锁存放在登录账户的 `~/.reconsole/services/service-<name>/`。套接字 `manager.sock`、宿主凭据及会话注册在 `$XDG_RUNTIME_DIR/reconsole/<name>/`。未设置时优先选已有的 `/run/user/<uid>`，否则回退 `/tmp/reconsole-<uid>/<name>/`。运行目录必须私有且跨重启保持一致。双端验证内核 UID、PID、程序文件和实例名；桥接入口与所有者入口区分，远程数据不能指定入口。
+2. **身份与状态**：管理器拒绝 root 和变更身份运行。实例锁存放在登录账户的 `~/.reconsole/services/service-<name>/`。套接字 `manager.sock`、宿主凭据及会话注册在 `$XDG_RUNTIME_DIR/reconsole/<name>/`。未设置时优先选已有的 `/run/user/<uid>`，否则回退 `/tmp/reconsole-<uid>/<name>/`。运行目录必须私有且跨重启保持一致。双端验证内核 UID、PID、程序文件和实例名；桥接入口与所有者入口区分，远程数据不能指定入口。
 3. **生命周期**：用户单元 `reconsole@default.service` 运行前台管理器，异常退出时由 systemd 恢复。由该单元或按需服务启动的每个宿主经 `systemd-run --user --scope` 移入独立作用域后原位执行，保留启动握手的 PID、工作目录和描述符。创建作用域失败时不降级。`setsid()` 只能脱离控制终端，不能脱离服务的 cgroup。
 4. **无人登录**：默认跟随用户登录。需要开机启动且注销后继续运行时，由用户或管理员按系统策略显式启用 [`loginctl enable-linger`](https://man7.org/linux/man-pages/man1/loginctl.1.html)。它影响该账户的全部用户服务，安装和卸载都不会更改。无 systemd 用户管理器时可便携安装，不承诺注销保活。
 5. **升级和卸载**：升级保留旧版本，避免覆盖活动宿主。用户单元重启时，不终止在独立作用域中运行的程序。卸载发现活动会话或其他实例使用安装目录时拒绝操作，保留用户配置和凭据。
 
 ### 服务器目录选择
 
-客户端用 `fs.roots` 或 `fs.home` 选起点，`fs.list` 分页列子目录，`fs.stat` 验证输入路径，再将原始绝对 `path` 作为 `run` / `start` 的 `cwd`。仅本机所有者和未限定会话的管理设备可用。接口不跟随符号链接或重解析点，不允许 `..`，不读写文件内容，不修改存活进程的目录。路径选择不是沙箱，也不能代替启动时的权限检查。[请求与分页](../crates/reconsole-protocol/README.md#directory-picker)
+客户端用 `fs.roots` 或 `fs.home` 选起点，`fs.list` 分页列子目录，`fs.stat` 验证输入路径，再将原始绝对 `path` 作为 `run` / `start` 的 `cwd`。本机和 SSH 客户端使用相同的目录接口。接口不跟随符号链接或重解析点，不允许 `..`，不读写文件内容，不修改存活进程的目录。路径选择不是沙箱，也不能代替启动时的权限检查。[请求与分页](../crates/reconsole-protocol/README.md#directory-picker)
 
-### 设备配对与授权
+### SSH 账户与客户端身份
 
-批准记录按用户配置文件和实例名保存，不复用旧登录下可能已经撤销的授权。指纹为 `SHA256:` 加原始 32 字节 Ed25519 公钥的 SHA-256 标准 Base64（无填充）。设备端从自己的签名包计算，不把对端返回的字符串当作身份证明。
+SSH 服务验证主机和账户，ReConsole 在本机 IPC 上核对用户与进程。登录该账户即可管理对应实例中的所有会话，包括创建程序。不能通过桥接停止管理器、修改启动策略或查询本机管理信息。
 
-`--allow-ssh` 只开放签名设备入口，不授予管理权限。Windows 额外校验登录 SID，跨登录请求必须进行设备握手。Linux 以 UID 隔离账户，同 UID 的本机 CLI 按所有者处理。两端的 `bridge` 都拒绝转发未签名的本机命令。Windows 私钥由 DPAPI 保护；Linux 私钥使用本地 `0600` 文件，不做磁盘加密。
+每次操作通过 SSH 打开无 PTY 的 `reconsole bridge SERVICE`。第一帧是小端 u32 长度和 JSON 请求，例如 `{"op":"watch","client":{"name":"workstation","platform":"windows","app":"terraterm"}}`。客户端名称、平台和应用均为 1–64 个 ASCII 字母、数字、下划线或连字符。它们是自报标签，不证明身份。`reconsole clients` 仅在本机显示按这些字段分组的活动连接数。
 
-1. 本机 `pair` 为整个服务实例创建一次性配对 Key。可复制的文本与二维码内容均为 `reconsole:pair:v1:<service>:<128 位随机数的小写十六进制>`。仅在明确指定 `--digits` 时改为生成 8 位数字码，不同时发行长 Key。SSH 目标及主机指纹通过已验证的 SSH 配置选择，不从二维码执行任何命令。一次只能有一份邀请；从创建到批准共 600 秒，累计五次错误即作废。
-2. 客户端创建 Ed25519 密钥对，通过已验证的 SSH 连接提交签名的 `{"op":"pair.submit","name":"phone","invite":"…"}`。首次成功提交立即消耗 Key 并锁定设备，不延长时限。两端分别显示设备公钥指纹；所有者核对后用设备名和完整指纹批准。过期、取消或重启后不能批准。新设备获得所有会话的管理权限，旧授权不变。带旧版角色或范围参数的创建请求会被拒绝，不会默认为更宽的授权。
-3. 服务器保存设备公钥、名称、角色和可选会话名，不保存设备私钥。Windows 客户端用当前用户 DPAPI 保护私钥种子，密钥文件独占新建。每次请求使用独立挑战，无可重放的长期 bearer token。设备权限按服务实例和可选名称限制，不按 PID；同名会话重新创建仍会匹配。
-4. 观察者只读元数据和当前屏幕；控制者还可输入、接入、分离和调整网格；管理者还可创建、结束、重建和清除会话。`run`、`open` 和 `start` 都可能启动程序，均要求管理权限。任何设备均不能管理其他设备或停止服务。限定会话名的设备不得列出全部会话。撤销删除公钥记录，已有转发循环检查撤销标志并关闭，不终止宿主。
-5. 这是服务协议内的访问控制，不是对任意同用户代码的沙箱。持有不受限 SSH Shell 的用户仍能以该账号执行程序、读写其文件。撤销设备不能替代撤销 SSH 凭据。
+桥接先验证客户端标识，再连接同一账户的管理器。桥接向本机 IPC 写入独立的 `ReConsole/ssh/v1` 标记帧和原请求帧；不能把 SSH 输入当作本机所有者请求。管理器再次验证来访账户、请求来源和标识。回复、订阅流及终端协议不变，详见[服务协议](../crates/reconsole-protocol/README.md#ssh-requests)。
 
-### 设备握手 v1
-
-SSH 客户端打开无 PTY 的固定 `reconsole bridge SERVICE` 命令（Windows 为 `reconsole.exe`）。每个字段沿用上文的小端 u32 帧长。第一帧是 ASCII `ReConsole/device/v1`，服务回复 32 字节随机挑战。客户端下一帧为 `32 字节公钥 || 64 字节 Ed25519 签名 || 原始 UTF-8 JSON 请求`。签名消息为 `ReConsole/device/v1 || NUL || 小写服务名 || NUL || 挑战 || 原始请求`。不重编码 JSON。单个连接只接受一次签名请求；认证通过后回复普通应答，交互流沿用原有输入帧和 VT 输出格式。
+`ssh.install_key` 仅接受已登录账户自己的 SSH 公钥，目录由操作系统账户确定，不接受客户端指定路径。它影响账户级 SSH 登录，不局限于单个实例。SSH 主机密钥仍须核对，私钥始终留在客户端。
 
 ### SSH 按需启动
 
-仅本机所有者通过 Windows 的 `luncher.exe ssh-enable` 或 Linux 的 `reconsole service ssh-enable` 为当前程序路径和实例开启。找不到管理端点时，桥接收到 HELLO 后先发送 `ReConsole/wake/v1` 加 32 字节随机挑战；客户端按设备协议在 `wake/<小写服务名>` 域签名。桥接检查已批准公钥及操作权限后，才创建独立管理器。启动证明不能用于普通请求。已有管理器、端点访问被拒、握手失败均不触发替换或提权。管理器独立生成第二个挑战，重新验证原始请求、签名及权限；已运行时协议不变。
+默认接受同一账户的 SSH 桥接请求。只有找不到管理端点且请求格式有效时，桥接才会启动管理器。已有管理器或端点拒绝访问均不触发替换或提权。
 
-Linux 桥接通过 `systemd-run --user` 启动 `reconsole-ssh-<name>.service`，不继承 SSH 标准流。关闭桥接连接不会停止该用户单元。原 UID、运行目录和凭据仍有效时，新管理器可接回原有 PTY。
+Linux 桥接优先通过 `systemd-run --user` 启动 `reconsole-ssh-<name>.service`，不继承 SSH 标准流。关闭桥接连接不会停止该用户单元。原 UID、运行目录和凭据仍有效时，新管理器可接回原有 PTY。
 
 Windows 桥接使用 `CREATE_BREAKAWAY_FROM_JOB` 让管理器脱离 OpenSSH 作业，使用 `DETACHED_PROCESS` 脱离控制台，不继承 SSH 标准流；策略拒绝时停止启动。
 
-两端的管理器都要取得账户级实例锁，并在开始监听前再次检查按需启动授权。并发冷启动共享胜出的实例。没有任何注册、活动连接且空闲约 30 秒后正常退出。`ssh-disable` 仅关闭未来冷启动。
+两端的管理器都要取得账户级实例锁，并发冷启动共享胜出的实例。没有注册和活动连接时，自动启动的管理器空闲约 30 秒后正常退出。
 
 断开 SSH 只会结束这次桥接。若管理器本身异常退出，系统释放实例锁，下一次授权请求可以冷启动新管理器。Windows 上新的 SSH 登录可能拥有不同的登录 SID，不能直接接管原登录下的宿主。不会放宽宿主 ACL、跨登录读取密钥或自动重放旧命令。
 
 ### 状态订阅（已实现）
 
-本机管理通道或签名设备请求 `{"op":"watch"}`，可带 `"name":"work"`；按名称授权的设备必须明确指定匹配的会话。服务先返回普通 `{"ok":true}`，然后只向客户端发送小端 u32 长度的 UTF-8 JSON 帧，不切换到 VT 模式。单帧上限 16 MiB。空帧是空闲心跳，不是状态事件，CLI 不输出它。错误帧 `{"error":"…"}` 或 EOF 结束本次订阅。撤销授权会终止已有订阅。
+本机所有者或 SSH 客户端请求 `{"op":"watch"}`，可带 `"name":"work"`。服务先返回普通 `{"ok":true}`，然后只向客户端发送小端 u32 长度的 UTF-8 JSON 帧，不切换到 VT 模式。单帧上限 16 MiB。空帧是空闲心跳，不是状态事件，CLI 不输出它。错误帧 `{"error":"…"}` 或 EOF 结束本次订阅。
 
 ```json
 {"event":"initial","platform":"linux","distro":"ubuntu","sessions":[{"name":"work","status":"detached","host":{"pid":123,"cols":120,"rows":30,"cwd":"/srv/app"}}],"removed":[]}
@@ -228,15 +222,15 @@ Windows 桥接使用 `CREATE_BREAKAWAY_FROM_JOB` 让管理器脱离 OpenSSH 作�
 
 ### 只读屏幕订阅与按 PID 接入（已实现）
 
-在 Windows 管理器上，另开一条已认证连接发送 `{"op":"observe","name":"work","pid":123}`。`name` 和 `pid` 都必填。PID 是 `info`、`list` 或 `watch` 中的 `host.pid`，取值 1 至 4294967295，不是应用 PID。所有者和已获准读取该名称的设备可订阅；名称范围和设备撤销检查照常生效，不能只凭 PID 访问。Linux 管理器明确返回不支持。
+在 Windows 管理器上，另开一条已认证连接发送 `{"op":"observe","name":"work","pid":123}`。`name` 和 `pid` 都必填。PID 是 `info`、`list` 或 `watch` 中的 `host.pid`，取值 1 至 4294967295，不是应用 PID。本机所有者和 SSH 客户端都可订阅，不能只凭 PID 访问。Linux 管理器明确返回不支持。
 
-服务确认本次读取来自指定宿主后返回 `{"ok":true}`，接着按 `watch` 相同的长度帧发送完整的当前页，例如 `{"text":"ready","cols":80,"rows":24,"page":"main","cursor":{"x":5,"y":0,"visible":true}}`。文本按纯文本显示，其余字段取决于宿主。每帧不超过 16 MiB，不使用 `initial`、`change`、原始 VT 或输入帧。客户端不再发送数据；关闭连接取消订阅。错误帧或 EOF 结束订阅，撤销设备立即断开其观察连接。宿主退出或更换后，客户端须重新查询，不能自动跟随同名新进程。
+服务确认本次读取来自指定宿主后返回 `{"ok":true}`，接着按 `watch` 相同的长度帧发送完整的当前页，例如 `{"text":"ready","cols":80,"rows":24,"page":"main","cursor":{"x":5,"y":0,"visible":true}}`。文本按纯文本显示，其余字段取决于宿主。每帧不超过 16 MiB，不使用 `initial`、`change`、原始 VT 或输入帧。客户端不再发送数据；关闭连接取消订阅。错误帧或 EOF 结束订阅。宿主退出或更换后，客户端须重新查询，不能自动跟随同名新进程。
 
 每个服务最多 16 条观察连接，同一会话和 PID 共享最新快照。约每 250 毫秒采样，页面变化才发送，空闲约两秒发送空帧。慢读者可跳过中间画面，不保留历史队列。已有人接入时仍可观察，观察不会取得或释放交互席位。
 
-控制或管理设备需要输入时，另开连接请求 `{"op":"attach_for","name":"work","pid":123}`，可同时指定 `cols` 和 `rows`。管理器在接入和调整网格之前校验目标宿主，不抢占已有连接。`pid` 必填，不接受 `null`、零、负数或越界值。PID 只是本次选择的校验条件，不代替认证，也不能防止系统日后重用 PID。旧客户端仍可用不带 `pid` 的 `attach` 按名称接入。单独的操作名可防止旧管理器忽略附加字段而误接其他进程；失败时不可退回 `attach` 或 `open`。
+客户端需要输入时，另开连接请求 `{"op":"attach_for","name":"work","pid":123}`，可同时指定 `cols` 和 `rows`。管理器在接入和调整网格之前校验目标宿主，不抢占已有连接。`pid` 必填，不接受 `null`、零、负数或越界值。PID 只是本次选择的校验条件，不代替认证，也不能防止系统日后重用 PID。旧客户端仍可用不带 `pid` 的 `attach` 按名称接入。单独的操作名可防止旧管理器忽略附加字段而误接其他进程；失败时不可退回 `attach` 或 `open`。
 
-用户确认终止所选会话后，所有者或对该名称有管理权限的设备可发送 `{"op":"kill_for","name":"work","pid":123,"attached":false}`。`pid` 与 `attach_for` 规则相同，`attached` 必须是用户确认时的布尔状态。管理器在认证连接上核对 PID，宿主处理 `session.terminate_if`（参数仅含 `attached`）时核对席位；若接入尚未完成或状态不符则返回 `-32001`，不终止会话。旧管理器或旧宿主拒绝新操作，不得退回按名称 `kill`。成功回复仅确认接受终止请求，退出状态需重新查询。
+用户确认终止所选会话后，客户端可发送 `{"op":"kill_for","name":"work","pid":123,"attached":false}`。`pid` 与 `attach_for` 规则相同，`attached` 必须是用户确认时的布尔状态。管理器在认证连接上核对 PID，宿主处理 `session.terminate_if`（参数仅含 `attached`）时核对席位；若接入尚未完成或状态不符则返回 `-32001`，不终止会话。旧管理器或旧宿主拒绝新操作，不得退回按名称 `kill`。成功回复仅确认接受终止请求，退出状态需重新查询。
 
 ## 4. 移动端与多观察者提案（未实现）
 
@@ -247,7 +241,7 @@ Windows 桥接使用 `CREATE_BREAKAWAY_FROM_JOB` 让管理器脱离 OpenSSH 作�
 - HTTP `/api/v1/sessions` 提供列表和创建，`/{id}/snapshot`、`/{id}/history` 在会话路径下独立读取。创建、终止和读取历史分别授权，不接受客户端指定宿主路径或凭据路径。
 - WebSocket `/api/v1/events` 订阅元数据；`/api/v1/sessions/{id}/stream` 按需订阅终端。控制消息使用有版本的 JSON，VT 走二进制。每次连接和升级都检查短时凭据、作用域和过期时间，不让长期令牌进入 URL。浏览器还要验证 Origin、Host 和请求来源；不能依靠 CORS 保护 WebSocket。
 - 若后续允许本机 Web 适配器，只绑定回环地址，不能将回环地址或随机端口当作认证。没有访问凭据就不提供数据或操作。网络侧仍仅允许 SSH，不对外暴露终端端口。
-- 移动端进入后台或换网后允许连接失效。回到前台重新校验 SSH 主机、设备和权限，重查会话并重新同步；不得自动重放断线前未确认的输入。真机验收覆盖锁屏、断网、网络切换、撤销和过期，不把交叉编译等同于实机验证。
+- 移动端进入后台或换网后允许连接失效。回到前台重新校验 SSH 主机和登录状态，重查会话并重新同步；不得自动重放断线前未确认的输入。真机验收覆盖锁屏、断网、网络切换、撤销和过期，不把交叉编译等同于实机验证。
 
 ### 多观察者与唯一写入者
 

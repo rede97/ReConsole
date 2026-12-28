@@ -3,22 +3,18 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [--no-link] [--allow-ssh] [--no-enable] | --portable [--no-link]
+Usage: ./install.sh [--no-link] [--no-enable | --portable]
   Default: install, enable and start the default systemd user service.
-  --allow-ssh   Allow paired SSH clients in this user unit (default: local only).
-  --no-enable   Install the unit disabled and stopped, e.g. for on-demand use.
+  --no-enable   Install the unit disabled and stopped.
   --portable    Deploy binaries only; do not install or manage a user unit.
   --no-link     Keep ~/.local/bin untouched; use ~/.local/lib/reconsole/current/reconsole.
-No option grants SSH cold-start permission or changes SSH or linger settings.
 EOF
 }
 
 mode=enable
-ssh=no
 no_link=no
 for option in "$@"; do
     case $option in
-        --allow-ssh) ssh=yes ;;
         --no-link) no_link=yes ;;
         --no-enable|--portable)
             [[ $mode == enable ]] || { usage >&2; exit 2; }
@@ -27,7 +23,6 @@ for option in "$@"; do
         *) usage >&2; exit 2 ;;
     esac
 done
-if [[ $mode == portable && $ssh == yes ]]; then usage >&2; exit 2; fi
 src=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 action=install
 source "$src/install-common.sh"
@@ -60,14 +55,10 @@ cleanup() {
 trap cleanup EXIT
 if [[ $mode != portable ]]; then
     unit_tmp=$(mktemp "$units/.reconsole.XXXXXXXX")
-    if [[ $ssh == yes ]]; then
-        sed '/^ExecStart=/s/$/ --allow-ssh/' "$src/$template" > "$unit_tmp"
-    else
-        cp -- "$src/$template" "$unit_tmp"
-    fi
+    cp -- "$src/$template" "$unit_tmp"
 fi
 
-# Reinstalling identical files must not invalidate a path-bound cold-start grant.
+# Avoid a new release directory or a manager restart for an identical package.
 unchanged() {
     [[ -n $old ]] || return 1
     if [[ $mode != portable ]]; then
@@ -83,7 +74,6 @@ if unchanged; then
     echo "ReConsole $version is already installed."
     start=start
 else
-    check_cold_start
     start=restart
     mkdir "$stage/payload"
     install -m 700 -- "$src/reconsole" "$src/reconsole-pty" "$src/uninstall.sh" "$stage/payload/"
@@ -95,7 +85,7 @@ else
     ln -s -- "$target" "$stage/current"
     mv -Tf -- "$stage/current" "$base/current"
     if [[ -n $old ]]; then
-        echo "Previous release retained at $old. Re-authorize SSH on-demand explicitly if needed."
+        echo "Previous release retained at $old."
     fi
 fi
 if [[ $no_link == no ]] && ! exists "$bin"; then ln -s -- "$link" "$bin"; fi

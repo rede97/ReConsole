@@ -1,6 +1,5 @@
 mod cli;
 mod client;
-mod devices;
 #[cfg(windows)]
 mod direct;
 mod display;
@@ -13,15 +12,14 @@ mod platform;
 mod platform;
 mod profiles;
 mod server;
+mod ssh_keys;
 mod watch;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command, DeviceAction, FsAction, PairAction, RecentAction, Scope};
-use platform::connect_bridge;
+use cli::{Cli, Command, FsAction, RecentAction, Scope, SshKeyAction};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", feature = "single-binary"))]
 const PTY_HOST: &str = "__pty-host";
@@ -30,42 +28,18 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn wake(service: &str) -> io::Result<platform::ipc::Stream> {
-    platform::launch_on_demand(service)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match connect_bridge(service) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
-                // Another bridge's manager may have won the lease. Wait for
-                // the authenticated endpoint rather than one particular PID.
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            result => return result,
-        }
+// Check before waking a manager and again at the IPC boundary. A bridge can
+// share the owner's logon but must never exercise local management rights.
+fn check_ssh_request(request: &Value) -> io::Result<()> {
+    reconsole_protocol::ssh_client(request)?;
+    match request["op"].as_str() {
+        None | Some("") => Err(invalid("missing operation")),
+        Some("status" | "stop" | "clients") => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "local owner only",
+        )),
+        Some(_) => Ok(()),
     }
-}
-
-fn invitation(service: &str) -> io::Result<String> {
-    if io::stdin().is_terminal() {
-        eprint!("Enter the pairing key or eight-digit code: ");
-    }
-    let mut input = String::new();
-    io::stdin().lock().take(256).read_line(&mut input)?;
-    let key = input.trim();
-    let digits = key.len() == 8 && key.bytes().all(|b| b.is_ascii_digit());
-    if !digits
-        && !key
-            .strip_prefix("reconsole:pair:v1:")
-            .and_then(|s| s.split_once(':'))
-            .is_some_and(|(name, token)| {
-                name == service && token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-    {
-        return Err(invalid(
-            "invalid pairing key for this service; check --service",
-        ));
-    }
-    Ok(key.into())
 }
 
 fn watch_request(scope: &Scope) -> Value {
@@ -95,12 +69,14 @@ fn working_directory(cwd: Option<&std::path::Path>, remote: bool) -> io::Result<
 fn run(cli: &Cli) -> io::Result<()> {
     use Command::*;
     let service = cli.service();
-    let ssh = cli.ssh.as_deref();
-    let remote = cli.remote.as_deref();
-    let config = cli.ssh_config.as_deref();
-    let device = cli.device.as_deref();
+    let ssh = cli.ssh.as_deref().map(|host| client::Ssh {
+        host,
+        remote: cli.remote.as_deref(),
+        config: cli.ssh_config.as_deref(),
+        client: cli.client.as_deref(),
+    });
     let call = |request| {
-        client::call(service, ssh, remote, config, device, request)
+        client::call(service, ssh.as_ref(), request)
             .map_err(|error| display::request_error(cli, error))
     };
 
@@ -170,23 +146,14 @@ fn run(cli: &Cli) -> io::Result<()> {
         Stop(s) => json!({"op":"kill","name":s.name}),
         Forget(s) => json!({"op":"forget","name":s.name}),
         Resize { name, cols, rows } => json!({"op":"resize","name":name,"cols":cols,"rows":rows}),
-        Pair { action, digits } => match action {
-            Some(PairAction::Cancel) => json!({"op":"pair.cancel"}),
-            Some(PairAction::Request { name }) => {
-                json!({"op":"pair.submit","name":name,"invite":invitation(service)?})
-            }
-            None => json!({"op":"pair","digits":digits}),
-        },
-        Devices { action: None } => json!({"op":"devices"}),
-        Devices {
-            action: Some(DeviceAction::Approve { name, fingerprint }),
-        } => {
-            json!({"op":"devices.approve","name":name,"fingerprint":fingerprint})
-        }
-        Devices {
-            action: Some(DeviceAction::Revoke { name }),
-        } => {
-            json!({"op":"devices.revoke","name":name})
+        Clients => json!({"op":"clients"}),
+        SshKey(SshKeyAction::Install { file }) => {
+            let mut input = String::new();
+            std::fs::File::open(file)?
+                .take(ssh_keys::MAX_PUBLIC_LINE as u64 + 1)
+                .read_to_string(&mut input)?;
+            let public_key = ssh_keys::public_line(&input)?;
+            json!({"op":"ssh.install_key","public_key":public_key})
         }
     };
     let mut result = call(request)?;

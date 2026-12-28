@@ -1,13 +1,14 @@
 use crate::invalid;
-use crate::platform::{account, device::Identity, ipc};
-use reconsole_protocol::device;
-use reconsole_protocol::{Input, MAX_REPLY, MAX_REQUEST, read_frame, valid_name, write_frame};
+use crate::platform::{self, ipc};
+use reconsole_protocol::{
+    Input, MAX_REPLY, MAX_REQUEST, SSH_HELLO, read_frame, valid_name, write_frame,
+};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 #[path = "client/windows.rs"]
@@ -46,17 +47,38 @@ fn check_service(service: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn call(
-    service: &str,
-    ssh: Option<&str>,
-    remote: Option<&str>,
-    config: Option<&str>,
-    device_path: Option<&str>,
-    mut request: Value,
-) -> io::Result<Value> {
+pub(super) struct Ssh<'a> {
+    pub host: &'a str,
+    pub remote: Option<&'a str>,
+    pub config: Option<&'a str>,
+    pub client: Option<&'a str>,
+}
+
+fn client_identity(name: Option<&str>) -> Value {
+    let hostname;
+    let name = match name {
+        Some(name) => name,
+        None => {
+            #[cfg(windows)]
+            let host = std::env::var("COMPUTERNAME");
+            #[cfg(target_os = "linux")]
+            let host = std::fs::read_to_string("/proc/sys/kernel/hostname");
+            hostname = host.unwrap_or_default();
+            hostname
+                .trim()
+                .split('.')
+                .next()
+                .filter(|s| valid_name(s))
+                .unwrap_or("client")
+        }
+    };
+    json!({"name":name,"app":"reconsole","platform":std::env::consts::OS})
+}
+
+pub(super) fn call(service: &str, ssh: Option<&Ssh<'_>>, mut request: Value) -> io::Result<Value> {
     check_service(service)?;
-    if ssh.is_none() && (remote.is_some() || config.is_some()) {
-        return Err(invalid("--remote and --ssh-config require --ssh"));
+    if let Some(ssh) = ssh {
+        request["client"] = client_identity(ssh.client);
     }
     let mode = Mode::for_request(&request);
     let size = if mode == Mode::Attach && io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -73,21 +95,20 @@ pub fn call(
     if bytes.len() > MAX_REQUEST {
         return Err(invalid("request exceeds 65536 bytes"));
     }
-    let enroll = request["op"] == "pair.submit";
-    let identity = device_path
-        .map(|path| Identity::open(path.as_ref(), service, enroll))
-        .transpose()?;
-    let auth = identity.as_ref().map(|key| (service, key));
-    let response = if let Some(host) = ssh {
-        let mut child =
-            ssh_command(host, remote.unwrap_or(DEFAULT_REMOTE), service, config)?.spawn()?;
+    if let Some(ssh) = ssh {
+        let mut child = ssh_command(
+            ssh.host,
+            ssh.remote.unwrap_or(DEFAULT_REMOTE),
+            service,
+            ssh.config,
+        )?
+        .spawn()?;
         let result = exchange(
             child.stdout.take().unwrap(),
             child.stdin.take().unwrap(),
             &bytes,
             mode,
             size,
-            auth,
         );
         if result.is_err() {
             let _ = child.kill();
@@ -98,7 +119,7 @@ pub fn call(
         if !status.success() {
             return Err(io::Error::other(format!("SSH exited with {status}")));
         }
-        value
+        Ok(value)
     } else {
         let pipe = ipc::connect(service).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -109,26 +130,8 @@ pub fn call(
                 error
             }
         })?;
-        exchange(pipe.try_clone()?, pipe, &bytes, mode, size, auth)?
-    };
-    if let Some(key) = identity {
-        key.persist()?;
+        exchange(pipe.try_clone()?, pipe, &bytes, mode, size)
     }
-    Ok(response)
-}
-
-fn device_challenge(frame: &[u8]) -> io::Result<&[u8; 32]> {
-    // A v1 JSON denial can be exactly 32 bytes, just like a nonce. Don't
-    // sign the error and then report the resulting EOF as a transport fault.
-    if frame.first() == Some(&b'{')
-        && let Ok(reply) = serde_json::from_slice::<Value>(frame)
-        && let Some(error) = reply["error"].as_str()
-    {
-        return Err(io::Error::other(error.replace(char::is_control, " ")));
-    }
-    frame
-        .try_into()
-        .map_err(|_| invalid("device handshake rejected; check --allow-ssh"))
 }
 
 // Only an explicit service response, never a disconnected transport, signals
@@ -144,34 +147,8 @@ impl std::fmt::Display for SessionExited {
 
 impl std::error::Error for SessionExited {}
 
-fn begin(
-    mut reader: impl Read,
-    mut writer: impl Write,
-    request: &[u8],
-    auth: Option<(&str, &Identity)>,
-) -> io::Result<Value> {
-    let mut public_key = None;
-    if let Some((service, key)) = auth {
-        write_frame(&mut writer, device::HELLO)?;
-        let mut nonce = read_frame(&mut reader, MAX_REPLY)?;
-        if let Some(bytes) = nonce.strip_prefix(device::WAKE) {
-            let challenge = bytes
-                .try_into()
-                .map_err(|_| invalid("invalid launch challenge"))?;
-            write_frame(
-                &mut writer,
-                &key.sign(&device::wake_scope(service), challenge, request),
-            )?;
-            nonce = read_frame(&mut reader, MAX_REPLY)?;
-        }
-        let packet = key.sign(service, device_challenge(&nonce)?, request);
-        // Derive the displayed fingerprint from our own signing key, not
-        // from a name or fingerprint asserted by the remote endpoint.
-        public_key = Some(<[u8; 32]>::try_from(&packet[..32]).unwrap());
-        write_frame(&mut writer, &packet)?;
-    } else {
-        write_frame(&mut writer, request)?;
-    }
+fn begin(mut reader: impl Read, mut writer: impl Write, request: &[u8]) -> io::Result<Value> {
+    write_frame(&mut writer, request)?;
     let mut response: Value = serde_json::from_slice(&read_frame(&mut reader, MAX_REPLY)?)?;
     if let Some(message) = response["error"].as_str() {
         let message = message.replace(char::is_control, " ");
@@ -189,11 +166,6 @@ fn begin(
             "invalid service reply",
         ));
     };
-    if result.get("pending").is_some()
-        && let Some(public) = public_key
-    {
-        result["fingerprint"] = json!(device::fingerprint(&public));
-    }
     Ok(result.take())
 }
 
@@ -203,9 +175,8 @@ fn exchange(
     request: &[u8],
     mode: Mode,
     size: Option<Size>,
-    auth: Option<(&str, &Identity)>,
 ) -> io::Result<Value> {
-    let result = begin(&mut reader, &mut writer, request, auth)?;
+    let result = begin(&mut reader, &mut writer, request)?;
     if mode == Mode::Subscription {
         let mut output = io::stdout().lock();
         loop {
@@ -309,7 +280,6 @@ fn ssh_command(
         "-x",
         "-e",
         "none",
-        "-oBatchMode=yes",
         "-oStrictHostKeyChecking=yes",
         "-oClearAllForwardings=yes",
         "-oTunnel=no",
@@ -318,6 +288,11 @@ fn ssh_command(
         "-oServerAliveInterval=15",
         "-oServerAliveCountMax=3",
     ]);
+    // OpenSSH prompts on the controlling terminal, never on the RPC pipes.
+    // Keep unattended invocations non-interactive even with an askpass helper.
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        ssh.arg("-oBatchMode=yes");
+    }
     if let Some(config) = config {
         ssh.args(["-F", config]);
     }
@@ -333,24 +308,41 @@ fn ssh_command(
     Ok(ssh)
 }
 
-fn upstream(service: &str, out: &mut impl Write) -> io::Result<ipc::Stream> {
-    use crate::devices::{self, Devices};
-    match crate::connect_bridge(service) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound && account::on_demand(service)? => {}
+fn connect_or_wake<T>(
+    mut connect: impl FnMut() -> io::Result<T>,
+    launch: impl FnOnce() -> io::Result<()>,
+) -> io::Result<T> {
+    match connect() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => launch()?,
         result => return result,
     }
+    // Another bridge's manager may have won the lease. Wait for the verified
+    // endpoint, never a particular PID, and never retry a rejected handshake.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match connect() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
 
-    // Don't let a HELLO or even a valid but out-of-scope device boot
-    // a persistent process. The manager independently checks a fresh proof.
-    let challenge = devices::random::<32>()?;
-    write_frame(out, &[device::WAKE, &challenge].concat())?;
-    let packet = read_frame(&mut io::stdin(), MAX_REQUEST + device::HEADER)?;
-    let (public, request) = device::verify(&device::wake_scope(service), &challenge, &packet)?;
-    let grants = Devices::load(&account::directory(service)?)?;
-    grants
-        .grant(&public)?
-        .authorize(&serde_json::from_slice(request)?)?;
-    crate::wake(service)
+fn bridge_request<W: Write>(
+    input: &mut impl Read,
+    connect: impl FnOnce() -> io::Result<W>,
+) -> io::Result<(W, Mode)> {
+    let frame = read_frame(input, MAX_REQUEST)?;
+    let request: Value = serde_json::from_slice(&frame)?;
+    crate::check_ssh_request(&request)?;
+    let mode = Mode::for_request(&request);
+    // Validate before any cold start. Once connected, never retry a write:
+    // the manager may already have acted even if the reply is lost.
+    let mut pipe = connect()?;
+    write_frame(&mut pipe, SSH_HELLO)?;
+    write_frame(&mut pipe, &frame)?;
+    Ok((pipe, mode))
 }
 
 /// The SSH bridge never forwards a local-owner request, even on loopback.
@@ -359,33 +351,22 @@ pub fn bridge(service: &str) -> io::Result<()> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err(invalid("bridge requires binary stdin and stdout (ssh -T)"));
     }
-    if read_frame(&mut io::stdin(), MAX_REQUEST)? != device::HELLO {
-        return Err(invalid("expected a device handshake"));
-    }
     let mut out = io::stdout();
-    let upstream = (|| -> io::Result<_> {
-        let mut pipe = upstream(service, &mut out)?;
-        write_frame(&mut pipe, device::HELLO)?;
-        let challenge = read_frame(&mut pipe, MAX_REPLY)?;
-        write_frame(&mut out, device_challenge(&challenge)?)?;
-        let packet = read_frame(&mut io::stdin(), MAX_REQUEST + device::HEADER)?;
-        let request = packet
-            .get(device::HEADER..)
-            .ok_or_else(|| invalid("invalid proof"))?;
-        let mode = Mode::for_request(&serde_json::from_slice(request)?);
-        write_frame(&mut pipe, &packet)?;
+    let connect = || {
+        connect_or_wake(
+            || platform::connect_bridge(service),
+            || platform::launch_on_demand(service),
+        )
+    };
+    let result = bridge_request(&mut io::stdin(), connect).and_then(|(mut pipe, mode)| {
         let response = read_frame(&mut pipe, MAX_REPLY)?;
         Ok((pipe, response, mode))
-    })();
-    let (mut pipe, response, mode) = match upstream {
-        Ok(pair) => pair,
+    });
+    let (mut pipe, response, mode) = match result {
+        Ok(reply) => reply,
         Err(error) => {
-            return write_frame(
-                &mut out,
-                &serde_json::to_vec(
-                    &json!({"stage":"device-handshake","error": error.to_string()}),
-                )?,
-            );
+            let reply = json!({"error":error.to_string()});
+            return write_frame(&mut out, &serde_json::to_vec(&reply)?);
         }
     };
     write_frame(&mut out, &response)?;
@@ -402,7 +383,7 @@ pub fn bridge(service: &str) -> io::Result<()> {
     }
 }
 
-// Read only the service side. SSH stdin has no meaning after the proof, not
+// Read only the service side. SSH stdin has no meaning after a subscription, not
 // even an empty detach or resize frame. EOF between frames is a clean close.
 fn forward_frames(input: impl Read, out: &mut impl Write) -> io::Result<()> {
     let mut reader = io::BufReader::new(input);
@@ -531,7 +512,7 @@ mod tests {
         let error = |response: &[u8]| {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, response).unwrap();
-            begin(&bytes[..], io::sink(), b"{}", None).unwrap_err()
+            begin(&bytes[..], io::sink(), b"{}").unwrap_err()
         };
         let exited = br#"{"error":"session 'work' has exited","code":"session_exited"}"#;
         let cli = crate::Cli::try_parse_from(["reconsole", "attach", "work"]).unwrap();
@@ -554,31 +535,95 @@ mod tests {
             "D:/reconsole.exe",
             "--ssh-config",
             "my config",
-            "--device",
-            "phone.key",
+            "--client",
+            "Laptop_1",
             "detach",
             "work",
         ])
         .unwrap();
         let hint = crate::display::request_error(&cli, error(exited)).to_string();
-        assert!(hint.contains("Nothing to detach") && hint.contains("manage"));
+        assert!(hint.contains("Nothing to detach"));
         assert!(
             hint.contains(
-                r#"reconsole --service dev --ssh me@host --remote D:/reconsole.exe --ssh-config "my config" --device phone.key start work"#
+                r#"reconsole --service dev --ssh me@host --remote D:/reconsole.exe --ssh-config "my config" --client Laptop_1 start work"#
             )
         );
     }
 
     #[test]
-    fn denial_the_size_of_a_nonce_is_not_signed() {
-        let denied = br#"{"error":"device access denied"}"#;
-        assert_eq!(
-            device_challenge(denied).unwrap_err().to_string(),
-            "device access denied"
+    fn only_a_missing_endpoint_can_trigger_a_cold_start() {
+        use io::ErrorKind::*;
+        for kind in [ConnectionRefused, PermissionDenied, TimedOut, UnexpectedEof] {
+            let result = connect_or_wake::<()>(|| Err(kind.into()), || panic!("unexpected wake"));
+            assert_eq!(result.unwrap_err().kind(), kind);
+
+            let mut attempts = [NotFound, kind].into_iter();
+            let result = connect_or_wake::<()>(|| Err(attempts.next().unwrap().into()), || Ok(()));
+            assert_eq!(result.unwrap_err().kind(), kind);
+        }
+        let mut attempts = [Err(NotFound.into()), Ok(42)].into_iter();
+        let mut launched = false;
+        let connected = connect_or_wake(
+            || attempts.next().unwrap(),
+            || {
+                launched = true;
+                Ok(())
+            },
         );
-        let mut nonce = [0xff; 32];
-        nonce[0] = b'{';
-        assert_eq!(device_challenge(&nonce).unwrap(), &nonce);
+        assert!(launched);
+        assert_eq!(connected.unwrap(), 42);
+        assert_eq!(
+            connect_or_wake(|| Ok(7), || panic!("already running")).unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn invalid_ssh_request_cannot_wake_the_manager() {
+        for frame in [
+            &br#"{"op":"stop"}"#[..],
+            br#"{"op":"stop","client":{"name":"x","app":"test","platform":"linux"}}"#,
+            br#"{"op":"status","client":{"name":"x","app":"test","platform":"linux"}}"#,
+            br#"{"op":"clients","client":{"name":"x","app":"test","platform":"linux"}}"#,
+            br#"{"client":{"name":"x","app":"test","platform":"linux"}}"#,
+            br#"{"op":"list","client":{"name":"x","app":"test"}}"#,
+            br#"{"op":"attach","client":{"name":"x.y","app":"test","platform":"linux"}}"#,
+            SSH_HELLO,
+        ] {
+            let mut input = Vec::new();
+            write_frame(&mut input, frame).unwrap();
+            assert!(
+                bridge_request::<Vec<u8>>(&mut &input[..], || panic!("unexpected wake")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_marks_one_exact_request_and_leaves_stream_input_unread() {
+        for (op, mode) in [
+            ("list", Mode::Call),
+            ("ssh.install_key", Mode::Call),
+            ("watch", Mode::Subscription),
+            ("profile.run", Mode::Attach),
+        ] {
+            let client = client_identity(Some("Laptop_1"));
+            let frame = format!(r#"{{ "op":"{op}", "client":{client} }}"#);
+            let mut input = Vec::new();
+            write_frame(&mut input, frame.as_bytes()).unwrap();
+            let trailing = b"\0\xff\x1d";
+            write_frame(&mut input, trailing).unwrap();
+            let mut input = &input[..];
+            let (output, actual) = bridge_request(&mut input, || Ok(Vec::new())).unwrap();
+            assert!(mode == actual);
+            let mut output = &output[..];
+            assert_eq!(read_frame(&mut output, MAX_REQUEST).unwrap(), SSH_HELLO);
+            assert_eq!(
+                read_frame(&mut output, MAX_REQUEST).unwrap(),
+                frame.as_bytes()
+            );
+            assert!(output.is_empty());
+            assert_eq!(read_frame(&mut input, MAX_REQUEST).unwrap(), trailing);
+        }
     }
 
     #[test]
@@ -628,6 +673,8 @@ mod tests {
         ] {
             let ssh = ssh_command("me@host", path, "dev", Some("my config")).unwrap();
             let args: Vec<_> = ssh.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert!(args.contains(&"-T"));
+            assert!(args.contains(&"-oStrictHostKeyChecking=yes"));
             assert!(args.ends_with(&[
                 "-F",
                 "my config",

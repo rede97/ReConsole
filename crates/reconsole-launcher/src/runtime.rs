@@ -18,15 +18,13 @@ impl<'a> Runtime<'a> {
         Ok(Self { exe, name })
     }
 
-    fn call(&self, action: &str, allow_ssh: bool) -> io::Result<Value> {
-        let mut cmd = Command::new(&self.exe);
-        cmd.args(["--service", self.name, "service", action])
+    fn call(&self, action: &str) -> io::Result<Value> {
+        let output = Command::new(&self.exe)
+            .args(["--service", self.name, "--json", "service", action])
             .current_dir(self.exe.parent().unwrap())
-            .stdin(Stdio::null());
-        if allow_ssh {
-            cmd.arg("--allow-ssh");
-        }
-        let output = cmd.creation_flags(CREATE_NO_WINDOW).output()?;
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "service {action} failed ({}): {}",
@@ -38,7 +36,7 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn status(&self) -> io::Result<Value> {
-        let info = self.call("status", false)?;
+        let info = self.call("status")?;
         if info["service"] != self.name || !info["running"].is_boolean() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -50,13 +48,13 @@ impl<'a> Runtime<'a> {
 
     pub fn stop(&self) -> io::Result<()> {
         if self.status()?["running"] == true {
-            self.call("stop", false)?;
+            self.call("stop")?;
         }
         Ok(())
     }
 
     // `service start` waits for the detached manager's readiness, not its exit.
-    pub fn start(&self, allow_ssh: bool) -> io::Result<()> {
-        self.call("start", allow_ssh).map(drop)
+    pub fn start(&self) -> io::Result<()> {
+        self.call("start").map(drop)
     }
 }

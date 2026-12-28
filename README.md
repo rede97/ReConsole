@@ -45,7 +45,14 @@ Choose a build for your architecture from [Releases](https://github.com/rede97/R
 
 ### Linux
 
-For the single-file build, rename `reconsole-linux-x64-single` or `reconsole-linux-arm64-single` to `reconsole`, run `chmod +x reconsole`, then use `./reconsole` or put it on your `PATH`. For the full package, extract it and run `./install.sh` **without sudo**. Linux resumes the live byte stream, not output missed while detached.
+Install the single-file build for your account **without sudo**. [Review the script](packaging/linux/install-single.sh) before running it.
+
+```bash
+curl -fL https://raw.githubusercontent.com/rede97/ReConsole/main/packaging/linux/install-single.sh -o install-single.sh
+bash install-single.sh
+```
+
+The installer checks `SHA256SUMS`, installs `~/.local/bin/reconsole` and updates your shell path. Reconnect to pick it up. For the full package, extract the archive and run `./install.sh`. Linux restores terminal input modes and asks full-screen applications to redraw on reattachment. It does not replay output missed while detached. [Deployment prompt for an agent](docs/deploy-agent.md)
 
 ### Windows
 
@@ -53,17 +60,14 @@ Setup adds the installation folder to your user `PATH`. The portable ZIP leaves 
 
 ## Work across machines
 
-ReConsole uses your existing OpenSSH login and a separately approved device key. It does not open a new network port.
-
-1. **Host:** enable SSH access for the manager (`reconsole service start --allow-ssh` for a stopped, manually managed instance). Run `reconsole pair`.
-2. **Client:** run `reconsole --ssh user@host --device laptop.rckey pair request laptop` and paste the one-time key at the prompt.
-3. **Host:** run `reconsole devices`, compare the fingerprints, then run `reconsole devices approve laptop FINGERPRINT` within 10 minutes. Approval allows the device to manage **all sessions** in that service and run programs as your account.
-
-Now connect from the client:
+ReConsole uses the authenticated SSH account, without a network listener or a second login. A remote request starts the manager when needed. Anyone with SSH access to that account can manage **all its sessions** and start programs as that user. Make sure `reconsole` is on the host’s non-interactive SSH `PATH`.
 
 ```sh
-reconsole --ssh user@host --device laptop.rckey attach work
+# Client: verify the SSH host key first
+reconsole --ssh user@host --client laptop ps
+reconsole --ssh user@host --client laptop attach work
 ```
+Run `reconsole clients` on the host to see active connections. Client names are labels, not credentials. [SSH access and public keys](https://github.com/rede97/ReConsole/tree/main/crates/reconsole-service#ssh)
 
 Use `--remote reconsole` for a Linux host or `--remote reconsole.exe` for Windows if the client's default differs. Each account can run one manager per service name. Use `--service NAME` on both sides to select a separate workspace.
 

@@ -1,7 +1,7 @@
 //! Local Windows named pipes and kernel-verified peer identities.
 //!
 //! A service connection is not proof of local ownership. Check the flag
-//! returned by [`Listener::accept`] before accepting an unsigned operation.
+//! returned by [`Listener::accept`] before accepting an owner-only operation.
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -183,7 +183,7 @@ enum Peer {
     Host,
     HostClient,
     Service,
-    Client { allow_ssh: bool },
+    Client,
 }
 
 struct Endpoint {
@@ -358,7 +358,7 @@ impl Identity {
     }
 
     pub(super) fn host_pipe(&self, name: &CStr, capacity: u32) -> io::Result<Stream> {
-        Security::new(&self.token, false)?.create(name, capacity)
+        Security::new(&self.token, TokenLogonSid)?.create(name, capacity)
     }
 
     pub(super) fn host_client(
@@ -436,10 +436,7 @@ impl Identity {
                 return Ok((process, local));
             }
             Peer::Service => require_service_token(&theirs)?,
-            Peer::Client { allow_ssh: false } => {
-                require(local, "different Windows logon or integrity level")?
-            }
-            Peer::Client { allow_ssh: true } => require(
+            Peer::Client => require(
                 integrity(&theirs)? >= MEDIUM,
                 "reconsole client must have at least medium integrity",
             )?,
@@ -467,8 +464,8 @@ impl Drop for Security {
 }
 
 impl Security {
-    fn new(token: &OwnedHandle, allow_ssh: bool) -> io::Result<Self> {
-        let sid = sid_text(token, if allow_ssh { TokenUser } else { TokenLogonSid })?;
+    fn new(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Self> {
+        let sid = sid_text(token, class)?;
         // OWNER RIGHTS limits the implicit owner grant to READ_CONTROL, not
         // WRITE_DAC. Neither ACE grants permission to create a pipe instance.
         Self::from_sddl(format!("D:P(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;{sid})"))
@@ -824,22 +821,19 @@ pub struct Listener {
     endpoint: Endpoint,
     security: Security,
     rendezvous: Stream,
-    allow_ssh: bool,
 }
 
 impl Listener {
-    /// Bind a service for a non-elevated user. `allow_ssh` admits other logons
-    /// of that account for device authentication, never remote pipe clients.
-    pub fn new(service: &str, allow_ssh: bool) -> io::Result<Self> {
+    /// Bind for all local logons of a non-elevated user, never remote pipe clients.
+    pub fn new(service: &str) -> io::Result<Self> {
         let endpoint = Endpoint::current(service)?;
         require_service_token(&endpoint.identity.token)?;
-        let security = Security::new(&endpoint.identity.token, allow_ssh)?;
+        let security = Security::new(&endpoint.identity.token, TokenUser)?;
         let rendezvous = security.create(&endpoint.name, 4096)?;
         Ok(Self {
             endpoint,
             security,
             rendezvous,
-            allow_ssh,
         })
     }
 
@@ -853,12 +847,7 @@ impl Listener {
     fn handoff(&mut self, wait_ms: u32) -> io::Result<(Stream, bool)> {
         self.rendezvous.listen(wait_ms)?;
         let pid = self.rendezvous.client_pid()?;
-        let (_peer, local) = self.endpoint.identity.verify(
-            pid,
-            Peer::Client {
-                allow_ssh: self.allow_ssh,
-            },
-        )?;
+        let (_peer, local) = self.endpoint.identity.verify(pid, Peer::Client)?;
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
         let stream = self.security.create(&data_name(id)?, 65536)?;

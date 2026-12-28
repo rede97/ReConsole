@@ -10,9 +10,9 @@
 | --- | --- | --- |
 | 在编辑器中创建、分离和接回会话 | [reconsole](reconsole/README.md) | [`Runtime`、`Session`](reconsole/src/lib.rs) · [注册与重建](reconsole/src/registry.rs) · [终端视图](reconsole/src/view.rs) |
 | 对接本机终端宿主，处理 VT、历史和快照 | [reconsole-tty](reconsole-tty/README.md) | [`SessionBackend`、`Terminal`](reconsole-tty/src/lib.rs) · [控制消息](reconsole-tty/src/control.rs) · [输出解码](reconsole-tty/src/output.rs) |
-| 开发服务客户端，订阅会话列表和状态变化 | [reconsole-protocol](reconsole-protocol/README.md) | [服务帧](reconsole-protocol/src/lib.rs) · [设备签名](reconsole-protocol/src/device.rs) · [状态合并](reconsole-protocol/src/watch.rs) |
+| 开发服务客户端，订阅会话列表和状态变化 | [reconsole-protocol](reconsole-protocol/README.md) | [服务帧](reconsole-protocol/src/lib.rs) · [状态合并](reconsole-protocol/src/watch.rs) |
 | 处理 Windows 身份、命名管道与受保护的凭据 | [reconsole-platform-windows](reconsole-platform-windows/README.md) | [本机 IPC](reconsole-platform-windows/src/ipc.rs) · [宿主通道](reconsole-platform-windows/src/host.rs) · [凭据](reconsole-platform-windows/src/credential.rs) |
-| 修改 Windows / Linux CLI、服务、SSH 桥接或设备授权 | [reconsole-service](reconsole-service/README.md) → `reconsole.exe` / `reconsole` | [命令行](reconsole-service/src/cli.rs) · [客户端](reconsole-service/src/client.rs) · [请求分发](reconsole-service/src/server/dispatch.rs) |
+| 修改 Windows / Linux CLI、服务、SSH 桥接或公钥安装 | [reconsole-service](reconsole-service/README.md) → `reconsole.exe` / `reconsole` | [命令行](reconsole-service/src/cli.rs) · [客户端](reconsole-service/src/client.rs) · [请求分发](reconsole-service/src/server/dispatch.rs) |
 | 修改 Windows 登录启动和 SSH 冷启动设置 | [reconsole-launcher](reconsole-launcher/README.md) → `luncher.exe` | [命令入口](reconsole-launcher/src/main.rs) · [启动项](reconsole-launcher/src/startup.rs) · [无窗口启动](reconsole-launcher/src/runtime.rs) |
 
 ## 从 crates.io 使用
@@ -41,12 +41,11 @@ flowchart TD
     SDK --> TTY[reconsole-tty]
     SDK -. Windows .-> Win
     Win --> TTY
-    Win -. service 功能 .-> Protocol
 ```
 
 - **只嵌入 SDK**：`reconsole` 在 Windows 上使用平台库，在 Linux 和 macOS 上启用 `reconsole-tty` 的 `unix` 功能。它不依赖管理服务或启动器。
-- **两套协议各有用途**：`reconsole-protocol` 连接客户端与管理服务；`reconsole-tty` 连接 SDK 与单会话宿主。两个协议包彼此独立。设备授权不能代替宿主身份校验。
-- **按需启用 Windows 设备支持**：`reconsole-platform-windows` 只在 `service` 功能开启时依赖 `reconsole-protocol`。启动器直接用协议库校验实例名，不负责处理设备请求。
+- **两套协议各有用途**：`reconsole-protocol` 连接客户端与管理服务；`reconsole-tty` 连接 SDK 与单会话宿主。两个协议包彼此独立。SSH 认证不能代替宿主身份校验。
+- **SSH 客户端身份**：通过已认证的桥接上报名称、应用和平台。身份标签只用于展示；服务端检查操作系统账户及桥接请求标记。
 
 ## 运行时还需要什么
 

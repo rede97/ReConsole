@@ -1,9 +1,8 @@
 //! Desktop registration is per user. Windows owns the Task Manager toggle;
 //! never edit Explorer's private StartupApproved values or rewrite Run at logon.
 use reconsole_platform_windows::ipc;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::Path;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
 use winreg::types::ToRegValue;
@@ -15,7 +14,6 @@ const OWNERS: &str = r"Software\ReConsole\Startup";
 pub struct Startup {
     name: String,
     command: String,
-    config: PathBuf,
 }
 
 #[derive(PartialEq, Eq)]
@@ -27,7 +25,6 @@ enum Entry {
 
 pub struct Registration {
     pub enabled: bool,
-    pub allow_ssh: bool,
 }
 
 fn command_line(launcher: &Path, service: &str) -> io::Result<String> {
@@ -50,8 +47,7 @@ impl Startup {
         if !reconsole_protocol::valid_name(service) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (_, profile) = ipc::service_user()?;
-        let dir = profile.join(".reconsole");
+        ipc::service_user()?;
         let name = if service == "default" {
             "ReConsole".to_owned()
         } else {
@@ -60,53 +56,11 @@ impl Startup {
         Ok(Self {
             name,
             command: command_line(&std::env::current_exe()?, service)?,
-            config: dir.join(format!("service-{service}.json")),
         })
     }
 
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    pub fn config_path(&self) -> &Path {
-        &self.config
-    }
-
-    fn read_config(&self) -> io::Result<bool> {
-        let value: serde_json::Value = serde_json::from_reader(File::open(&self.config)?)?;
-        value["allow_ssh"].as_bool().ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("expected boolean allow_ssh in {}", self.config.display()),
-            )
-        })
-    }
-
-    fn save_config(&self, allow_ssh: bool) -> io::Result<()> {
-        fs::create_dir_all(self.config.parent().unwrap())?;
-        let mut config = match File::open(&self.config) {
-            Ok(file) => {
-                serde_json::from_reader::<_, serde_json::Map<String, serde_json::Value>>(file)?
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => serde_json::Map::new(),
-            Err(e) => return Err(e),
-        };
-        config.insert("allow_ssh".into(), allow_ssh.into());
-        let temp = self
-            .config
-            .with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = File::create_new(&temp)?;
-        let result = (|| {
-            serde_json::to_writer_pretty(&mut file, &config)?;
-            writeln!(file)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, &self.config)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
     }
 
     // Compare the complete REG_SZ, including executable and arguments. Never
@@ -159,16 +113,14 @@ impl Startup {
         }
         Ok(Some(Registration {
             enabled: self.entry(RUN)? == Entry::Current,
-            allow_ssh: self.read_config()?,
         }))
     }
 
-    pub fn install(&self, allow_ssh: bool, enabled: bool) -> io::Result<()> {
+    pub fn install(&self, enabled: bool) -> io::Result<()> {
         let owner = self.entry(OWNERS)?;
         let run = self.entry(RUN)?;
         // An old installation with no Run value had explicitly opted out.
         let enabled = enabled && !(owner == Entry::Legacy && run == Entry::Missing);
-        self.save_config(allow_ssh)?;
         self.set(OWNERS, true)?;
         if let Err(err) = self.set(RUN, enabled) {
             if owner == Entry::Missing {
@@ -185,9 +137,6 @@ impl Startup {
                 ErrorKind::NotFound,
                 "service is not installed",
             ));
-        }
-        if enabled {
-            self.read_config()?;
         }
         self.entry(RUN)?;
         self.set(OWNERS, true)?;
@@ -206,6 +155,7 @@ impl Startup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn sign_in_command_quotes_paths_and_honors_windows_utf16_limit() {

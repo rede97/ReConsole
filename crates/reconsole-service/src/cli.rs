@@ -15,9 +15,10 @@ const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole 
 const QUICK_START: &str = "Quick start:\n  reconsole service start\n  reconsole run -it -- /bin/sh\n  reconsole ps\n  reconsole recent\n\nPress Ctrl+] to detach, then use 'reconsole attach NAME' with the name from ps. Try 'reconsole help <command>'.";
 #[cfg(windows)]
 const SERVICE_HELP: &str =
-    "Use luncher.exe to configure Windows sign-in or SSH cold starts. It exits after startup.";
+    "Use luncher.exe to configure Windows sign-in. SSH requests start the manager automatically.";
 #[cfg(target_os = "linux")]
-const SERVICE_HELP: &str = "Use ssh-enable after pairing to allow an authorized SSH request to start a systemd user service.";
+const SERVICE_HELP: &str =
+    "SSH requests start the manager automatically for the logged-in account.";
 
 #[derive(Parser)]
 #[command(name = "reconsole", version, styles = STYLES,
@@ -35,13 +36,13 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME", value_parser = name, help_heading = "Connection")]
     service: Option<String>,
 
-    /// Connect via OpenSSH using a paired device
+    /// Connect as the remote account via OpenSSH
     #[arg(long, global = true, value_name = "USER@HOST", value_parser = NonEmptyStringValueParser::new(), help_heading = "Connection")]
     pub ssh: Option<String>,
 
-    /// Device key file (created by 'pair request')
-    #[arg(long, global = true, value_name = "FILE", value_parser = NonEmptyStringValueParser::new(), help_heading = "Connection")]
-    pub device: Option<String>,
+    /// Identify this SSH client (defaults to short hostname; not a credential)
+    #[arg(long, global = true, value_name = "NAME", value_parser = identifier, help_heading = "Connection")]
+    pub client: Option<String>,
 
     /// Remote reconsole or reconsole.exe executable (name or absolute path)
     #[arg(long, global = true, value_name = "EXE", value_parser = NonEmptyStringValueParser::new(), help_heading = "Connection")]
@@ -56,7 +57,7 @@ pub struct Cli {
 pub enum Command {
     /// Create a session in the background (-d) or attach immediately (-it)
     #[command(
-        after_help = "Examples:\n  reconsole run -it -w D:/projects -- cmd.exe /d /q\n  reconsole run -d --name agent -w /home/me/projects -- /bin/sh\n\nWithout --name, each run gets a new name and its registration is removed after exit. Paired devices need unrestricted manage access for this mode.\nEverything after -- goes to the program. Even with --no-recent, session metadata includes arguments; do not put secrets there."
+        after_help = "Examples:\n  reconsole run -it -w D:/projects -- cmd.exe /d /q\n  reconsole run -d --name agent -w /home/me/projects -- /bin/sh\n\nWithout --name, each run gets a new name and its registration is removed after exit.\nEverything after -- goes to the program. Even with --no-recent, session metadata includes arguments; do not put secrets there."
     )]
     Run {
         #[command(flatten)]
@@ -79,7 +80,7 @@ pub enum Command {
     },
     /// Manage and launch shared shell and serial templates on the service
     #[command(
-        after_help = "Examples:\n  reconsole profile add Work -- cmd.exe /d /q\n  reconsole profile run -it Work -w D:/projects\n  reconsole profile add Board --serial --baud 115200 --mode term\n  reconsole profile run -d Board --port COM5\n\nOnly the owner and unrestricted manage devices can use profiles. Never include secrets in commands."
+        after_help = "Examples:\n  reconsole profile add Work -- cmd.exe /d /q\n  reconsole profile run -it Work -w D:/projects\n  reconsole profile add Board --serial --baud 115200 --mode term\n  reconsole profile run -d Board --port COM5\n\nNever include secrets in commands."
     )]
     Profile {
         #[command(subcommand)]
@@ -87,7 +88,7 @@ pub enum Command {
     },
     /// List, replay or remove recent launches on the service
     #[command(
-        after_help = "Use 'reconsole recent' to find an ID, then 'reconsole recent run -it ID' to launch a new session. Removing entries never stops sessions. Paired devices need unrestricted manage access."
+        after_help = "Use 'reconsole recent' to find an ID, then 'reconsole recent run -it ID' to launch a new session. Removing entries never stops sessions."
     )]
     Recent {
         #[command(subcommand)]
@@ -97,7 +98,7 @@ pub enum Command {
     #[command(
         name = "start",
         visible_alias = "restart",
-        after_help = "Never stops a running program. Use 'run' to create a new session, or 'open' to restart and attach. Paired devices need manage access."
+        after_help = "Never stops a running program. Use 'run' to create a new session, or 'open' to restart and attach."
     )]
     Restart(Session),
     /// List running sessions, or all registrations with -a
@@ -115,7 +116,7 @@ pub enum Command {
     Attach(Session),
     /// Attach to a running session or restart an exited one and attach
     #[command(
-        after_help = "Uses the saved launch settings. Ctrl+] detaches without stopping the program. Paired devices need manage access, even for a running session; use 'attach' with control access."
+        after_help = "Uses the saved launch settings. Ctrl+] detaches without stopping the program."
     )]
     Open(Session),
     /// Show the program, host and recent activity
@@ -145,10 +146,7 @@ pub enum Command {
     #[command(visible_alias = "rm")]
     Forget(Session),
     /// Browse server directories without opening a terminal
-    #[command(
-        subcommand,
-        after_help = "Use an absolute server path. Paired devices need unrestricted manage access."
-    )]
+    #[command(subcommand, after_help = "Use an absolute server path.")]
     Fs(FsAction),
     #[cfg(windows)]
     /// Work directly with a local Windows host, without a service or registry
@@ -160,22 +158,11 @@ pub enum Command {
     /// Start, stop or inspect the local session manager
     #[command(subcommand, after_help = SERVICE_HELP)]
     Service(Service),
-    /// Pair a device to manage all current and future sessions
-    #[command(
-        after_help = "On the host:    reconsole pair\nOn the device:  reconsole --ssh user@host --device phone.rckey pair request phone\nOn the host:    reconsole devices approve phone FINGERPRINT\n\nShare the one-time key privately. Verify the device fingerprint and approve within 10 minutes."
-    )]
-    Pair {
-        /// Issue an eight-digit code instead of a long key and QR code
-        #[arg(long)]
-        digits: bool,
-        #[command(subcommand)]
-        action: Option<PairAction>,
-    },
-    /// List, approve or revoke paired devices
-    Devices {
-        #[command(subcommand)]
-        action: Option<DeviceAction>,
-    },
+    /// List active SSH connections by self-reported client identity (local only)
+    Clients,
+    /// Install your public key for future SSH logins to this account
+    #[command(subcommand)]
+    SshKey(SshKeyAction),
     #[command(hide = true)]
     Bridge {
         #[arg(value_parser = name)]
@@ -251,7 +238,7 @@ pub struct Session {
 
 #[derive(Args)]
 pub struct Scope {
-    /// Watch one session (required for scoped devices)
+    /// Watch only this session
     #[arg(value_parser = name)]
     pub name: Option<String>,
 }
@@ -259,57 +246,27 @@ pub struct Scope {
 #[derive(Subcommand)]
 pub enum Service {
     /// Start in the background
-    Start(Access),
+    Start,
     /// Run in the foreground
-    Run(Access),
+    Run,
     #[command(hide = true)]
     OnDemand,
-    #[cfg(target_os = "linux")]
-    /// Allow paired devices to start this manager through SSH
-    SshEnable,
-    #[cfg(target_os = "linux")]
-    /// Disable future SSH cold starts without stopping live sessions
-    SshDisable,
-    #[cfg(target_os = "linux")]
-    /// Show the SSH cold-start policy for this installation
-    SshStatus,
-    /// Show whether the manager is running and accepts SSH devices
+    /// Show whether the manager is running
     Status,
     /// Stop the manager, leaving hosted programs alive
     Stop,
 }
 
-#[derive(Args)]
-pub struct Access {
-    /// Allow paired devices to connect over SSH as the same Windows user
-    #[arg(long)]
-    pub allow_ssh: bool,
-}
-
 #[derive(Subcommand)]
-pub enum PairAction {
-    /// Invalidate the current invitation
-    Cancel,
-    /// Read an invitation from stdin and create a new device key file
-    Request {
-        #[arg(value_parser = name)]
-        name: String,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum DeviceAction {
-    /// Approve all-session access after checking the requesting device's fingerprint
-    Approve {
-        #[arg(value_parser = name)]
-        name: String,
-        #[arg(value_parser = fingerprint)]
-        fingerprint: String,
-    },
-    /// Disconnect and revoke a device without stopping its sessions
-    Revoke {
-        #[arg(value_parser = name)]
-        name: String,
+pub enum SshKeyAction {
+    /// Add your local OpenSSH public key to the account selected by --ssh
+    #[command(
+        after_help = "Example: reconsole --ssh user@host ssh-key install id_ed25519.pub\n\nUse only your own public key. This grants future SSH access to the account, not just ReConsole. Never supply a private key."
+    )]
+    Install {
+        /// One OpenSSH public key (Ed25519, ECDSA P-256 or RSA)
+        #[arg(value_name = "FILE.pub")]
+        file: PathBuf,
     },
 }
 
@@ -324,17 +281,6 @@ fn name(value: &str) -> Result<String, &'static str> {
     let mut name = identifier(value)?;
     name.make_ascii_lowercase();
     Ok(name)
-}
-
-fn fingerprint(value: &str) -> Result<String, &'static str> {
-    if !value.strip_prefix("SHA256:").is_some_and(|s| {
-        s.len() == 43
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
-    }) {
-        return Err("use the SHA256: fingerprint shown by the requesting device");
-    }
-    Ok(value.into())
 }
 
 pub(crate) fn history(value: &str) -> std::io::Result<String> {
@@ -353,7 +299,7 @@ impl Cli {
             ("--ssh", self.ssh.as_deref()),
             ("--remote", self.remote.as_deref()),
             ("--ssh-config", self.ssh_config.as_deref()),
-            ("--device", self.device.as_deref()),
+            ("--client", self.client.as_deref()),
         ]
         .into_iter()
         .filter_map(|(flag, value)| value.map(|v| (flag, v)))
@@ -364,7 +310,7 @@ impl Cli {
         #[cfg(windows)]
         if let Direct(action) = &self.command {
             let error = if self.service.is_some()
-                || self.device.is_some()
+                || self.client.is_some()
                 || self.ssh.is_some()
                 || self.remote.is_some()
                 || self.ssh_config.is_some()
@@ -381,24 +327,17 @@ impl Cli {
         }
         // clap checks `requires` within one command before merging global
         // arguments supplied at different levels of the command tree.
-        let enrolling = matches!(
-            &self.command,
-            Pair {
-                action: Some(PairAction::Request { .. }),
-                ..
+        if self.ssh.is_none() {
+            let message = if matches!(self.command, SshKey(_)) {
+                Some("ssh-key install requires --ssh <USER@HOST>")
+            } else if self.client.is_some() || self.remote.is_some() || self.ssh_config.is_some() {
+                Some("--client, --remote and --ssh-config require --ssh <USER@HOST>")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Err(Self::command().error(ErrorKind::MissingRequiredArgument, message));
             }
-        );
-        if self.device.is_none() && (self.ssh.is_some() || enrolling) {
-            return Err(Self::command().error(
-                ErrorKind::MissingRequiredArgument,
-                "use --device <FILE> for SSH or pairing; 'pair request' creates this file",
-            ));
-        }
-        if self.ssh.is_none() && (self.remote.is_some() || self.ssh_config.is_some()) {
-            return Err(Self::command().error(
-                ErrorKind::MissingRequiredArgument,
-                "--remote and --ssh-config require --ssh <USER@HOST>",
-            ));
         }
         let stream = match &self.command {
             Attach(_) | Open(_) | Bridge { .. } => true,
@@ -421,15 +360,8 @@ impl Cli {
             } if template.vt_conflict() => {
                 "--vt on owns serial input and output; omit --input, --enter and --newline or use --vt off"
             }
-            Service(_) | Bridge { .. } | Devices { .. } if self.device.is_some() => {
-                "this command requires the local owner; omit --device and --ssh"
-            }
-            Pair {
-                digits: true,
-                action: Some(_),
-            } => "--digits is only for creating a pairing code",
-            Pair { .. } if self.device.is_some() && !enrolling => {
-                "only 'pair request' takes --device; create or cancel invitations locally"
+            Service(_) | Bridge { .. } | Clients if self.ssh.is_some() => {
+                "this command requires the local owner; omit --ssh"
             }
             Ps { quiet: true, .. } if self.json => "--quiet prints names only; omit --json",
             _ if self.json && stream => {
@@ -561,13 +493,13 @@ mod tests {
         for args in [
             &["recent"][..],
             &["recent", "list", "--json"],
-            &["--device", "key", "recent", "rm", "--", "-Id"],
+            &["--ssh", "host", "recent", "rm", "--", "-Id"],
             &["--json", "recent", "clear"],
         ] {
             parse(args).unwrap();
         }
         let cli = parse(&[
-            "--ssh", "host", "recent", "run", "-d", "Ab_1", "--device", "key", "--json",
+            "--ssh", "host", "recent", "run", "-d", "Ab_1", "--client", "Dev", "--json",
         ])
         .unwrap();
         assert!(cli.json);
@@ -578,8 +510,7 @@ mod tests {
             } if id == "Ab_1"
         ));
         for args in [
-            &["--ssh", "host", "recent"][..],
-            &["recent", "rm", ""],
+            &["recent", "rm", ""][..],
             &["recent", "rm", "a.b"],
             &["recent", "run", "-d"],
             &["recent", "run", "-d", "id", "--name", "work"],
@@ -597,8 +528,7 @@ mod tests {
             assert!(parse(&[op, "work", "--", "other.exe"]).is_err());
             assert!(parse(&[op, "work", "--cwd", "D:/"]).is_err());
             assert!(parse(&[op, "bad.name"]).is_err());
-            assert!(parse(&["--ssh", "host", op, "work"]).is_err());
-            parse(&["--ssh", "host", "--device", "key", op, "work"]).unwrap();
+            parse(&["--ssh", "host", op, "work"]).unwrap();
         }
         assert!(parse(&["open", "work", "--json"]).is_err());
         let cli = parse(&["--json", "restart", "Work"]).unwrap();
@@ -608,7 +538,7 @@ mod tests {
     #[test]
     fn server_paths_are_not_resolved_relative_to_the_client() {
         for path in ["/srv/my project", r"D:\my project"] {
-            let args = ["--ssh", "server", "--device", "me.key"];
+            let args = ["--ssh", "server"];
             let fs = parse(&[&args[..], &["fs", "ls", path, "--limit", "500"]].concat()).unwrap();
             assert!(
                 matches!(fs.command, Command::Fs(FsAction::Ls { path: p, limit: Some(500), .. }) if p == path)
@@ -637,8 +567,8 @@ mod tests {
     fn direct_rejects_manager_routes_and_inconsistent_options() {
         for args in [
             &["--service", "default", "direct", "list"][..],
-            &["direct", "info", "work", "--device", "phone"],
-            &["--ssh", "host", "direct", "list", "--device", "phone"],
+            &["direct", "info", "work", "--client", "phone"],
+            &["--ssh", "host", "direct", "list"],
             &["direct", "list", "--ssh-config", "config"],
             &["direct", "list", "--remote", "reconsole.exe"],
             &["direct", "attach", "work", "--json"],
@@ -769,50 +699,52 @@ mod tests {
     }
 
     #[test]
-    fn nested_commands_require_the_correct_identity() {
+    fn ssh_uses_account_login_and_keeps_management_local() {
+        for action in ["start", "run", "on-demand", "stop", "status"] {
+            let cli = parse(&["--service", "Dev", "service", action]).unwrap();
+            assert_eq!(cli.service(), "dev");
+            assert!(parse(&["--ssh", "host", "service", action]).is_err());
+        }
+        assert!(matches!(
+            parse(&["bridge", "Dev"]).unwrap().command,
+            Command::Bridge { instance } if instance == "dev"
+        ));
         for args in [
-            &["pair", "request", "phone"][..],
-            &["pair", "--control"],
-            &["pair", "--manage"],
-            &["pair", "--session", "build"],
-            &["pair", "--digits", "cancel"],
-            &["devices", "approve", "phone", "00002345"],
-            &["--device", "key", "service", "start"],
-            &["--ssh", "host", "list"],
+            &["pair"][..],
+            &["devices"],
+            &["--device", "key", "list"],
+            &["clients", "--ssh", "host"],
+            &["--ssh", "host", "bridge", "dev"],
+            &["ssh-key", "install", "id.pub"],
+            &["--client", "desk", "list"],
+            &["--ssh", "host", "--client", "bad.name", "list"],
             &["list", "--remote", "C:/reconsole.exe"],
-            &["--device", "key", "bridge", "dev"],
             &["ps", "-q", "--json"],
             &["--json", "ps", "-aq"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
-        for args in [
-            ["--device", "key", "pair", "request", "phone"],
-            ["pair", "request", "phone", "--device", "key"],
-        ] {
-            let cli = parse(&args).unwrap();
-            assert_eq!(cli.device.as_deref(), Some("key"));
-        }
+        let clients = parse(&["--service", "Dev", "--json", "clients"]).unwrap();
+        assert!(matches!(clients.command, Command::Clients) && clients.json);
         let remote = parse(&[
             "--ssh",
             "user@host",
-            "pair",
-            "request",
-            "phone",
-            "--device",
-            "key",
+            "ssh-key",
+            "install",
+            "id.pub",
+            "--client",
+            "Laptop_1",
             "--ssh-config",
             "ssh.conf",
         ])
         .unwrap();
+        assert_eq!(remote.client.as_deref(), Some("Laptop_1"));
         assert_eq!(remote.ssh.as_deref(), Some("user@host"));
         assert_eq!(remote.ssh_config.as_deref(), Some("ssh.conf"));
-        let expected = reconsole_protocol::device::fingerprint(&[7; 32]);
-        let cli = parse(&["devices", "approve", "phone", &expected, "--json"]).unwrap();
-        assert!(cli.json);
-        assert!(
-            matches!(cli.command, Command::Devices { action: Some(DeviceAction::Approve { fingerprint, .. }) } if fingerprint == expected)
-        );
+        assert!(matches!(
+            remote.command,
+            Command::SshKey(SshKeyAction::Install { file }) if file == std::path::Path::new("id.pub")
+        ));
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //! assert_eq!(request, br#"{"op":"list"}"#);
 //! # Ok::<(), std::io::Error>(())
 //! ```
+// Retain the old wire codec for SDK users, never enable it in the manager or clients.
+#[cfg(feature = "device")]
 pub mod device;
 pub mod watch;
 
@@ -21,6 +23,28 @@ use std::io::{self, Read, Write};
 pub const MAX_REQUEST: usize = 65536;
 /// Maximum service response or watch event payload in bytes.
 pub const MAX_REPLY: usize = 16 * 1024 * 1024;
+
+/// Local IPC marker sent only by the SSH bridge before the client's JSON frame.
+/// It selects the restricted bridge path even for same-logon connections.
+pub const SSH_HELLO: &[u8] = b"ReConsole/ssh/v1";
+
+/// Extract display-only identification. Neither this label nor the IPC marker
+/// authenticates a user; that requires SSH and the local account checks.
+pub fn ssh_client(request: &serde_json::Value) -> io::Result<&serde_json::Value> {
+    let client = &request["client"];
+    if client.as_object().is_some_and(|v| v.len() == 3)
+        && ["name", "app", "platform"]
+            .iter()
+            .all(|&k| client[k].as_str().is_some_and(valid_name))
+    {
+        Ok(client)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid SSH client identity",
+        ))
+    }
+}
 
 /// Accept 1–64 ASCII alphanumerics, hyphens or underscores.
 pub fn valid_name(name: &str) -> bool {
@@ -87,6 +111,27 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_must_report_a_bounded_client_identity_not_privileges() {
+        use serde_json::json;
+        let mut req =
+            json!({"op":"list","client":{"name":"office-1","platform":"linux","app":"reconsole"}});
+        assert_eq!(ssh_client(&req).unwrap()["name"], "office-1");
+        for invalid in [
+            json!(null),
+            json!(""),
+            json!("bad\nid"),
+            json!("x".repeat(65)),
+        ] {
+            req["client"]["name"] = invalid;
+            assert!(ssh_client(&req).is_err());
+        }
+        req["client"]["name"] = json!("office-1");
+        req["client"]["owner"] = json!(true);
+        assert!(ssh_client(&req).is_err());
+        assert!(ssh_client(&json!({"op":"list"})).is_err());
+    }
 
     #[test]
     fn detach_is_not_an_empty_input_or_a_split_frame() {

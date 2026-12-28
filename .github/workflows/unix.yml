@@ -84,6 +84,44 @@ jobs:
           test -x staging/reconsole-pty
           RECONSOLE_TEST_HOST="$PWD/staging/reconsole-pty" staging/smoke --ignored --nocapture
           echo "$ASSET: $(wc -c < staging/reconsole-pty) bytes (host), $(wc -c < "$archive") bytes compressed" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install and upgrade the single Linux release in an isolated home
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          root=$(mktemp -d)
+          trap 'rm -rf -- "$root"' EXIT
+          export HOME="$root/test home"
+          cli="$HOME/.local/bin/reconsole"
+          mkdir -m 700 "$HOME"
+          printf '[[ $- == *i* ]] || return 0\n' > "$HOME/.bashrc"
+          printf 'export KEEP_LOGIN=1\n' > "$HOME/.bash_login"
+          cp "target/dist/$ASSET-single" "$root/"
+          (cd "$root" && sha256sum "$ASSET-single" > SHA256SUMS)
+          install_single() { bash packaging/linux/install-single.sh --from-dir "$root" "$@"; }
+          install_single
+          cmp "$cli" "$root/$ASSET-single"
+          test ! -e "$HOME/.bash_profile"
+          PATH=/usr/bin:/bin bash -ec '. "$HOME/.bashrc"; test "$(command -v reconsole)" = "$HOME/.local/bin/reconsole"; reconsole --version'
+          PATH=/usr/bin:/bin bash -ec '. "$HOME/.bash_login"; test "$KEEP_LOGIN" = 1; reconsole --version'
+          sha256sum "$HOME/.bashrc" "$HOME/.bash_login" > "$root/profiles"
+          install_single
+          sha256sum -c "$root/profiles"
+          printf 'corrupt' >> "$root/$ASSET-single"
+          if install_single --replace; then exit 1; fi
+          cmp "$cli" "target/dist/$ASSET-single"
+          cp "target/dist/$ASSET-single" "$root/"
+          mv "$cli" "$root/original"
+          ln -s "$root/original" "$cli"
+          if install_single --replace; then exit 1; fi
+          test -L "$cli"
+          rm "$cli"
+          cp "$root/original" "$cli"
+          printf 'older' >> "$cli"
+          cp "$cli" "$root/before"
+          if install_single; then exit 1; fi
+          install_single --replace
+          cmp "$cli" "$root/original"
+          cmp "$root/before" "$HOME/.local/bin"/.reconsole-backup.*/reconsole
       - name: Check glibc requirements and reattach across manager restarts in both Linux packages
         if: runner.os == 'Linux'
         shell: bash

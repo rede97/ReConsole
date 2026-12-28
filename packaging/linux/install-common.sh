@@ -88,13 +88,6 @@ if [[ $no_link == no ]]; then
     fi
 fi
 
-check_cold_start() {
-    local policy
-    [[ -n $old && -e "$HOME/.reconsole/services/service-default/ssh-launch.json" ]] || return 0
-    policy=$("$old/reconsole" --service default service ssh-status --json)
-    [[ $policy == *'"ssh_on_demand":false'* ]] || die 'Run reconsole service ssh-disable before switching or removing the authorized release.'
-}
-
 systemd() { systemctl --user "$@"; }
 
 same_unit() {

@@ -1,5 +1,4 @@
 //! Sample the active Windows console page without acquiring a VT connection.
-use crate::devices::{self, Grant};
 use crate::platform::ipc;
 use reconsole::{Session, Snapshot};
 use reconsole_protocol::{MAX_REPLY, write_frame};
@@ -19,7 +18,6 @@ pub(super) struct Hub {
 
 pub(super) struct Subscription {
     source: Arc<Source>,
-    device: Option<(Arc<Grant>, ipc::Stream)>,
 }
 
 // A host has only one snapshot export pipe. Serialize capture for this host,
@@ -37,17 +35,8 @@ struct Sample {
 }
 
 impl Hub {
-    pub(super) fn subscribe(
-        &self,
-        session: Session,
-        pid: u32,
-        stream: &ipc::Stream,
-        grant: Option<&Arc<Grant>>,
-    ) -> io::Result<Arc<Subscription>> {
+    pub(super) fn subscribe(&self, session: Session, pid: u32) -> io::Result<Arc<Subscription>> {
         let mut subscriptions = self.subscriptions.lock().unwrap();
-        if grant.is_some_and(|g| g.revoked()) {
-            return Err(devices::denied());
-        }
         subscriptions.retain(|sub| sub.strong_count() != 0);
         if subscriptions.len() >= LIMIT {
             return Err(io::Error::other("too many screen observers"));
@@ -64,39 +53,15 @@ impl Hub {
                     latest: Mutex::default(),
                 })
             });
-        let device = match grant {
-            Some(grant) => Some((grant.clone(), stream.try_clone()?)),
-            None => None,
-        };
-        let sub = Arc::new(Subscription { source, device });
+        let sub = Arc::new(Subscription { source });
         subscriptions.push(Arc::downgrade(&sub));
         Ok(sub)
-    }
-
-    pub(super) fn disconnect_revoked(&self) {
-        // Interrupt even a slow write or an idle wait. Do not wait for the next
-        // host sample, and discard unread pipe data rather than draining it.
-        let subscriptions = self.subscriptions.lock().unwrap();
-        for sub in subscriptions.iter().filter_map(Weak::upgrade) {
-            if let Some((grant, stream)) = &sub.device
-                && grant.revoked()
-            {
-                stream.disconnect();
-            }
-        }
     }
 }
 
 impl Subscription {
-    fn revoked(&self) -> bool {
-        self.device.as_ref().is_some_and(|(g, _)| g.revoked())
-    }
-
     fn capture(&self, initial: bool) -> io::Result<Arc<Vec<u8>>> {
         let mut latest = self.source.latest.lock().unwrap();
-        if self.revoked() {
-            return Err(devices::denied());
-        }
         // Never acknowledge a new subscription from cache: the selected PID
         // must still own the authenticated control pipe on the first request.
         if !initial
@@ -113,11 +78,7 @@ impl Subscription {
         let mut previous: Option<Weak<Vec<u8>>> = None;
         let mut sent = Instant::now();
         loop {
-            let frame = self.capture(previous.is_none());
-            if self.revoked() {
-                return Err(devices::denied());
-            }
-            let frame = match frame {
+            let frame = match self.capture(previous.is_none()) {
                 Ok(frame) => frame,
                 Err(error) => {
                     let error = json!({"error":error.to_string()});

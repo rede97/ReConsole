@@ -39,15 +39,27 @@ pub(super) fn roots() -> io::Result<Reply> {
 }
 
 pub(super) fn home() -> io::Result<Reply> {
+    Reply::data(json!({"path":home_path()?}))
+}
+
+pub(super) fn home_path() -> io::Result<PathBuf> {
     #[cfg(windows)]
     let (_, path) = reconsole_platform_windows::ipc::service_user()?;
     #[cfg(target_os = "linux")]
     let path = crate::platform::account::home()?;
-    let path = path
+    let text = path
         .to_str()
         .ok_or_else(|| invalid("home directory is not UTF-8"))?;
-    os::open(path, false)?;
-    Reply::data(json!({"path":path}))
+    os::open(text, false)?;
+    Ok(path)
+}
+
+#[cfg(windows)]
+pub(super) fn open_executable(path: &str) -> io::Result<std::fs::File> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_NON_DIRECTORY_FILE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_READ_DATA};
+
+    os::local(path, FILE_EXECUTE | FILE_READ_DATA, FILE_NON_DIRECTORY_FILE)
 }
 
 pub(super) fn stat(path: &str) -> io::Result<Reply> {
@@ -283,6 +295,11 @@ mod os {
     }
 
     pub(super) fn open(path: &str, list: bool) -> io::Result<File> {
+        let access = FILE_TRAVERSE | if list { FILE_LIST_DIRECTORY } else { 0 };
+        local(path, access, FILE_DIRECTORY_FILE)
+    }
+
+    pub(super) fn local(path: &str, access: u32, kind: u32) -> io::Result<File> {
         let [drive, b':', b'/' | b'\\', ..] = path.as_bytes() else {
             return Err(invalid("expected an absolute drive path"));
         };
@@ -315,10 +332,7 @@ mod os {
             Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
             ..Default::default()
         };
-        let access = SYNCHRONIZE
-            | FILE_READ_ATTRIBUTES
-            | FILE_TRAVERSE
-            | if list { FILE_LIST_DIRECTORY } else { 0 };
+        let access = SYNCHRONIZE | FILE_READ_ATTRIBUTES | access;
         let mut handle = null_mut();
         // FILE_OPEN only, and OBJ_DONT_REPARSE covers intermediate components
         // (FILE_FLAG_OPEN_REPARSE_POINT alone only protects the final one).
@@ -332,7 +346,7 @@ mod os {
                 0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 FILE_OPEN,
-                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                kind | FILE_SYNCHRONOUS_IO_NONALERT,
                 null(),
                 0,
             )
@@ -420,10 +434,10 @@ mod tests {
 
     #[test]
     fn lists_only_directories_and_resumes_after_the_last_name() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "reconsole-fs-{:032x}",
-            u128::from_le_bytes(crate::devices::random()?)
-        ));
+        let mut suffix = [0; 16];
+        getrandom::fill(&mut suffix).map_err(|e| io::Error::other(e.to_string()))?;
+        let suffix = u128::from_le_bytes(suffix);
+        let root = std::env::temp_dir().join(format!("reconsole-fs-{suffix:032x}"));
         fs::create_dir(&root)?;
         let path = root.to_str().unwrap();
         for name in ["中", "aa", "Z"] {

@@ -40,7 +40,6 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 [CustomMessages]
 AutoStart=Start the manager when I sign in
 StartNow=Start the manager now
-AllowSSH=Allow paired devices to connect over SSH
 EmptyDir=Choose an empty folder. Setup cannot take over an existing deployment.
 WrongDir=Upgrade ReConsole in its installed folder. Uninstall it first to change folders.
 BadLauncher=Cannot verify the installed launcher. Restore it from the matching release and retry.
@@ -52,7 +51,6 @@ SetupError=ReConsole configuration incomplete
 #ifdef Chinese
 chinesesimplified.AutoStart=当前用户登录时自动启动管理服务
 chinesesimplified.StartNow=安装完成后立即启动管理服务
-chinesesimplified.AllowSSH=允许已配对的设备通过 SSH 访问
 chinesesimplified.EmptyDir=请选择空目录。安装程序不会接管现有部署。
 chinesesimplified.WrongDir=请在原安装目录升级 ReConsole。如需更换目录，请先卸载。
 chinesesimplified.BadLauncher=无法验证已安装的启动器。请从对应版本的发布包恢复该文件后重试。
@@ -66,7 +64,6 @@ chinesesimplified.SetupError=ReConsole 配置未完成
 [Tasks]
 Name: "autostart"; Description: "{cm:AutoStart}"
 Name: "startnow"; Description: "{cm:StartNow}"
-Name: "allowssh"; Description: "{cm:AllowSSH}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\reconsole.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -247,10 +244,8 @@ begin
   end;
   CheckIdle('reconsole.exe', 'ClientBusy');
   CheckIdle(Launcher, 'ClientBusy');
-  if Removing and (Configured <> 0) then begin
+  if Removing and (Configured <> 0) then
     RunLauncher(Launcher, 'uninstall');
-    RunLauncher(Launcher, 'ssh-disable');
-  end;
 end;
 
 procedure RequireEmptyDirectory;
@@ -292,7 +287,6 @@ begin
   try
     VerifyLauncher(Launcher, '{#LauncherHash}');
     Arguments := 'install';
-    if WizardIsTaskSelected('allowssh') then Arguments := Arguments + ' --allow-ssh';
     if LegacyDisabled or not WizardIsTaskSelected('autostart') then Arguments := Arguments + ' --disabled';
     RunLauncher(Launcher, Arguments);
     if not RegWriteDWordValue(HKCU, InstallerKey, 'Configured', 1) then

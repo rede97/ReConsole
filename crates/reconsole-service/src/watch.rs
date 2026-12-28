@@ -1,5 +1,4 @@
 //! One metadata sampler per active service, not one VT reader per session.
-use crate::devices::Grant;
 use reconsole::Runtime;
 use reconsole_protocol::{MAX_REPLY, write_frame};
 use serde::Serialize;
@@ -13,7 +12,6 @@ use std::time::{Duration, Instant};
 
 const PERIOD: Duration = Duration::from_secs(1);
 const HEARTBEAT: Duration = Duration::from_secs(2);
-const CHECK_ACCESS: Duration = Duration::from_millis(200);
 
 type Rows = BTreeMap<String, Value>;
 type Sample = Arc<io::Result<Rows>>;
@@ -57,7 +55,7 @@ impl Hub {
     fn sample(&self, runtime: &Runtime) {
         loop {
             let start = Instant::now();
-            // Do not touch credentials outside the union of requested scopes.
+            // Query only the hosts requested by current watchers.
             // Subscribers arriving during I/O join the next complete sample.
             let (count, names) = {
                 let subs = self.subscribers.lock().unwrap();
@@ -94,15 +92,12 @@ pub(super) struct Subscription {
 }
 
 impl Subscription {
-    pub(super) fn stream(self, out: &mut impl Write, grant: Option<&Grant>) -> io::Result<()> {
+    pub(super) fn stream(self, out: &mut impl Write) -> io::Result<()> {
         let mut previous: Option<Sample> = None;
         let mut sent = Instant::now();
         loop {
-            let sample = self.rx.recv_timeout(CHECK_ACCESS);
-            if grant.is_some_and(Grant::revoked) {
-                return write_frame(out, br#"{"error":"device access revoked"}"#);
-            }
-            match sample {
+            let timeout = HEARTBEAT.saturating_sub(sent.elapsed());
+            match self.rx.recv_timeout(timeout) {
                 Ok(sample) => {
                     let Ok(current) = &*sample else {
                         return write_frame(out, br#"{"error":"cannot query session registry"}"#);

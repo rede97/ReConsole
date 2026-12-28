@@ -1,7 +1,6 @@
 //! Windows manager process lifetime and named-pipe transport.
 use crate::client;
-pub(crate) use ipc::connect as connect_bridge;
-pub(crate) use reconsole_platform_windows::{account, device, ipc};
+pub(crate) use reconsole_platform_windows::{account, ipc};
 use serde_json::{Value, json};
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::OsStrExt;
@@ -14,6 +13,8 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
+
+pub(crate) use ipc::connect as connect_bridge;
 
 pub(crate) fn read_timeout(stream: &mut ipc::Stream, ms: u32) -> io::Result<()> {
     stream.set_read_timeout(ms);
@@ -60,17 +61,13 @@ fn detached(service: &str, args: &str, flags: u32) -> io::Result<(OwnedHandle, u
 }
 
 pub(crate) fn launch_on_demand(service: &str) -> io::Result<()> {
+    ipc::service_user()?;
     // Refuse to start if OpenSSH policy forbids leaving its connection job.
     detached(service, "service on-demand", CREATE_BREAKAWAY_FROM_JOB).map(drop)
 }
 
-pub(crate) fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
-    let args = if allow_ssh {
-        "service run --allow-ssh"
-    } else {
-        "service run"
-    };
-    let (child, pid) = detached(service, args, 0)?;
+pub(crate) fn background(service: &str) -> io::Result<Value> {
+    let (child, pid) = detached(service, "service run", 0)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == 0 {
@@ -78,7 +75,7 @@ pub(crate) fn background(service: &str, allow_ssh: bool) -> io::Result<Value> {
                 "service failed to start; use service run to see the error",
             ));
         }
-        match client::call(service, None, None, None, None, json!({"op":"status"})) {
+        match client::call(service, None, json!({"op":"status"})) {
             Ok(info) if info["pid"] == pid => return Ok(info),
             Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(30))
@@ -107,7 +104,7 @@ pub(crate) fn stop(service: &str, info: &Value) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let process = unsafe { OwnedHandle::from_raw_handle(handle) };
-    client::call(service, None, None, None, None, json!({"op":"stop"}))?;
+    client::call(service, None, json!({"op":"stop"}))?;
     match unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) } {
         WAIT_OBJECT_0 => Ok(()),
         WAIT_TIMEOUT => Err(io::Error::new(ErrorKind::TimedOut, "service did not stop")),

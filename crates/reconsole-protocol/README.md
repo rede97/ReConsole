@@ -2,7 +2,7 @@
 
 Rust codecs for the **ReConsole service v1** protocol used by local and SSH clients. This crate does not run a service, implement SSH or open a listener. The [local terminal host protocol](https://docs.rs/reconsole-tty) is a different interface.
 
-[Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · This crate has no internal dependencies. The service, launcher and optional Windows device support use it. A client can decode watch events without linking the terminal SDK.
+[Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · This crate has no internal dependencies. The service and launcher use it. A client can decode watch events without linking the terminal SDK.
 
 ```rust
 use reconsole_protocol::{read_frame, write_frame, MAX_REQUEST};
@@ -24,30 +24,41 @@ CLI `run -d --name work -- cmd.exe` sends `{"op":"start","name":"work","command"
 
 Omit `name` (do not send null) to create a fresh, independently addressable session on every launch. Its generated name is available in session info and `list`. The service removes the registration after confirmed exit. An explicit `name` creates a persistent registration and must be free. CLI `start work` sends `{"op":"restart","name":"work"}` to relaunch an exited registration without attaching. `{"op":"open","name":"work"}` relaunches only if exited, then follows the `attach` handshake.
 
-Device launches require **manage** access. A scoped manager can operate only on its authorized name. Only the local owner and approved **unscoped manage** devices may omit the name on `start` or `run`, or use any `recent.*` operation.
-
 `attach`, `attach_for` and `detach` never start a process. Their error response includes `"code":"session_exited"` on confirmed exit; do not infer exit from a broken connection.
 
-When acting on a selected row, send `{"op":"attach_for","name":"work","pid":123}`. `pid` is required: the live **host** PID from `info`, `list` or `watch`, not the shell PID. It must be an integer in `1..=4294967295`. Optional `cols` and `rows` still travel together. Like `attach`, this requires control or manage access and rejects an occupied seat without detaching anyone. The service checks the host on the connection before attaching or resizing. A PID does not confer access or identify a process forever.
+When acting on a selected row, send `{"op":"attach_for","name":"work","pid":123}`. `pid` is required: the live **host** PID from `info`, `list` or `watch`, not the shell PID. It must be an integer in `1..=4294967295`. Optional `cols` and `rows` still travel together. Like `attach`, this rejects an occupied seat without detaching anyone. The service checks the host on the connection before attaching or resizing. A PID does not confer access or identify a process forever.
 
 Use the distinct operation so older managers reject the request instead of ignoring an unknown field. Do not send a PID with the original name-only `attach`. Refresh the row after a mismatch; never fall back to `attach` or `open` on failure.
 
-After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"attached":false}` to stop the selected session. This requires the local owner or **manage** access to that name. Both the nonzero host PID and the boolean seat state are required. Use `true` only when the user confirmed stopping an occupied session. The manager checks the PID on the authenticated host connection; the host checks the seat as it accepts shutdown. A pending attachment, a mismatch, or an older manager or host fails without stopping the session. On failure refresh the selection; **never** fall back to name-only `kill`. Success returns `{"ok":true}`; query again to confirm exit.
+After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"attached":false}` to stop the selected session. Both the nonzero host PID and the boolean seat state are required. Use `true` only when the user confirmed stopping an occupied session. The manager checks the PID on the authenticated host connection; the host checks the seat as it accepts shutdown. A pending attachment, a mismatch, or an older manager or host fails without stopping the session. On failure refresh the selection; **never** fall back to name-only `kill`. Success returns `{"ok":true}`; query again to confirm exit.
 
-For remote use, authenticate the SSH host and account first. Use the fixed `reconsole bridge SERVICE` command (`reconsole.exe` on Windows) with no PTY. Sign the exact request bytes for each fresh challenge. An optional `device::WAKE` challenge uses `device::wake_scope` and never replaces the live manager challenge. Verification proves key possession; the server must separately check approval, revocation, role and session scope. The fingerprint is for display, not authorization.
+## SSH requests
+
+Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` without a PTY for each operation. Send one length-prefixed JSON request with an additional `client` object, for example:
+
+```json
+{"op":"watch","client":{"name":"laptop","app":"terraterm","platform":"windows"}}
+```
+
+Each of the three labels is 1–64 ASCII letters, digits, underscores or hyphens. Labels are for display, **not authentication**. There is no device challenge. The bridge alone sends `SSH_HELLO` on its local IPC connection, then forwards the request. A valid request starts a missing manager automatically. The manager checks the OS account and bridge marker independently. Upgrade the client, bridge and manager together. Do not retry a failed operation automatically.
+
+Only the local owner can request `{"op":"clients"}`. Its `ok` array groups active SSH channels by `name`, `app` and `platform` with a `connections` count. The SSH-only `ssh.install_key` operation takes a `public_key` field with a single public key line and returns `{"ok":{"added":true,"fingerprint":"SHA256:…"}}`. An existing key reports `added:false`. Confirm the account and fingerprint before submitting. This grants SSH access to the whole account; never send a private key.
 
 ## Shared profiles
 
-`profile.*` requires the local owner or an **unscoped manage** device. Omit the top-level session `name`. Each profile is `{"name":"Work","command":["tool","two words",""]}`. An alias is case-insensitive, 1–64 characters without controls or surrounding whitespace. Directory, device and history budget are selected at launch, not stored in the template. Do not store credentials. Each serialized profile may occupy up to 30 KiB; the catalog is limited to 8 MiB.
+Omit the top-level session `name`. Each profile is `{"name":"Work","command":["tool","two words",""]}`. An alias is case-insensitive, 1–64 characters without controls or surrounding whitespace. Directory, device and history budget are selected at launch, not stored in the template. Do not store credentials. Each serialized profile may occupy up to 30 KiB; the catalog is limited to 8 MiB.
 
 | Request | `ok` payload |
 | --- | --- |
 | `{"op":"profile.list"}` | Current profiles in creation order |
+| `{"op":"profile.list","launcher":true}` | `{home, history, login, saved, discovered}` for an interactive launcher |
 | `{"op":"profile.create","profile":{"name":"Work","command":["tool"]}}` | `true`; existing names conflict |
 | `{"op":"profile.update","old":{"name":"Work","command":["tool"]},"profile":{"name":"Dev","command":["tool","-i"]}}` | `true`; `old` must match exactly |
 | `{"op":"profile.remove","old":{"name":"Dev","command":["tool","-i"]}}` | `true`; rejects a stale snapshot |
 | `{"op":"profile.start","alias":"Work","cwd":"/srv/app","history":"0"}` | New detached session info |
 | `{"op":"profile.run","alias":"Board","port":"COM5","history":"1MiB","cols":100,"rows":30}` | `true`, then the `attach` stream |
+
+`home` is the server account's absolute home. `history` is a boolean: when false, send a zero scrollback budget; this does not disable recent launches. `login` is a profile for the Linux account shell (system `/bin/sh` if unavailable), or null if none is usable. `saved` is the regular profile array. `discovered` lists other installed programs, omitting aliases already saved or used by the default shell. Detection does not start a process or write profiles. Use `profile.start` by alias for saved templates and `start` with the supplied `command` array for `login` and `discovered`. Older managers may return the plain array; use `fs.home` to get the initial directory.
 
 For Windows serial, `command` is `["reconsole:serial-profile:v1","{\"baud\":115200,\"mode\":\"Terminal\",\"flow\":\"None\",\"bits\":8,\"parity\":\"None\",\"stops\":1}"]` (SDK `serial::profile_command`). Select the host COM port using `port` instead of `cwd`. For a shell, absent or null `cwd` uses the service's working directory. Launches expand the current template into the ordinary generated-session and recent-history flow. Changing or deleting a profile never changes old replay commands.
 
@@ -75,7 +86,7 @@ For a live session, `info` and `list` may also include `host.title`, `host.cwd` 
 
 ## Directory picker
 
-Only the local owner and approved **unscoped manage** devices may use `fs.*`. Use server-native absolute UTF-8 paths, not client-side canonicalization. No file contents or filesystem mutations are exposed. Symlinks, Windows reparse points, UNC paths and parent traversal are rejected.
+Use server-native absolute UTF-8 paths, not client-side canonicalization. No file contents or filesystem mutations are exposed. Symlinks, Windows reparse points, UNC paths and parent traversal are rejected.
 
 | Request | `ok` payload |
 | --- | --- |
@@ -88,7 +99,7 @@ Only the local owner and approved **unscoped manage** devices may use `fs.*`. Us
 
 ## Observe
 
-On a Windows server, send `{"op":"observe","name":"work","pid":123}` on a separate authenticated connection. Both fields are required. Use the same `host.pid` as for `attach_for`. The local owner or any approved device (including read-only) can observe an authorized name. A scoped device must specify its matching name; a PID never bypasses scope. Linux services return an explicit unsupported error.
+On a Windows server, send `{"op":"observe","name":"work","pid":123}` on a separate authenticated connection. Both fields are required. Use the same `host.pid` as for `attach_for`. Linux services return an explicit unsupported error.
 
 After `{"ok":true}`, read ordinary length-prefixed frames up to 16 MiB. Send **nothing** else. The first nonempty data frame and every replacement are complete screen snapshots like `{"text":"ready","cols":80,"rows":24,"page":"main","cursor":{"x":5,"y":0,"visible":true}}`, not `ok` wrappers, `watch` deltas or VT. Render `text` as plain text. Other fields depend on the host. Ignore empty heartbeat frames. An `{"error":"…"}` frame or EOF ends the stream; discard the page and refresh state rather than following a reused name. Close the connection to unsubscribe.
 
@@ -96,7 +107,7 @@ This samples the active page, not history or every intermediate write. A reader 
 
 ## Watch
 
-Send `{"op":"watch"}` or `{"op":"watch","name":"work"}` over an authenticated service connection. A scoped device must supply its authorized name. After the `{"ok":true}` response, consume frames on a worker thread. This never attaches or forwards terminal bytes.
+Send `{"op":"watch"}` or `{"op":"watch","name":"work"}` over an authenticated service connection. After the `{"ok":true}` response, consume frames on a worker thread. This never attaches or forwards terminal bytes.
 
 The `initial` event includes the manager's `platform` (for example `linux` or `windows`), even if the session list is empty. This is not the connecting device's `client.platform`. Linux managers can also report `distro`, the `ID` from `os-release`. Treat absent or unfamiliar values as unknown. `change` events do not repeat these fields.
 

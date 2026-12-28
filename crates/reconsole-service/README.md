@@ -23,7 +23,13 @@ reconsole recent clear
 
 `--no-recent` 只阻止本次启动写入或更新列表，不删除旧项，不影响 `--history` 控制的终端回滚，也不会隐藏会话元数据中的参数。不要把密钥写进命令行。
 
-可用 `--service` 选择实例，或用 `reconsole --ssh user@host --device phone.rckey recent --json` 查询远端列表。非交互命令支持 `--json`。未命名启动和最近使用命令仅限本机所有者或未限定会话的管理设备。
+可用 `--service` 选择实例，或用 `reconsole --ssh user@host --client laptop recent --json` 查询远端列表。非交互命令支持 `--json`。
+
+## SSH
+
+通过 SSH 登录该账户后即可访问其全部会话，桥接会自动启动尚未运行的管理器。主机上的 `reconsole clients` 显示活动 SSH 通道及客户端自报信息。
+
+首次登录后，可用 `reconsole --ssh user@host ssh-key install id_ed25519.pub` 安装自己的 SSH 公钥。只传公钥，不传私钥。该密钥用于登录当前 SSH 账户，不局限于当前服务。
 
 ## 共享启动配置
 
@@ -51,23 +57,23 @@ Shell 的 `--` 后是完整程序和参数，目录由 `profile run -w` 指定�
 - `--enter cr|lf|crlf`：发给设备的回车及粘贴换行符。
 - `--newline keep|cr-in-lf|lf-in-cr|crlf|lf|cr|strip`：保留输出、为单独的 LF 补 CR、在每个 CR 后补 LF、统一为 CRLF/LF/CR 或删除所有换行。
 
-每次启动产生独立会话。最近启动按实际目录和命令，或实际 COM 端口与串口设置去重，重放不再查询模板。清除历史不会删除模板。仅本机所有者或未限定会话的管理设备可访问这些操作。`--ssh` 下配置存储在远端，目录须为远端绝对路径。
+每次启动产生独立会话。最近启动按实际目录和命令，或实际 COM 端口与串口设置去重，重放不再查询模板。清除历史不会删除模板。`--ssh` 下配置存储在远端，目录须为远端绝对路径。
 
 ## 从一条命令看调用路径
 
 以 `reconsole run -it --name work -- cmd.exe /d /q` 为例：
 
 1. [cli.rs](src/cli.rs) 验证参数，[main.rs](src/main.rs) 构造请求。[client.rs](src/client.rs) 选择本机管道、Unix socket 或系统 SSH，并在接入后转发输入输出。
-2. [server.rs](src/server.rs) 区分本机所有者和签名设备。[devices.rs](src/devices.rs) 核验角色与名称范围，[server/dispatch.rs](src/server/dispatch.rs) 调用 SDK 创建并接入会话。
+2. [server.rs](src/server.rs) 区分本机所有者和同一用户的 SSH 桥接请求，核对实例 SSH 策略。[server/dispatch.rs](src/server/dispatch.rs) 调用 SDK 创建并接入会话。
 3. 退出客户端只释放连接。持久版 `OpenConsole.exe` 或 `reconsole-pty` 继续持有 Shell。只读客户端可以用 [watch.rs](src/watch.rs) 提供的状态流，不占用交互席位。
 
-[目录选择](src/server/fs.rs) 只对本机所有者和未限定会话的管理设备开放。`fs ls` 返回的服务端绝对路径可直接交给 `run -w`。管理器的启停在 [manage.rs](src/manage.rs)。Windows 专用的 [direct](src/direct.rs) 不建立服务注册。[启动器](../reconsole-launcher/)负责 Windows 登录和冷启动配置。Linux 的[用户服务](src/linux/mod.rs)通过 `systemd --user` 在 SSH 登录之外启动，每个 PTY 运行在单独的作用域内。
+[目录选择](src/server/fs.rs) 可通过本机或 SSH 使用。`fs ls` 返回的服务端绝对路径可直接交给 `run -w`。管理器的启停在 [manage.rs](src/manage.rs)。Windows 专用的 [direct](src/direct.rs) 不建立服务注册。[启动器](../reconsole-launcher/)负责 Windows 登录和冷启动配置。Linux 的[用户服务](src/linux/mod.rs)通过 `systemd --user` 在 SSH 登录之外启动，每个 PTY 运行在单独的作用域内。
 
 ## 直接依赖
 
 - [reconsole](../reconsole/)：会话注册、启动、重建、接入和终端操作。
-- [reconsole-protocol](../reconsole-protocol/)：服务消息帧、设备协议和状态事件。
-- [reconsole-platform-windows](../reconsole-platform-windows/)（`service`）：Windows 身份与命名管道、设备密钥和用户范围设置。
+- [reconsole-protocol](../reconsole-protocol/)：服务消息帧、客户端标识和状态事件。
+- [reconsole-platform-windows](../reconsole-platform-windows/)：Windows 身份与命名管道和用户范围设置。
 - [reconsole-tty](../reconsole-tty/)（Linux 的 `unix` 功能）：运行目录、对端凭据校验和本机读写期限。
 
 ## 构建

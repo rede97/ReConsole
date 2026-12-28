@@ -6,15 +6,15 @@ Windows 无窗口启动器。Cargo 包名是 `reconsole-launcher`，安装后的
 
 ## 代码入口
 
-- [main.rs](src/main.rs)：区分安装管理命令、桌面启动和 SSH 按需启动策略配置。
-- [startup.rs](src/startup.rs)：管理当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 启动项与 `.reconsole` 配置。任务管理器的启用开关由 Windows 管理。
+- [main.rs](src/main.rs)：区分安装管理命令和桌面启动。
+- [startup.rs](src/startup.rs)：管理当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 启动项。任务管理器的启用开关由 Windows 管理。
 - [runtime.rs](src/runtime.rs)：无窗口调用同目录的 `reconsole.exe service start`、`stop` 或 `status`，只等待命令完成，不监督管理器。
 
 ## 依赖与运行条件
 
-直接依赖 [reconsole-platform-windows](../reconsole-platform-windows/) 获取普通用户身份和按需启动设置，依赖 [reconsole-protocol](../reconsole-protocol/) 校验实例名。与 [reconsole-service](../reconsole-service/) 是**运行时进程关系**，不是 Cargo 依赖。
+直接依赖 [reconsole-platform-windows](../reconsole-platform-windows/) 获取普通用户身份，依赖 [reconsole-protocol](../reconsole-protocol/) 校验实例名。与 [reconsole-service](../reconsole-service/) 是**运行时进程关系**，不是 Cargo 依赖。
 
-手动执行 `reconsole service start` 无需启动器。`luncher.exe ssh-enable` 只写入授权设置，之后由 `reconsole.exe bridge` 验证设备并直接启动脱离 SSH 作业的管理器。实例锁由管理器持有。断开 SSH 不会结束管理器，但管理器异常退出时没有常驻进程自动恢复它。
+手动执行 `reconsole service start` 无需启动器。SSH 连接时 `reconsole.exe bridge` 会自行启动尚未运行的管理器。实例锁由管理器持有。断开 SSH 不会结束仍有活动会话的管理器。
 
 ## 构建与查看状态
 

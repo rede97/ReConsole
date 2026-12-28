@@ -18,7 +18,7 @@ targets = ["aarch64-pc-windows-msvc"]
 features = ["service"]
 
 [features]
-service = ["dep:reconsole-protocol"]
+service = ["dep:reconsole-protocol", "reconsole-protocol/device"]
 
 [dependencies]
 reconsole-tty.workspace = true

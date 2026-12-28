@@ -45,7 +45,14 @@ reconsole attach work
 
 ### Linux
 
-将 `reconsole-linux-x64-single` 或 `reconsole-linux-arm64-single` 重命名为 `reconsole`，执行 `chmod +x reconsole`，然后用 `./reconsole` 运行或将它放入 `PATH`。完整包解压后用普通用户执行 `./install.sh`，不使用 `sudo`。Linux 重新接入时接收后续输出，不补回离线期间的屏幕内容。
+以普通用户安装单文件版，不使用 `sudo`。运行前请[检查脚本](packaging/linux/install-single.sh)。
+
+```bash
+curl -fL https://raw.githubusercontent.com/rede97/ReConsole/main/packaging/linux/install-single.sh -o install-single.sh
+bash install-single.sh
+```
+
+脚本自动选择架构、校验 `SHA256SUMS`、安装到 `~/.local/bin/reconsole` 并配置 PATH。请重新连接 SSH 使其生效。完整包解压后用 `./install.sh`。Linux 重新接入时会恢复终端输入模式，并通知全屏程序重绘，不回放离线输出。[交给 Agent 部署与检查](docs/deploy-agent.md)
 
 ### Windows
 
@@ -53,24 +60,21 @@ reconsole attach work
 
 ## 跨设备接入
 
-ReConsole 复用现有的 OpenSSH 登录，另行校验设备密钥，不新增监听端口。
-
-1. **主机**：允许管理器接受 SSH 请求。手动管理且尚未运行的实例可用 `reconsole service start --allow-ssh` 启动。执行 `reconsole pair`。
-2. **客户端**：运行 `reconsole --ssh user@host --device laptop.rckey pair request laptop`，按提示粘贴一次性配对 Key。
-3. **主机**：运行 `reconsole devices`，核对两端指纹一致，在 10 分钟内用 `reconsole devices approve laptop 指纹` 批准。新设备可以管理该实例的**全部会话**，并以你的身份运行程序。
-
-随后在客户端连接：
+通过 SSH 登录即可访问该账户的服务，无需额外的网络端口或第二次登录。首次远程请求自动拉起管理器。**能登录该账户的客户端可以管理全部会话，并以该账户运行程序。** 确认非交互 SSH 的 PATH 中可以找到 `reconsole`。
 
 ```sh
-reconsole --ssh user@host --device laptop.rckey attach work
+# 在客户端执行，先核对 SSH 主机指纹
+reconsole --ssh user@host --client laptop ps
+reconsole --ssh user@host --client laptop attach work
 ```
+主机上运行 `reconsole clients` 查看活动连接。客户端名称只是标识，不是凭据。
 
 跨平台连接时，Linux 主机可指定 `--remote reconsole`，Windows 主机可指定 `--remote reconsole.exe`。同一用户的同一服务名只能运行一个管理器。需要独立工作区时，在两端使用相同的 `--service 实例名`。
 
 ## 进一步使用
 
 - `reconsole watch` 订阅会话状态；`reconsole recent` 查看启动历史。重放历史会**新建**会话。
-- [使用指南](https://github.com/rede97/ReConsole/blob/main/docs/guide.zh-CN.md)：安装与卸载、共享配置、设备配对与 SSH 按需启动。
+- [使用指南](https://github.com/rede97/ReConsole/blob/main/docs/guide.zh-CN.md)：安装与卸载、共享配置、SSH 公钥与 SSH 按需启动。
 - [TerraTerm](https://github.com/rede97/TerraTerm)：在桌面上管理本机和远程会话。
 - [Rust SDK](https://github.com/rede97/ReConsole/tree/main/crates/reconsole) 用于嵌入终端；[服务协议](https://github.com/rede97/ReConsole/tree/main/crates/reconsole-protocol) 用于开发新的服务客户端。
 

@@ -2,7 +2,7 @@
 name = "reconsole-protocol"
 version.workspace = true
 edition.workspace = true
-description = "ReConsole service framing, terminal input frames and paired-device authentication"
+description = "ReConsole service framing, terminal input frames and SSH client identification"
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,8 +12,11 @@ documentation = "https://docs.rs/reconsole-protocol"
 keywords = ["reconsole", "terminal", "ipc", "protocol", "ssh"]
 categories = ["encoding", "authentication"]
 
+[features]
+device = ["dep:base64", "dep:ed25519-dalek", "dep:sha2"]
+
 [dependencies]
 serde_json.workspace = true
-base64 = "0.22"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"] }
-sha2 = "0.11"
+base64 = { version = "0.22", optional = true }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"], optional = true }
+sha2 = { version = "0.11", optional = true }

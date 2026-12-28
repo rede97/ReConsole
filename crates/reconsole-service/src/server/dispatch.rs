@@ -1,5 +1,5 @@
 //! Service RPC boundary. Neither the SDK nor the host understands service requests.
-use super::fs;
+use super::{fs, launchers};
 use crate::invalid;
 use reconsole::{Profile, Runtime, Session, Terminal};
 use reconsole_protocol::valid_name;
@@ -151,7 +151,7 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         return Err(invalid("catalog operations do not accept a session name"));
     }
     match op {
-        "profile.list" => return Reply::data(runtime.profiles()?),
+        "profile.list" => return launchers::list(req, runtime.profiles()?),
         "profile.create" => {
             runtime.create_profile(&Profile::deserialize(&req["profile"])?)?;
             return Reply::data(true);
@@ -237,30 +237,32 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
         }
         return Ok(Reply::Watch(Some(name.to_ascii_lowercase())));
     }
-    let session = runtime.get(name)?;
+    // Unknown operations must not probe a named session.
+    let session = || runtime.get(name);
     match op {
         "restart" => {
+            let session = session()?;
             session.restart()?;
             return Reply::data(session.info()?);
         }
-        "info" => return Reply::data(session.info()?),
-        "snapshot" => return Reply::data(session.snapshot()?),
-        "forget" => session.forget()?,
-        "detach" => session.detach()?,
+        "info" => return Reply::data(session()?.info()?),
+        "snapshot" => return Reply::data(session()?.snapshot()?),
+        "forget" => session()?.forget()?,
+        "detach" => session()?.detach()?,
         "kill_for" => {
             let pid = host_pid(req)?;
             let attached = req["attached"]
                 .as_bool()
                 .ok_or_else(|| invalid("expected a boolean attached state"))?;
-            session.terminate_if(pid, attached)?;
+            session()?.terminate_if(pid, attached)?;
         }
         "kill" if req.get("pid").is_some() || req.get("attached").is_some() => {
             return Err(invalid("use kill_for to check the host and attachment"));
         }
-        "kill" => session.terminate()?,
+        "kill" => session()?.terminate()?,
         "resize" => {
             let (cols, rows) = grid(req)?;
-            session.resize(cols, rows)?;
+            session()?.resize(cols, rows)?;
         }
         _ => return Err(invalid("unknown operation")),
     }

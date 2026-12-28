@@ -12,7 +12,6 @@ source "$src/install-common.sh"
 if [[ $src == "$base"/releases/* && $src != "$old" ]]; then die 'Use the current release to uninstall.'; fi
 [[ -e /proc/self/exe ]] || die 'Cannot check active sessions without /proc.'
 if [[ $managed == yes ]]; then check_systemd; fi
-check_cold_start
 
 rc() { "$old/reconsole" --service default "$@"; }
 

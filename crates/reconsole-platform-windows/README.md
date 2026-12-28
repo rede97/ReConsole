@@ -8,7 +8,7 @@ Windows support for [ReConsole](https://github.com/rede97/ReConsole). This is a 
 - `host` resolves Windows v1 session names and accepts local terminal connections. A key-protected session authenticates every channel separately.
 - `account` resolves the user's profile, per-instance policy and manager lease. Account settings may cross logons; host capabilities may not.
 - `credential` creates private host key files. Use a trusted local parent directory and the same context when reopening them. The SSH logon protection mode requires the original logon to survive.
-- The optional `service` feature enables `device` and the [service protocol](https://docs.rs/reconsole-protocol) for user-DPAPI device keys. Do not substitute a host capability for a device identity.
+- The optional `service` feature is for legacy device-key storage. Current SSH connections use account authentication and do not need this feature.
 
 The supported targets are Windows x64 and ARM64 MSVC. Use the [ReConsole SDK](https://docs.rs/reconsole) for host operations. The `host` module supplies authenticated server endpoints for the separate `reconsole-tty-windows` executable. These APIs do not provide isolation from malicious code running as the same Windows account.
 
