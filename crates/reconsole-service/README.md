@@ -27,7 +27,7 @@ reconsole recent clear
 
 ## SSH
 
-通过 SSH 登录该账户后即可访问其全部会话，桥接会自动启动尚未运行的管理器。主机上的 `reconsole clients` 显示活动 SSH 通道及客户端自报信息。
+SSH 登录后，每个通道先完成 [ReConsole v2 协议握手](../reconsole-protocol/README.md#ssh-requests)，再发送实际操作。主版本不同或无握手会拒绝接入。桥接会自动启动尚未运行的管理器。主机上的 `reconsole clients` 显示活动 SSH 通道及客户端自报信息。
 
 首次登录后，可用 `reconsole --ssh user@host ssh-key install id_ed25519.pub` 安装自己的 SSH 公钥。只传公钥，不传私钥。该密钥用于登录当前 SSH 账户，不局限于当前服务。
 

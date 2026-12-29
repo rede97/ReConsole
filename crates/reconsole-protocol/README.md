@@ -1,6 +1,6 @@
 # reconsole-protocol
 
-Rust codecs for the **ReConsole service v1** protocol used by local and SSH clients. This crate does not run a service, implement SSH or open a listener. The [local terminal host protocol](https://docs.rs/reconsole-tty) is a different interface.
+Rust codecs for ReConsole service requests and the **SSH v2.0 handshake**. This crate does not run a service, implement SSH or open a listener. The [local terminal host protocol](https://docs.rs/reconsole-tty) is a different interface and remains v1.
 
 [Workspace guide](https://github.com/rede97/ReConsole/tree/main/crates) · This crate has no internal dependencies. The service and launcher use it. A client can decode watch events without linking the terminal SDK.
 
@@ -20,7 +20,7 @@ Each frame starts with a little-endian `u32` length. Ordinary requests are limit
 
 ## Launching sessions
 
-CLI `run -d --name work -- cmd.exe` sends `{"op":"start","name":"work","command":["cmd.exe"],"history":"0"}` and gets session info. Use `"op":"run"` for `run -it` to enter the `attach` stream instead. `command` is the program followed by exact string arguments. `history` is a scrollback budget string (for example `"0"` or `"1MiB"`). Supply an existing absolute server directory as `cwd`; absent or null uses the service's working directory. Interactive requests can supply `cols` and `rows` together.
+CLI `run -d --name work -- cmd.exe` sends `{"op":"start","name":"work","command":["cmd.exe"],"history":"0","history_default":true}` and gets session info. Use `"op":"run"` for `run -it` to enter the `attach` stream instead. `command` is the program followed by exact string arguments. Omit `history` to inherit service settings, or use the example's zero plus `history_default:true` for older managers that require a budget. An explicit `history` alone (e.g. `"0"` or `"1MiB"`) overrides the memory guard; zero disables scrollback. Supply an existing absolute server directory as `cwd`; absent or null uses the service's working directory. Interactive requests can supply `cols` and `rows` together.
 
 Omit `name` (do not send null) to create a fresh, independently addressable session on every launch. Its generated name is available in session info and `list`. The service removes the registration after confirmed exit. An explicit `name` creates a persistent registration and must be free. CLI `start work` sends `{"op":"restart","name":"work"}` to relaunch an exited registration without attaching. `{"op":"open","name":"work"}` relaunches only if exited, then follows the `attach` handshake.
 
@@ -34,15 +34,37 @@ After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"att
 
 ## SSH requests
 
-Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` without a PTY for each operation. Send one length-prefixed JSON request with an additional `client` object, for example:
+Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` without a PTY for each operation. Even on a pooled SSH connection, each new channel starts with its own `hello` and reply. Frame both as little-endian `u32` length and UTF-8 JSON, at most 4,096 bytes per body. Never send an operation, terminal input, command arguments or a public key before accepting the reply.
 
 ```json
-{"op":"watch","client":{"name":"laptop","app":"terraterm","platform":"windows"}}
+{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key"]}
 ```
 
-Each of the three labels is 1–64 ASCII letters, digits, underscores or hyphens. Labels are for display, **not authentication**. There is no device challenge. The bridge alone sends `SSH_HELLO` on its local IPC connection, then forwards the request. A valid request starts a missing manager automatically. The manager checks the OS account and bridge marker independently. Upgrade the client, bridge and manager together. Do not retry a failed operation automatically.
+A Linux manager might respond:
+
+```json
+{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key"]}}
+```
+
+`version` is the software release, not a compatibility check. Protocol components are unsigned 16-bit integers with a nonzero major. Require equal majors and use the lower minor. A major mismatch returns `{"error":"incompatible protocol","code":"protocol_mismatch","protocol":{"major":2,"minor":0}}` with the **server's** version. Close on mismatch, missing or malformed hello, or a legacy response such as `ok:true`. Do not retry without negotiation. Upgrade the client, bridge and manager together.
+
+`protocol_required` rejects a missing or invalid greeting. `manager_unavailable` means the bridge could not reach the manager: check its status, executable permissions and installation rather than assuming an older protocol. Neither permits a second frame.
+
+Capabilities are the intersection of both offers. Ignore unknown future names, not malformed or duplicate names. Without `scrollback`, omit `view` on `attach_for` and do not request `history.*`. Without `observe`, omit read-only `observe` and `snapshot`. `recent` enables `recent.*` and `install_key` enables `ssh.install_key`. Ordinary interactive attach, watch, list, profiles and session management do not depend on these options.
+
+After a successful handshake send **one** ordinary operation on that channel, e.g. `{"op":"watch"}`, without a second `client` field. Its reply and subsequent stream follow the operation's own framing. A new operation needs a new channel. Native local owner calls do not use the SSH handshake.
+
+Each client label is 1–64 ASCII letters, digits, underscores or hyphens. Labels are for display, **not authentication**. The bridge alone sends `SSH_HELLO` on local IPC. A valid hello can start a missing manager. The manager checks the OS account, restricted bridge marker and negotiation independently before dispatch.
 
 Only the local owner can request `{"op":"clients"}`. Its `ok` array groups active SSH channels by `name`, `app` and `platform` with a `connections` count. The SSH-only `ssh.install_key` operation takes a `public_key` field with a single public key line and returns `{"ok":{"added":true,"fingerprint":"SHA256:…"}}`. An existing key reports `added:false`. Confirm the account and fingerprint before submitting. This grants SSH access to the whole account; never send a private key.
+
+## Paged scrollback
+
+`{"op":"history.get"}` returns `{"ok":{"rows":10000}}`. `{"op":"history.set","rows":1000,"expected":10000}` changes the limit for future launches in this service. Omit `expected` for an unconditional update. Valid range: 0–100,000. Zero disables host history. The default safety budget is 16 MiB. These are rows leaving the main screen, not recordings of repaints or alternate pages.
+
+Only when `scrollback` was negotiated, send `view:1` with the PID and grid in `attach_for`. At this stage `ok:true` means raw VT (for example, an older terminal host). Otherwise `ok` is the [native view negotiation](../reconsole-tty/README.md#viewer-output) object, with optional `scrollback:{"version":1,"session_id":"…"}` and/or `activity:1`. Decode native output records from the first byte after the ACK, not from terminal contents. Client input framing does not change.
+
+While the negotiated view is attached, use a separate authenticated channel to request `{"op":"history.page","name":"work","pid":123,"session_id":"…","generation":0,"before":700,"rows":128}`. `ok` is the [native lines page](../reconsole-tty/README.md#paging-above-the-live-main-screen) in JSON, not a VT replay. Start from the latest commit's exclusive `next_line_id`, and request 1–128 rows. Validate all IDs and discard late results outside the live generation/range. Clear the cache on disconnect. A page never moves the live boundary or acquires a seat.
 
 ## Shared profiles
 

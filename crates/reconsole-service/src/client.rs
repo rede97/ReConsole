@@ -1,7 +1,7 @@
-use crate::invalid;
 use crate::platform::{self, ipc};
+use crate::{check_ssh_request, invalid, read_ssh_hello, read_ssh_request, reject};
 use reconsole_protocol::{
-    Input, MAX_REPLY, MAX_REQUEST, SSH_HELLO, read_frame, valid_name, write_frame,
+    Input, MAX_REPLY, MAX_REQUEST, SSH_HELLO, hello, read_frame, valid_name, write_frame,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -77,9 +77,6 @@ fn client_identity(name: Option<&str>) -> Value {
 
 pub(super) fn call(service: &str, ssh: Option<&Ssh<'_>>, mut request: Value) -> io::Result<Value> {
     check_service(service)?;
-    if let Some(ssh) = ssh {
-        request["client"] = client_identity(ssh.client);
-    }
     let mode = Mode::for_request(&request);
     let size = if mode == Mode::Attach && io::stdin().is_terminal() && io::stdout().is_terminal() {
         console_size()
@@ -103,17 +100,23 @@ pub(super) fn call(service: &str, ssh: Option<&Ssh<'_>>, mut request: Value) -> 
             ssh.config,
         )?
         .spawn()?;
-        let result = exchange(
-            child.stdout.take().unwrap(),
-            child.stdin.take().unwrap(),
-            &bytes,
-            mode,
-            size,
-        );
+        let mut reader = child.stdout.take().unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let result = ssh_handshake(&mut reader, &mut writer, ssh.client, &request)
+            .and_then(|()| exchange(reader, writer, &bytes, mode, size));
         if result.is_err() {
             let _ = child.kill();
         }
         let status = child.wait();
+        if let (Err(error), Ok(status)) = (&result, &status)
+            && status.code() == Some(255)
+            && matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+            )
+        {
+            return Err(io::Error::other("SSH connection failed"));
+        }
         let value = result?;
         let status = status?;
         if !status.success() {
@@ -132,6 +135,30 @@ pub(super) fn call(service: &str, ssh: Option<&Ssh<'_>>, mut request: Value) -> 
         })?;
         exchange(pipe.try_clone()?, pipe, &bytes, mode, size)
     }
+}
+
+fn parse_hello(frame: &[u8]) -> Result<hello::Negotiated, hello::Error> {
+    let reply = serde_json::from_slice(frame).map_err(|_| hello::Error::Invalid)?;
+    hello::negotiate(&reply)
+}
+
+fn ssh_handshake(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    name: Option<&str>,
+    request: &Value,
+) -> io::Result<()> {
+    let greeting = hello::request(client_identity(name))?;
+    write_frame(writer, &serde_json::to_vec(&greeting)?)?;
+    let reply = read_frame(reader, hello::MAX_HELLO).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), hello::Error::Legacy),
+        io::ErrorKind::InvalidData => io::Error::new(e.kind(), hello::Error::Invalid),
+        _ => e,
+    })?;
+    let mut manager =
+        parse_hello(&reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    manager.capabilities.observe &= manager.platform == "windows";
+    check_ssh_request(request, manager.capabilities)
 }
 
 // Only an explicit service response, never a disconnected transport, signals
@@ -329,20 +356,68 @@ fn connect_or_wake<T>(
     }
 }
 
-fn bridge_request<W: Write>(
+// Only the manager on this pipe can grant capabilities. In particular, a
+// legacy ACK or a success for another major must never reach SSH as success.
+fn bridge_hello<P: Read + Write>(
     input: &mut impl Read,
-    connect: impl FnOnce() -> io::Result<W>,
-) -> io::Result<(W, Mode)> {
-    let frame = read_frame(input, MAX_REQUEST)?;
-    let request: Value = serde_json::from_slice(&frame)?;
-    crate::check_ssh_request(&request)?;
+    connect: impl FnOnce() -> io::Result<P>,
+) -> Result<(P, Vec<u8>, hello::Features), Value> {
+    let greeting = read_ssh_hello(input)?;
+    let unavailable =
+        |_| json!({"error":"ReConsole manager unavailable","code":"manager_unavailable"});
+    let mut pipe = connect().map_err(unavailable)?;
+    write_frame(&mut pipe, SSH_HELLO).map_err(unavailable)?;
+    write_frame(&mut pipe, &greeting.frame).map_err(unavailable)?;
+    let reply = read_frame(&mut pipe, hello::MAX_HELLO).map_err(unavailable)?;
+    match parse_hello(&reply) {
+        Ok(manager)
+            if manager
+                .capabilities
+                .is_subset_of(greeting.offer.selected(&manager.platform)) =>
+        {
+            Ok((pipe, reply, manager.capabilities))
+        }
+        Err(hello::Error::Incompatible(version)) => {
+            let mut refusal = hello::rejection("protocol_mismatch");
+            refusal["protocol"] = json!({"major":version.major,"minor":version.minor});
+            Err(refusal)
+        }
+        _ => Err(json!({"error":"Invalid ReConsole manager handshake; upgrade the service"})),
+    }
+}
+
+fn bridge_request<P: Read + Write>(
+    input: &mut impl Read,
+    out: &mut impl Write,
+    connect: impl FnOnce() -> io::Result<P>,
+) -> io::Result<Option<(P, Mode)>> {
+    let (mut pipe, greeting, features) = match bridge_hello(input, connect) {
+        Ok(accepted) => accepted,
+        Err(reply) => return reject(out, reply),
+    };
+    write_frame(out, &greeting)?;
+    let (frame, request) = match read_ssh_request(input, features) {
+        Ok(request) => request,
+        // A client may close here if a required capability was unavailable.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return reject(out, json!({"error":e.to_string()})),
+    };
     let mode = Mode::for_request(&request);
-    // Validate before any cold start. Once connected, never retry a write:
-    // the manager may already have acted even if the reply is lost.
-    let mut pipe = connect()?;
-    write_frame(&mut pipe, SSH_HELLO)?;
-    write_frame(&mut pipe, &frame)?;
-    Ok((pipe, mode))
+    // Never retry: the manager may already have acted if the reply is lost.
+    let result = write_frame(&mut pipe, &frame).and_then(|()| read_frame(&mut pipe, MAX_REPLY));
+    let response = match result {
+        Ok(response) => response,
+        Err(e) => return reject(out, json!({"error":e.to_string()})),
+    };
+    write_frame(out, &response)?;
+    if mode != Mode::Call
+        && serde_json::from_slice::<Value>(&response)?
+            .get("ok")
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((pipe, mode)))
 }
 
 /// The SSH bridge never forwards a local-owner request, even on loopback.
@@ -358,24 +433,9 @@ pub fn bridge(service: &str) -> io::Result<()> {
             || platform::launch_on_demand(service),
         )
     };
-    let result = bridge_request(&mut io::stdin(), connect).and_then(|(mut pipe, mode)| {
-        let response = read_frame(&mut pipe, MAX_REPLY)?;
-        Ok((pipe, response, mode))
-    });
-    let (mut pipe, response, mode) = match result {
-        Ok(reply) => reply,
-        Err(error) => {
-            let reply = json!({"error":error.to_string()});
-            return write_frame(&mut out, &serde_json::to_vec(&reply)?);
-        }
-    };
-    write_frame(&mut out, &response)?;
-    if serde_json::from_slice::<Value>(&response)?
-        .get("ok")
-        .is_none()
-    {
+    let Some((mut pipe, mode)) = bridge_request(&mut io::stdin(), &mut out, connect)? else {
         return Ok(());
-    }
+    };
     match mode {
         Mode::Call => Ok(()),
         Mode::Attach => relay(pipe.try_clone()?, pipe, true, None),
@@ -477,6 +537,7 @@ fn copy_input(bridge: bool, send: impl Fn(&[u8]) -> io::Result<()>) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_wire::{Wire, json_frame};
 
     #[test]
     fn observation_preserves_heartbeats_and_stops_only_at_a_frame_boundary() {
@@ -578,51 +639,251 @@ mod tests {
         );
     }
 
+    fn greeting() -> Value {
+        hello::request(client_identity(Some("Laptop_1"))).unwrap()
+    }
+
+    fn manager_reply(hello: &Value) -> Value {
+        hello::offer(hello).unwrap().reply("8.0.1-rc1", "linux")
+    }
+
     #[test]
-    fn invalid_ssh_request_cannot_wake_the_manager() {
+    fn legacy_malformed_or_incompatible_first_frame_cannot_wake_the_manager() {
+        let mut incompatible = greeting();
+        incompatible["protocol"]["major"] = json!(hello::CURRENT.major + 1);
+        let mut bad_name = greeting();
+        bad_name["client"]["name"] = json!("x.y");
         for frame in [
-            &br#"{"op":"stop"}"#[..],
-            br#"{"op":"stop","client":{"name":"x","app":"test","platform":"linux"}}"#,
-            br#"{"op":"status","client":{"name":"x","app":"test","platform":"linux"}}"#,
-            br#"{"op":"clients","client":{"name":"x","app":"test","platform":"linux"}}"#,
-            br#"{"client":{"name":"x","app":"test","platform":"linux"}}"#,
-            br#"{"op":"list","client":{"name":"x","app":"test"}}"#,
-            br#"{"op":"attach","client":{"name":"x.y","app":"test","platform":"linux"}}"#,
-            SSH_HELLO,
+            json!({"op":"stop"}).to_string(),
+            json!({"op":"list","client":client_identity(Some("Laptop_1"))}).to_string(),
+            json!({"op":"hello","client":{"name":"x"}}).to_string(),
+            bad_name.to_string(),
+            incompatible.to_string(),
+            "x".repeat(hello::MAX_HELLO + 1),
+            "ReConsole/ssh/v1".into(),
         ] {
-            let mut input = Vec::new();
-            write_frame(&mut input, frame).unwrap();
-            assert!(
-                bridge_request::<Vec<u8>>(&mut &input[..], || panic!("unexpected wake")).is_err()
-            );
+            let mut wire = Wire::new(&[frame.as_bytes(), br#"{"op":"list"}"#]);
+            let result = bridge_request::<Wire>(&mut wire.input, &mut wire.output, || {
+                panic!("unexpected wake")
+            });
+            assert!(result.unwrap().is_none());
+            let mut out = wire.output.as_slice();
+            let reply = json_frame(&mut out);
+            let code = if frame == incompatible.to_string() {
+                "protocol_mismatch"
+            } else {
+                "protocol_required"
+            };
+            assert_eq!(reply, hello::rejection(code));
+            assert!(out.is_empty());
         }
     }
 
     #[test]
-    fn bridge_marks_one_exact_request_and_leaves_stream_input_unread() {
+    fn bridge_relays_one_greeting_and_one_request_without_consuming_stream_bytes() {
+        let hello = greeting();
+        let reply = manager_reply(&hello).to_string();
         for (op, mode) in [
             ("list", Mode::Call),
             ("ssh.install_key", Mode::Call),
             ("watch", Mode::Subscription),
             ("profile.run", Mode::Attach),
         ] {
-            let client = client_identity(Some("Laptop_1"));
-            let frame = format!(r#"{{ "op":"{op}", "client":{client} }}"#);
-            let mut input = Vec::new();
-            write_frame(&mut input, frame.as_bytes()).unwrap();
-            let trailing = b"\0\xff\x1d";
-            write_frame(&mut input, trailing).unwrap();
-            let mut input = &input[..];
-            let (output, actual) = bridge_request(&mut input, || Ok(Vec::new())).unwrap();
+            let frame = format!(r#"{{ "op":"{op}" }}"#);
+            let mut wire = Wire::new(&[hello.to_string().as_bytes(), frame.as_bytes(), b"\0\xff"]);
+            let ack = br#"{"ok":true}"#;
+            let mut manager = Wire::new(&[reply.as_bytes(), ack]);
+            let trailing = b"\x1b[2J\xff";
+            manager.input.get_mut().extend_from_slice(trailing);
+            let (mut pipe, actual) =
+                bridge_request(&mut wire.input, &mut wire.output, || Ok(manager))
+                    .unwrap()
+                    .unwrap();
             assert!(mode == actual);
-            let mut output = &output[..];
+            let mut output = pipe.output.as_slice();
             assert_eq!(read_frame(&mut output, MAX_REQUEST).unwrap(), SSH_HELLO);
+            assert_eq!(json_frame(&mut output), hello);
             assert_eq!(
                 read_frame(&mut output, MAX_REQUEST).unwrap(),
                 frame.as_bytes()
             );
             assert!(output.is_empty());
-            assert_eq!(read_frame(&mut input, MAX_REQUEST).unwrap(), trailing);
+            let mut out = wire.output.as_slice();
+            assert_eq!(
+                read_frame(&mut out, hello::MAX_HELLO).unwrap(),
+                reply.as_bytes()
+            );
+            assert_eq!(read_frame(&mut out, MAX_REPLY).unwrap(), ack);
+            assert!(out.is_empty());
+            assert_eq!(read_frame(&mut wire, MAX_REQUEST).unwrap(), b"\0\xff");
+            let mut raw = Vec::new();
+            pipe.read_to_end(&mut raw).unwrap();
+            assert_eq!(raw, trailing);
+        }
+    }
+
+    #[test]
+    fn lost_or_failed_attach_ack_never_replays_the_operation_or_opens_the_stream() {
+        let hello = greeting();
+        let reply = manager_reply(&hello);
+        let hello_bytes = serde_json::to_vec(&hello).unwrap();
+        let reply_bytes = serde_json::to_vec(&reply).unwrap();
+        let attach = br#"{"op":"attach","name":"work"}"#;
+        for response in [None, Some(br#"{"error":"busy"}"#.as_slice())] {
+            let mut manager = Wire::new(&[&reply_bytes]);
+            if let Some(response) = response {
+                write_frame(manager.input.get_mut(), response).unwrap();
+            }
+            let mut wire = Wire::new(&[&hello_bytes, attach, b"\0\xff"]);
+            let result = bridge_request(&mut wire.input, &mut wire.output, || Ok(&mut manager));
+            assert!(result.unwrap().is_none());
+            let mut out = wire.output.as_slice();
+            assert_eq!(json_frame(&mut out), reply);
+            assert!(json_frame(&mut out)["error"].is_string());
+            assert!(out.is_empty());
+            let mut ipc = manager.output.as_slice();
+            assert_eq!(read_frame(&mut ipc, MAX_REQUEST).unwrap(), SSH_HELLO);
+            assert_eq!(json_frame(&mut ipc), hello);
+            assert_eq!(read_frame(&mut ipc, MAX_REQUEST).unwrap(), attach);
+            assert!(ipc.is_empty());
+            assert_eq!(read_frame(&mut wire, MAX_REQUEST).unwrap(), b"\0\xff");
+        }
+    }
+
+    #[test]
+    fn bridge_rejects_bad_manager_replies_before_reading_an_operation() {
+        let mut hello = greeting();
+        hello["capabilities"] = json!([]);
+        let overclaim = manager_reply(&greeting());
+        let mut incompatible = manager_reply(&hello);
+        incompatible["ok"]["protocol"]["major"] = json!(hello::CURRENT.major + 1);
+        for reply in [
+            r#"{"ok":true}"#.into(),
+            r#"{"error":"untrusted message"}"#.into(),
+            r#"{"ok":false}"#.into(),
+            "x".repeat(hello::MAX_HELLO + 1),
+            overclaim.to_string(),
+            incompatible.to_string(),
+        ] {
+            let mut wire = Wire::new(&[hello.to_string().as_bytes(), br#"{"op":"list"}"#]);
+            let mut manager = Wire::new(&[reply.as_bytes()]);
+            let result = bridge_request(&mut wire.input, &mut wire.output, || Ok(&mut manager));
+            assert!(result.unwrap().is_none());
+            let mut out = wire.output.as_slice();
+            let refusal = json_frame(&mut out);
+            assert!(refusal.get("ok").is_none());
+            assert!(!refusal["error"].as_str().unwrap().contains("untrusted"));
+            if reply == incompatible.to_string() {
+                assert_eq!(refusal["code"], "protocol_mismatch");
+                assert_eq!(refusal["protocol"], incompatible["ok"]["protocol"]);
+            }
+            assert!(out.is_empty());
+            assert_eq!(json_frame(&mut wire)["op"], "list");
+            let mut ipc = manager.output.as_slice();
+            assert_eq!(read_frame(&mut ipc, MAX_REQUEST).unwrap(), SSH_HELLO);
+            assert_eq!(json_frame(&mut ipc), hello);
+            assert!(ipc.is_empty());
+        }
+    }
+
+    #[test]
+    fn startup_denial_is_not_a_legacy_protocol_or_a_reason_to_send_work() {
+        let mut wire = Wire::new(&[greeting().to_string().as_bytes(), br#"{"op":"list"}"#]);
+        let result = bridge_request::<Wire>(&mut wire.input, &mut wire.output, || {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(result.unwrap().is_none());
+        assert_eq!(
+            hello::negotiate(&json_frame(&mut wire.output.as_slice())),
+            Err(hello::Error::ManagerUnavailable)
+        );
+        assert_eq!(json_frame(&mut wire)["op"], "list");
+    }
+
+    #[test]
+    fn bridge_never_forwards_owner_identity_or_unnegotiated_operations() {
+        let hello = greeting();
+        let mut reply = manager_reply(&hello);
+        reply["ok"]["capabilities"] = json!([]);
+        for request in [
+            json!({"op":"stop"}),
+            json!({"op":"clients"}),
+            json!({"op":"status"}),
+            json!({"op":"hello"}),
+            json!({"op":"list","client":hello["client"]}),
+            json!({"op":"recent.run"}),
+            json!({"op":"history.page"}),
+            json!({"op":"attach_for","view":1}),
+            json!({"op":"ssh.install_key"}),
+        ] {
+            let mut wire =
+                Wire::new(&[hello.to_string().as_bytes(), request.to_string().as_bytes()]);
+            let mut manager = Wire::new(&[reply.to_string().as_bytes()]);
+            let result = bridge_request(&mut wire.input, &mut wire.output, || Ok(&mut manager));
+            assert!(result.unwrap().is_none());
+            let mut ipc = manager.output.as_slice();
+            assert_eq!(read_frame(&mut ipc, MAX_REQUEST).unwrap(), SSH_HELLO);
+            assert_eq!(json_frame(&mut ipc), hello);
+            assert!(ipc.is_empty());
+            let mut out = wire.output.as_slice();
+            assert_eq!(json_frame(&mut out), reply);
+            assert!(json_frame(&mut out)["error"].is_string());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn ssh_cli_checks_service_and_capabilities_before_sending_an_operation() {
+        let mut reply = manager_reply(&greeting());
+        reply["ok"]["capabilities"] = json!([]);
+        reply["ok"]["protocol"]["minor"] = json!(hello::CURRENT.minor + 1);
+        let mut wire = Wire::new(&[reply.to_string().as_bytes(), br#"{"ok":[]}"#]);
+        let request = json!({"op":"list"});
+        ssh_handshake(
+            &mut wire.input,
+            &mut wire.output,
+            Some("Laptop_1"),
+            &request,
+        )
+        .unwrap();
+        let result = begin(
+            &mut wire.input,
+            &mut wire.output,
+            request.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(result, json!([]));
+        let mut out = wire.output.as_slice();
+        assert_eq!(json_frame(&mut out), greeting());
+        assert_eq!(json_frame(&mut out), request);
+        assert!(out.is_empty());
+
+        let mut mismatch = hello::rejection("protocol_mismatch");
+        mismatch["protocol"]["major"] = json!(hello::CURRENT.major + 1);
+        for (frame, hint) in [
+            (reply.to_string(), "scrollback"),
+            (mismatch.to_string(), "Upgrade the client"),
+            (r#"{"error":"untrusted message"}"#.into(), "upgrade"),
+            (r#"{"ok":true}"#.into(), "upgrade"),
+            (String::new(), "upgrade"),
+        ] {
+            let mut wire = if frame.is_empty() {
+                Wire::default()
+            } else {
+                Wire::new(&[frame.as_bytes()])
+            };
+            let error = ssh_handshake(
+                &mut wire.input,
+                &mut wire.output,
+                Some("Laptop_1"),
+                &json!({"op":"history.set","rows":200}),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(hint) && !error.contains("untrusted"));
+            let mut out = wire.output.as_slice();
+            assert_eq!(json_frame(&mut out), greeting());
+            assert!(out.is_empty());
         }
     }
 

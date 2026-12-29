@@ -33,6 +33,8 @@ reconsole attach work
 
 `attach` never starts a replacement process. If you type `exit` instead of detaching, the shell ends. Use `reconsole open work` only if you want to run the saved command again. Sessions do not survive a reboot.
 
+`reconsole history` shows the service's scrollback limit. Use `reconsole history --rows 10000` to change it for new sessions, or `--rows 0` to disable host history. On Windows and Linux the host keeps rows that leave the main screen, not a timeline of screen updates. A paging client can scroll back after reconnecting.
+
 ## Install
 
 Choose a build for your architecture from [Releases](https://github.com/rede97/ReConsole/releases) and verify it against `SHA256SUMS`, or [build from source](https://github.com/rede97/ReConsole/blob/main/docs/building.md).
@@ -52,13 +54,15 @@ curl -fL https://raw.githubusercontent.com/rede97/ReConsole/main/packaging/linux
 bash install-single.sh
 ```
 
-The installer checks `SHA256SUMS`, installs `~/.local/bin/reconsole` and updates your shell path. Reconnect to pick it up. For the full package, extract the archive and run `./install.sh`. Linux restores terminal input modes and asks full-screen applications to redraw on reattachment. It does not replay output missed while detached. [Deployment prompt for an agent](docs/deploy-agent.md)
+The installer checks `SHA256SUMS`, installs `~/.local/bin/reconsole` and updates your shell path. Reconnect to pick it up. For the full package, extract the archive and run `./install.sh`. Linux restores the title, visible screen and input modes on reattachment, not the full output history. [Deployment prompt for an agent](docs/deploy-agent.md)
 
 ### Windows
 
 Setup adds the installation folder to your user `PATH`. The portable ZIP leaves `PATH` unchanged; extract it to a trusted directory and keep the executables together. Windows also supports read-only screen observation, optional scrollback and serial sessions.
 
 ## Work across machines
+
+Remote access requires a ReConsole SSH v2 handshake. Update the client and remote executable together, then restart the remote manager. Software releases may differ; incompatible protocol majors or an older service without a handshake are rejected. Optional features are negotiated per channel.
 
 ReConsole uses the authenticated SSH account, without a network listener or a second login. A remote request starts the manager when needed. Anyone with SSH access to that account can manage **all its sessions** and start programs as that user. Make sure `reconsole` is on the host’s non-interactive SSH `PATH`.
 

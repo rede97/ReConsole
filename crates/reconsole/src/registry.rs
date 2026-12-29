@@ -1,10 +1,11 @@
 //! Per-user session registry. Platform backends own process creation, identity,
 //! credential storage, and the terminal stream; the registry never owns a PTY.
 use crate::{
-    Backend, SessionBuilder,
+    Backend, HistoryLimits, Runtime, SessionBuilder,
+    catalog::Catalog,
     recent::{self, Recent},
 };
-use reconsole_tty::{HostInfo, MAX_HISTORY_BYTES, SessionBackend, valid_name};
+use reconsole_tty::{HostInfo, SessionBackend, valid_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -101,6 +102,8 @@ struct Record {
     // Registrations created before restart support did not store this budget.
     #[serde(default)]
     history: usize,
+    #[serde(default = "default_rows")]
+    history_rows: u32,
     // Missing in old records; explicitly false always means a persistent name.
     auto_remove: Option<bool>,
     // Old registrations never opted in to storing commands outside the registry.
@@ -114,11 +117,36 @@ struct NewRecord<'a> {
     cwd: &'a Path,
     command: &'a [&'a str],
     history: usize,
+    history_rows: u32,
     auto_remove: bool,
     remember: bool,
 }
 
+fn default_rows() -> u32 {
+    HistoryLimits::default().rows
+}
+
+#[derive(Serialize, Deserialize)]
+struct Scrollback {
+    rows: u32,
+}
+
+impl Default for Scrollback {
+    fn default() -> Self {
+        Self {
+            rows: default_rows(),
+        }
+    }
+}
+
 impl NewRecord<'_> {
+    fn limits(&self) -> HistoryLimits {
+        HistoryLimits {
+            rows: self.history_rows,
+            bytes: self.history,
+        }
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.command.first().is_none_or(|arg| arg.is_empty()) {
             return Err(invalid("missing program"));
@@ -126,9 +154,7 @@ impl NewRecord<'_> {
         if self.command.iter().any(|arg| arg.contains('\0')) {
             return Err(invalid("invalid argument"));
         }
-        if self.history > MAX_HISTORY_BYTES {
-            return Err(invalid("expected a history budget from 0 to 64MiB"));
-        }
+        self.limits().validate()?;
         if !self.cwd.is_absolute() || !self.cwd.is_dir() {
             return Err(invalid(
                 "expected existing absolute working directory on server",
@@ -155,7 +181,47 @@ fn registered() -> io::Error {
     )
 }
 
+impl Runtime {
+    /// Main-screen scrollback shared by launchers in this user namespace.
+    pub fn history_rows(&self) -> io::Result<u32> {
+        Ok(self.registry.history_limits()?.rows)
+    }
+
+    /// Set the row limit for future launches. Pass the previously displayed
+    /// value to reject concurrent changes, or `None` to set it unconditionally.
+    pub fn set_history_rows(&self, rows: u32, expected: Option<u32>) -> io::Result<()> {
+        HistoryLimits {
+            rows,
+            ..Default::default()
+        }
+        .validate()?;
+        let catalog = Catalog::lock(&self.registry.backend, "history")?;
+        if let Some(old) = expected
+            && old != catalog.read::<Scrollback>()?.rows
+        {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "history settings changed",
+            ));
+        }
+        if rows == default_rows() {
+            return catalog.clear();
+        }
+        catalog.replace(&serde_json::to_vec(&Scrollback { rows })?, || Ok(()))
+    }
+}
+
 impl Registry {
+    fn history_limits(&self) -> io::Result<HistoryLimits> {
+        let config: Scrollback = Catalog::lock(&self.backend, "history")?.read()?;
+        let limits = HistoryLimits {
+            rows: config.rows,
+            ..Default::default()
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
     pub fn new(backend: Backend, legacy_instance: fn(&str) -> bool) -> io::Result<Self> {
         fs::create_dir_all(backend.directory())?;
         Ok(Self {
@@ -259,11 +325,13 @@ impl Registry {
         let mut command = Vec::with_capacity(args.len() + 1);
         command.push(program);
         command.extend_from_slice(args);
+        let limits = self.history_limits()?;
         let launch = NewRecord {
             name: name.as_str(),
             cwd,
             command: &command,
-            history: builder.history,
+            history: builder.history.unwrap_or(limits.bytes),
+            history_rows: limits.rows,
             auto_remove: builder.name.is_none(),
             remember: builder.remember,
         };
@@ -280,15 +348,17 @@ impl Registry {
     pub fn replay(self: &Arc<Self>, id: &str) -> io::Result<Name> {
         let name = Name::instance()?;
         let _guard = self.mutation()?;
+        let limits = self.history_limits()?;
         let recent = Recent::lock(&self.backend)?;
         self.ensure_cleanup()?;
-        recent.replay(id, self.backend.directory(), |entry| {
+        recent.replay(id, self.backend.directory(), limits.bytes, |entry| {
             let command: Vec<_> = entry.command.iter().map(String::as_str).collect();
             let launch = NewRecord {
                 name: name.as_str(),
                 cwd: &entry.cwd,
                 command: &command,
                 history: entry.history,
+                history_rows: limits.rows,
                 auto_remove: true,
                 remember: true,
             };
@@ -327,7 +397,7 @@ impl Registry {
         drop(file);
         if let Err(e) = save.and_then(|_| {
             self.backend
-                .start(name_str, launch.cwd, launch.command, launch.history)
+                .start_with_limits(name_str, launch.cwd, launch.command, launch.limits())
         }) {
             // A short-lived child can exit after the host commits its key but
             // before our readiness probe. Preserve the record for `forget`.
@@ -460,13 +530,14 @@ impl Registry {
             cwd: &record.cwd,
             command: &command,
             history: record.history,
+            history_rows: record.history_rows,
             auto_remove: false,
             remember: record.remember,
         };
         launch.validate()?;
         self.remember(&launch, || {
             self.backend
-                .restart(launch.name, launch.cwd, launch.command, launch.history)
+                .restart(launch.name, launch.cwd, launch.command, launch.limits())
         })
     }
 

@@ -163,11 +163,11 @@ impl Recent {
         &self,
         id: &str,
         _directory: &Path,
+        history: usize,
         launch: impl FnOnce(&LaunchInfo) -> io::Result<()>,
     ) -> io::Result<()> {
-        let entries = self.load(Some(id))?;
-        #[cfg(windows)]
-        let mut entries = entries;
+        let mut entries = self.load(Some(id))?;
+        entries[0].history = history;
         #[cfg(windows)]
         if let Some(settings) = crate::serial::recipe(&entries[0].command)? {
             // Never execute a legacy helper, even if its path still exists.

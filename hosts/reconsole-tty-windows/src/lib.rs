@@ -6,7 +6,7 @@ mod session;
 
 use reconsole_platform_windows::credential::{self, Secret, generate_key};
 use reconsole_platform_windows::host::{Listener, Namespace, receive};
-use reconsole_tty::parse_history;
+use reconsole_tty::{HistoryLimits, parse_history};
 use std::ffi::OsStr;
 use std::io;
 use std::process;
@@ -18,8 +18,32 @@ struct Persistent {
     credential: Option<credential::PendingFile>,
     listener: Listener,
     first_console_arg: i32,
-    history_bytes: usize,
+    history: HistoryLimits,
     serial: Option<serial::Startup>,
+}
+
+fn history_limits(bytes: usize, inherited_key: bool) -> io::Result<HistoryLimits> {
+    const NAME: &str = "RECONSOLE_TTY_HISTORY_LIMITS";
+    let fallback = HistoryLimits {
+        bytes,
+        ..Default::default()
+    };
+    let Some(value) = std::env::var_os(NAME) else {
+        return Ok(fallback);
+    };
+    // SAFETY: Windows permits environment mutation; consume this launch-only
+    // override before ConDrv copies the environment to the application.
+    unsafe { std::env::remove_var(NAME) };
+    if !inherited_key {
+        return Ok(fallback);
+    }
+    let text = value.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let limits: HistoryLimits = serde_json::from_str(text)?;
+    limits.validate()?;
+    if bytes != if limits.enabled() { limits.bytes } else { 0 } {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(limits)
 }
 
 fn persistent() -> io::Result<Option<Persistent>> {
@@ -104,6 +128,7 @@ fn persistent() -> io::Result<Option<Persistent>> {
             _ => return Err(invalid()),
         }
     }
+    let history = history_limits(history.unwrap_or_default(), handle.is_some())?;
     let scope = Namespace::current(namespace.as_deref().unwrap_or("default"))?;
     let key = match (auth.as_deref(), key_path.as_deref(), handle) {
         (None, None, Some(handle)) => {
@@ -128,7 +153,7 @@ fn persistent() -> io::Result<Option<Persistent>> {
         credential,
         listener,
         first_console_arg,
-        history_bytes: history.unwrap_or_default(),
+        history,
         serial: serial.map(serial::Startup::prepare).transpose()?,
     }))
 }
@@ -140,7 +165,7 @@ pub fn run() -> ! {
     else {
         openconsole_rs_core::run_headless();
     };
-    history::init(s.history_bytes);
+    history::init(s.history);
     let recorder =
         history::enabled().then_some(&history::Recorder as &dyn openconsole_rs_core::History);
     openconsole_rs_core::run_persistent(s.first_console_arg, &session::Sink, recorder, |console| {

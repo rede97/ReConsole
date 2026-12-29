@@ -14,6 +14,42 @@ fn isolated_runtime(case: &str) -> io::Result<Runtime> {
 }
 
 #[test]
+fn history_settings_are_per_service_and_reject_stale_and_invalid_edits() -> io::Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("rows-{}-{nonce:x}", std::process::id());
+    let first = Runtime::open(&name)?;
+    let other = Runtime::open(&name.to_ascii_uppercase())?;
+    let separate = isolated_runtime("other")?;
+    let original = first.history_rows()?;
+    first.set_history_rows(1_000, Some(original))?;
+    assert_eq!(other.history_rows()?, 1_000);
+    assert_eq!(separate.history_rows()?, original);
+    assert_eq!(
+        other
+            .set_history_rows(0, Some(original))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        first
+            .set_history_rows(reconsole::MAX_HISTORY_ROWS + 1, None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(other.history_rows()?, 1_000);
+    other.set_history_rows(0, Some(1_000))?;
+    assert_eq!(first.history_rows()?, 0);
+    first.set_history_rows(original, Some(0))?;
+    assert_eq!(other.history_rows()?, original);
+    Ok(())
+}
+
+#[test]
 fn rejects_unsafe_names_and_launch_options_before_registration() -> io::Result<()> {
     let runtime = isolated_runtime("invalid")?;
     for name in [

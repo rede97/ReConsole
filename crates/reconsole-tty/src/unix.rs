@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum duration of one mutual authentication exchange.
 pub const PROOF_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Private SDK-to-host startup setting, removed before launching the PTY child.
+/// Keeping argv unchanged lets older hosts continue to launch the same program.
+pub const HISTORY_LIMITS_ENV: &str = "RECONSOLE_PTY_HISTORY_LIMITS";
 
 /// Per-session Unix socket endpoints.
 #[derive(Clone, Copy)]
@@ -26,6 +29,8 @@ pub enum Channel {
     Control,
     /// The interactive terminal byte stream.
     Vt,
+    /// One independently authenticated history export.
+    History,
 }
 
 /// Private rendezvous paths and identity shared by the SDK and Unix PTY host.
@@ -139,6 +144,7 @@ impl Namespace {
         let suffix = match channel {
             Channel::Control => "ctl",
             Channel::Vt => "vt",
+            Channel::History => "hist",
         };
         self.root.join(format!("{inode:x}.{suffix}"))
     }

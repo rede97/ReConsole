@@ -1,9 +1,11 @@
 //! Unix client for the v1 terminal protocol. A separate host process owns
 //! the PTY and application independently of the SDK.
-use reconsole_tty::unix::{Channel, Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer};
+use reconsole_tty::unix::{
+    Channel, HISTORY_LIMITS_ENV, Namespace, PROOF_TIMEOUT, TIMEOUT, Timed, peer,
+};
 use reconsole_tty::{
-    Capabilities, HostInfo, SessionBackend, Snapshot, Terminal, authenticate_client, read_reply,
-    valid_grid, write_request,
+    Capabilities, HistoryLimits, HistoryPage, HostInfo, SessionBackend, Snapshot, Terminal,
+    authenticate_client, read_page, read_reply, valid_grid, write_request,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -297,7 +299,7 @@ impl UnixBackend {
 
     fn session_expected(&self, name: &str, expected: Option<u32>) -> io::Result<Session> {
         let session = self.session(name)?;
-        // connect() verifies this credential's PID on both ctl and vt.
+        // connect() verifies this credential's PID independently on every channel.
         if expected.is_some_and(|pid| pid != session.pid) {
             return Err(io::Error::new(
                 ErrorKind::AlreadyExists,
@@ -341,9 +343,7 @@ impl UnixBackend {
             Some((cols, rows)) => grid(cols, rows)?,
             None => json!({}),
         };
-        session.request("session.attach", params)?;
-        let vt = session.connect(Channel::Vt)?;
-        Ok(UnixTerminal { session, vt })
+        session.attach(params).map(|(stream, _)| stream)
     }
 
     pub(crate) fn attach_view_expected(
@@ -353,8 +353,10 @@ impl UnixBackend {
         cols: u16,
         rows: u16,
     ) -> io::Result<(UnixTerminal, Capabilities)> {
-        let stream = self.attach_expected(name, expected, Some((cols, rows)))?;
-        Ok((stream, Capabilities::default()))
+        let mut params = grid(cols, rows)?;
+        params["scrollback"] = 1.into();
+        params["activity"] = 1.into();
+        self.session_expected(name, expected)?.attach(params)
     }
 
     // Keep the exclusive lock until the old inode has been unlinked or
@@ -374,7 +376,7 @@ impl UnixBackend {
         if file.metadata()?.nlink() != 1 {
             return Err(ErrorKind::NotFound.into());
         }
-        for channel in [Channel::Control, Channel::Vt] {
+        for channel in [Channel::Control, Channel::Vt, Channel::History] {
             if let Err(e) = fs::remove_file(self.scope.socket(inode, channel))
                 && e.kind() != ErrorKind::NotFound
             {
@@ -389,7 +391,7 @@ impl UnixBackend {
         name: &str,
         cwd: &Path,
         args: &[&str],
-        history: usize,
+        limits: HistoryLimits,
     ) -> io::Result<()> {
         let path = self.scope.key_path(name)?;
         let previous = path.with_extension("rckey.previous");
@@ -397,7 +399,7 @@ impl UnixBackend {
         // The Unix host exclusively creates and locks a fresh inode. Keep
         // the old one for rollback until the startup handshake completes.
         fs::rename(&path, &previous)?;
-        let result = self.start(name, cwd, args, history);
+        let result = self.start_with_limits(name, cwd, args, limits);
         if result.is_err() && !self.has_credential(name)? {
             fs::rename(previous, path)?;
         } else {
@@ -426,39 +428,46 @@ impl Session {
         let stream = self.connect(Channel::Control)?;
         let mut io = Timed::new(&stream, TIMEOUT);
         write_request(&mut io, method, &params)?;
-        read_reply(
+        let value = read_reply(
             &mut io,
             method,
             self.pid,
             self.scope.name(),
             self.scope.owner(),
             &self.name,
-        )
+        )?;
+        for extension in ["scrollback", "activity"] {
+            if value.get(extension).is_some() && params.get(extension).is_none() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "unsolicited terminal framing",
+                ));
+            }
+        }
+        Ok(value)
+    }
+
+    fn attach(self, params: Value) -> io::Result<(UnixTerminal, Capabilities)> {
+        let caps = Capabilities::negotiate(&self.request("session.attach", params)?)?;
+        let vt = self.connect(Channel::Vt)?;
+        let terminal = UnixTerminal {
+            session: self,
+            vt,
+            caps: caps.clone(),
+        };
+        Ok((terminal, caps))
     }
 }
 
-impl SessionBackend for UnixBackend {
-    type Stream = UnixTerminal;
-
-    fn directory(&self) -> &Path {
-        self.scope.directory()
-    }
-
-    fn has_credential(&self, name: &str) -> io::Result<bool> {
-        match fs::symlink_metadata(self.scope.key_path(name)?) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn start(&self, name: &str, cwd: &Path, args: &[&str], history: usize) -> io::Result<()> {
-        if history != 0 {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "Unix PTY history is not supported",
-            ));
-        }
+impl UnixBackend {
+    pub(crate) fn start_with_limits(
+        &self,
+        name: &str,
+        cwd: &Path,
+        args: &[&str],
+        limits: HistoryLimits,
+    ) -> io::Result<()> {
+        limits.validate()?;
         if args.first().is_none_or(|arg| arg.is_empty()) || !cwd.is_absolute() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -469,6 +478,7 @@ impl SessionBackend for UnixBackend {
         let (startup, child_io) = UnixStream::pair()?;
         let mut command = self.host_command()?;
         command
+            .env(HISTORY_LIMITS_ENV, serde_json::to_string(&limits)?)
             .args([self.scope.name(), name])
             .args(args)
             .current_dir(cwd)
@@ -537,6 +547,34 @@ impl SessionBackend for UnixBackend {
             }
         }
     }
+}
+
+impl SessionBackend for UnixBackend {
+    type Stream = UnixTerminal;
+
+    fn directory(&self) -> &Path {
+        self.scope.directory()
+    }
+
+    fn has_credential(&self, name: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.scope.key_path(name)?) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn start(&self, name: &str, cwd: &Path, args: &[&str], history: usize) -> io::Result<()> {
+        self.start_with_limits(
+            name,
+            cwd,
+            args,
+            HistoryLimits {
+                bytes: history,
+                ..HistoryLimits::default()
+            },
+        )
+    }
 
     fn info(&self, name: &str) -> io::Result<Option<HostInfo>> {
         let Some(session) = self.live(name)? else {
@@ -571,12 +609,21 @@ impl SessionBackend for UnixBackend {
     fn attach(&self, name: &str, size: Option<(u16, u16)>) -> io::Result<Self::Stream> {
         self.attach_expected(name, None, size)
     }
+    fn attach_view(
+        &self,
+        name: &str,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<(Self::Stream, Capabilities)> {
+        self.attach_view_expected(name, None, cols, rows)
+    }
 }
 
 /// The single interactive seat. Dropping it closes only the VT connection.
 pub struct UnixTerminal {
     session: Session,
     vt: UnixStream,
+    caps: Capabilities,
 }
 
 impl Terminal for UnixTerminal {
@@ -590,5 +637,24 @@ impl Terminal for UnixTerminal {
         self.session
             .request("session.resize", grid(cols, rows)?)
             .map(drop)
+    }
+
+    fn history_page(&self, generation: u64, before: u64, rows: usize) -> io::Result<HistoryPage> {
+        let session_id = self.caps.session_id().ok_or(ErrorKind::Unsupported)?;
+        self.session.request(
+            "session.history",
+            json!({
+                "format":"lines", "session_id":session_id,
+                "generation":generation, "before":before, "rows":rows
+            }),
+        )?;
+        let stream = self.session.connect(Channel::History)?;
+        read_page(
+            &mut Timed::new(&stream, TIMEOUT),
+            session_id,
+            generation,
+            before,
+            rows,
+        )
     }
 }

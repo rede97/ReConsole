@@ -1,6 +1,7 @@
 mod access;
 mod dispatch;
 mod fs;
+mod history;
 mod launchers;
 #[cfg(windows)]
 mod observe;
@@ -9,7 +10,7 @@ use crate::platform::{self, ipc};
 use crate::watch::Hub;
 use access::{Clients, Request};
 use dispatch::{Reply, dispatch};
-use reconsole::{Runtime, Terminal};
+use reconsole::{Runtime, View};
 use reconsole_protocol::{Input as InputFrame, MAX_REPLY, MAX_REQUEST, read_frame, write_frame};
 use serde_json::json;
 use std::io::{self, ErrorKind, Read, Write};
@@ -21,6 +22,7 @@ struct Service {
     name: String,
     runtime: Runtime,
     watches: Arc<Hub>,
+    views: history::Views,
     #[cfg(windows)]
     observers: observe::Hub,
     clients: Clients,
@@ -37,17 +39,20 @@ impl Service {
         // Hold the registration until the final write or streaming relay ends,
         // including early returns on busy subscriptions and broken pipes.
         let connection;
-        let result = match Request::read(&mut stream, owner) {
-            Ok(Request::Status) => {
+        let Some(request) = Request::read(&mut stream, owner)? else {
+            return Ok(());
+        };
+        let result = match request {
+            Request::Status => {
                 Reply::data(json!({"pid":std::process::id(),"service":self.name,"running":true}))
             }
-            Ok(Request::Stop) => {
+            Request::Stop => {
                 stop = true;
                 Reply::data(true)
             }
-            Ok(Request::Clients) => Reply::data(&self.clients),
-            Ok(Request::Local(req)) => dispatch(&self.runtime, &req),
-            Ok(Request::Ssh(client, req)) => {
+            Request::Clients => Reply::data(&self.clients),
+            Request::Local(req) => dispatch(&self.runtime, &self.views, &req),
+            Request::Ssh(client, req) => {
                 connection = self.clients.track(client);
                 if req["op"] == "ssh.install_key" {
                     req["public_key"]
@@ -56,16 +61,18 @@ impl Service {
                         .and_then(|key| crate::ssh_keys::install(key, connection.name()))
                         .and_then(Reply::data)
                 } else {
-                    dispatch(&self.runtime, &req)
+                    dispatch(&self.runtime, &self.views, &req)
                 }
             }
-            Err(e) => Err(e),
         };
         let bytes = match result {
             Ok(Reply::Attached(terminal)) => {
                 // After this reply only raw VT may be written, even on error.
                 write_frame(&mut stream, br#"{"ok":true}"#)?;
-                return relay(&mut stream, terminal);
+                return relay(&mut stream, &terminal.into());
+            }
+            Ok(Reply::View { name, pid, view }) => {
+                return self.views.serve(&mut stream, name, pid, view);
             }
             Ok(Reply::Watch(name)) => match self.watches.subscribe(&self.runtime, name) {
                 Ok(subscription) => {
@@ -123,7 +130,7 @@ impl Read for Input<'_> {
     }
 }
 
-fn relay(stream: &mut ipc::Stream, terminal: Terminal) -> io::Result<()> {
+fn relay(stream: &mut ipc::Stream, terminal: &View) -> io::Result<()> {
     let mut output = stream.try_clone()?;
     platform::read_timeout(stream, 150)?;
     let closed = AtomicBool::new(false);
@@ -131,7 +138,7 @@ fn relay(stream: &mut ipc::Stream, terminal: Terminal) -> io::Result<()> {
         let writer = thread::Builder::new().spawn_scoped(scope, || {
             let mut buf = [0; 16384];
             while !closed.load(Ordering::Acquire) {
-                match terminal.read(&mut buf, 150) {
+                match terminal.read_chunk(&mut buf, 150) {
                     Err(e) if e.kind() == ErrorKind::TimedOut => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -193,6 +200,7 @@ pub fn serve(name: &str, on_demand: bool) -> io::Result<()> {
         clients: Clients::default(),
         runtime,
         watches: Arc::default(),
+        views: history::Views::default(),
         #[cfg(windows)]
         observers: observe::Hub::default(),
         #[cfg(target_os = "linux")]

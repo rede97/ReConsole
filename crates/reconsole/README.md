@@ -108,6 +108,8 @@ After confirmation, `session.terminate_for(pid)` applies the same PID check to s
 
 ## Rendering and scrollback
 
+`runtime.history_rows()?` reads the per-account, per-namespace row limit (default 10,000). `runtime.set_history_rows(1000, Some(previous))?` updates it only if unchanged; pass `None` to overwrite. New launches, including profile launches and recent replay, inherit it. Zero disables host scrollback. The default 16 MiB guard can evict older rows sooner; `.history(bytes)` overrides it on an individual launch. Resizing does not invalidate stored rows. No ongoing snapshots or screen deltas are retained.
+
 Use `session.attach_view(cols, rows)` instead of `attach_sized` to request host scrollback and activity events. This still acquires only one interactive seat. Keep one `view.decoder()` per connection. Feed it every nonempty `view.read_chunk()` result in order, across timeouts, and call `finish()` at EOF. The chunks are **not** necessarily raw terminal output.
 
 - `Output::Bytes` is the only input to a VT renderer. A record may span multiple reads.
@@ -124,10 +126,10 @@ Cargo builds the library, not the adjacent host. Install the host in a trusted d
 
 On Windows, two installations can share a single trusted host directory. Pass `reconsole::windows::WindowsBackend::with_host_directory(namespace, directory)?` to `Runtime::from_backend` with the absolute local installation directory containing the service's `OpenConsole.exe`. It replaces the adjacent location for both launch and verification. Never derive this path from a session, a remote client or a PATH search. Host account, logon, integrity and key checks still apply.
 
-| SDK 0.1 | Local host | Capabilities |
+| Platform | Local host | Capabilities |
 | --- | --- | --- |
 | Windows x64 / ARM64 MSVC | Persistent `OpenConsole.exe`, local v1 | Live VT and native screen snapshot. Paged history and activity require negotiated extensions. |
-| Linux and macOS (experimental) | `reconsole-pty` from `reconsole-tty-unix` 0.1 | Live PTY and reattachment; no screen snapshot or scrollback |
+| Linux and macOS (experimental) | `reconsole-pty` from `reconsole-tty-unix` | Live PTY, visible page restoration and negotiated paged history; no standalone snapshot |
 
 Build the [Windows](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-windows) or [Unix](https://github.com/rede97/ReConsole/tree/main/hosts/reconsole-tty-unix) host, or extract it from [GitHub Releases](https://github.com/rede97/ReConsole/releases): `reconsole-windows-{x64,arm64}.zip`, `reconsole-linux-{x64,arm64}.tar.xz` or `reconsole-tty-unix-macos-{x64,arm64}.tar.gz`. The Linux installer and service are optional for SDK applications. On Windows deploy `OpenConsole.exe` with `LICENSE-Microsoft-Terminal`. The older persistent v0.1.0 host is also compatible. The standard headless ConPTY host is not. Never replace a system executable.
 

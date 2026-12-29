@@ -239,6 +239,33 @@ pub fn read_page(
         return Err(ErrorKind::InvalidInput.into());
     }
     let Object(page): Object<PageReply> = read_json(input, MAX_PAGE_JSON)?;
+    checked_page(page, session_id, generation, before, rows)
+}
+
+/// Decode the `ok` payload of an authenticated service `history.page` reply.
+/// Apply the same line, style, generation and cursor checks as [`read_page`].
+pub fn decode_history_page(
+    value: Value,
+    session_id: &str,
+    generation: u64,
+    before: u64,
+    rows: usize,
+) -> io::Result<HistoryPage> {
+    if !valid_session_id(session_id) || !(1..=MAX_PAGE_ROWS).contains(&rows) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let Object(page) = Object::<PageReply>::deserialize(value)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    checked_page(page, session_id, generation, before, rows)
+}
+
+fn checked_page(
+    page: PageReply,
+    session_id: &str,
+    generation: u64,
+    before: u64,
+    rows: usize,
+) -> io::Result<HistoryPage> {
     let boundary = Boundary {
         sequence: page.sequence,
         generation: page.generation,

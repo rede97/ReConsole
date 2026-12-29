@@ -4,6 +4,8 @@ This package builds **`OpenConsole.exe`**, the Windows implementation of [ReCons
 
 The executable owns a single native console. `--persistent NAME` enables local reattachment, authenticated pipes, snapshots and optional bounded scrollback. Its standard `--headless` mode does not enable persistence. Do not replace Windows system files. The separate `openconsole-rs` **standard** binary does not have a persistent mode.
 
+Scrollback contains only rows scrolled off the main screen. `direct history --format json` exports chronological `lines` with text, wrap flags and styles, plus retention counters and the current line boundary. It no longer returns segments of screen snapshots, deltas or resizes. Use `direct snapshot` for a one-time screen read. Building this host requires the current Core SDK with the line-only `History::commit` callback.
+
 ## Build
 
 Most applications need only the [reconsole SDK](../../crates/reconsole/README.md) and the persistent `OpenConsole.exe` with its Microsoft license from the matching Windows installation. Cargo never builds this host for SDK users. To build it separately, export a trusted precompiled Core SDK with `bash tools/export-core.sh` in the external openconsole-rs project. Use the exact same Rust compiler, target and MSVC toolset. No Microsoft Terminal checkout is needed in ReConsole.

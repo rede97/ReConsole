@@ -11,7 +11,9 @@ use reconsole_platform_windows::{credential, ipc};
 use credential::Secret;
 use host::{Session, TIMEOUT};
 use reconsole_platform_windows::host::Namespace;
-use reconsole_tty::{Capabilities, HistoryPage, HostInfo, SessionBackend, Snapshot, Terminal};
+use reconsole_tty::{
+    Capabilities, HistoryLimits, HistoryPage, HostInfo, SessionBackend, Snapshot, Terminal,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -144,7 +146,7 @@ impl WindowsBackend {
         name: &str,
         cwd: &Path,
         args: &[&str],
-        history: usize,
+        limits: HistoryLimits,
         key: &Secret,
     ) -> io::Result<()> {
         let session = Session::new(&self.scope, name, Some(key));
@@ -154,9 +156,29 @@ impl WindowsBackend {
             size: None,
             pending: None,
         }
-        .start(&session, args, history, |pid, deadline| {
+        .start(&session, args, limits, |pid, deadline| {
             session.info(Some(pid), deadline).map(drop)
         })
+    }
+
+    pub(crate) fn start_with_limits(
+        &self,
+        name: &str,
+        cwd: &Path,
+        args: &[&str],
+        limits: HistoryLimits,
+    ) -> io::Result<()> {
+        limits.validate()?;
+        let key_path = self.key_path(name)?;
+        // Commit the capability before starting the host. A manager crash
+        // after CreateProcess must not leave a running, unreachable session.
+        let key = credential::generate_key()?;
+        credential::save_host(&key_path, &key, self.scope.prefix().as_bytes())?;
+        let result = self.launch(name, cwd, args, limits, &key);
+        if result.is_err() {
+            fs::remove_file(key_path)?;
+        }
+        result
     }
 
     // The registry holds the mutation lock and has authenticated the old
@@ -167,8 +189,9 @@ impl WindowsBackend {
         name: &str,
         cwd: &Path,
         args: &[&str],
-        history: usize,
+        limits: HistoryLimits,
     ) -> io::Result<()> {
+        limits.validate()?;
         let path = self.key_path(name)?;
         let next = path.with_extension("rckey.next");
         if next.try_exists()? {
@@ -180,7 +203,7 @@ impl WindowsBackend {
             fs::remove_file(next)?;
             return Err(err);
         }
-        self.launch(name, cwd, args, history, &key)
+        self.launch(name, cwd, args, limits, &key)
     }
 }
 
@@ -194,16 +217,15 @@ impl SessionBackend for WindowsBackend {
     }
 
     fn start(&self, name: &str, cwd: &Path, args: &[&str], history: usize) -> io::Result<()> {
-        let key_path = self.key_path(name)?;
-        // Commit the capability before starting the host. A manager crash
-        // after CreateProcess must not leave a running, unreachable session.
-        let key = credential::generate_key()?;
-        credential::save_host(&key_path, &key, self.scope.prefix().as_bytes())?;
-        let result = self.launch(name, cwd, args, history, &key);
-        if result.is_err() {
-            fs::remove_file(key_path)?;
-        }
-        result
+        self.start_with_limits(
+            name,
+            cwd,
+            args,
+            HistoryLimits {
+                bytes: history,
+                ..Default::default()
+            },
+        )
     }
 
     fn info(&self, name: &str) -> io::Result<Option<HostInfo>> {
@@ -321,5 +343,94 @@ impl Terminal for WindowsTerminal {
         let id = self.caps.session_id().ok_or(ErrorKind::Unsupported)?;
         self.session()
             .history_page(self.host.id(), id, generation, before, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Host(WindowsBackend);
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = self.0.terminate("shell");
+            let _ = self.0.forget("shell");
+            let _ = fs::remove_dir(self.0.directory());
+        }
+    }
+
+    #[test]
+    #[ignore = "set RECONSOLE_TEST_HOST to a freshly built persistent OpenConsole.exe"]
+    fn history_limits_survive_host_restart() -> io::Result<()> {
+        let path = std::env::var_os("RECONSOLE_TEST_HOST").expect("set RECONSOLE_TEST_HOST");
+        let exe = std::path::absolute(path)?;
+        let namespace = format!("hist-{:016x}", getrandom::u64().unwrap());
+        let host = Host(WindowsBackend::with_host_directory(
+            &namespace,
+            exe.parent().unwrap(),
+        )?);
+        let backend = &host.0;
+        fs::create_dir_all(backend.directory())?;
+        let cwd = std::env::current_dir()?;
+        let args = ["cmd.exe", "/d", "/q"];
+        let mut previous = None;
+        for (i, (rows, bytes)) in [(3, 65536), (3, 65536), (0, 65536), (7, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let limits = HistoryLimits { rows, bytes };
+            if i == 0 {
+                backend.start_with_limits("shell", &cwd, &args, limits)?;
+            } else {
+                backend.restart("shell", &cwd, &args, limits)?;
+            }
+            let info = backend.info("shell")?.unwrap();
+            assert_eq!(info.extra["history"]["budget_rows"], rows);
+            assert_eq!(info.extra["history"]["budget_bytes"], bytes);
+            let view = crate::View::new(backend.attach_view("shell", 80, 8)?);
+            let id = view.capabilities().session_id();
+            if limits.enabled() {
+                assert_ne!(id, previous.as_deref());
+                previous = Some(id.unwrap().to_owned());
+                // The launch override must never reach the hosted shell.
+                view.input(b"if not defined RECONSOLE_TTY_HISTORY_LIMITS (for /l %i in (1,1,40) do @echo line_%i)\r")?;
+                let mut decoder = view.decoder();
+                let mut buf = [0; 4096];
+                let mut mark = crate::Boundary::default();
+                let deadline = Instant::now() + TIMEOUT;
+                while mark.next < 24 {
+                    if Instant::now() >= deadline {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    let n = view.read_chunk(&mut buf, 2000)?;
+                    if n == 0 {
+                        return Err(ErrorKind::UnexpectedEof.into());
+                    }
+                    decoder.feed(&buf[..n], |event| {
+                        if let crate::Output::Commit(boundary) = event {
+                            mark = boundary;
+                        }
+                    })?;
+                }
+                assert_eq!(mark.next - mark.first, u64::from(rows));
+            } else {
+                assert_eq!(id, None);
+                assert_eq!(
+                    view.history_page(0, 1, 128).unwrap_err().kind(),
+                    ErrorKind::Unsupported
+                );
+            }
+            drop(view);
+            backend.terminate_expected("shell", Some(info.pid), None)?;
+            let deadline = Instant::now() + TIMEOUT;
+            while backend.info("shell")?.is_some() {
+                if Instant::now() >= deadline {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
     }
 }

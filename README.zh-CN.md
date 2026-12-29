@@ -33,6 +33,8 @@ reconsole attach work
 
 `attach` 只接回原进程。如果输入 `exit`，Shell 就会退出。只有确实需要重新执行原命令时才用 `reconsole open work`。会话不能跨系统重启恢复。
 
+`reconsole history` 查看此服务的回滚行数。`reconsole history --rows 10000` 修改新会话上限，设为 `0` 关闭宿主历史。Windows 和 Linux 只保留滚出主屏的行，不保存逐帧快照和增量。支持分页的客户端重连后仍可向上滚动。
+
 ## 安装
 
 从 [Releases](https://github.com/rede97/ReConsole/releases) 选择对应架构的文件，使用同一版本的 `SHA256SUMS` 核对下载，或[从源码构建](https://github.com/rede97/ReConsole/blob/main/docs/building.md)。
@@ -52,13 +54,15 @@ curl -fL https://raw.githubusercontent.com/rede97/ReConsole/main/packaging/linux
 bash install-single.sh
 ```
 
-脚本自动选择架构、校验 `SHA256SUMS`、安装到 `~/.local/bin/reconsole` 并配置 PATH。请重新连接 SSH 使其生效。完整包解压后用 `./install.sh`。Linux 重新接入时会恢复终端输入模式，并通知全屏程序重绘，不回放离线输出。[交给 Agent 部署与检查](docs/deploy-agent.md)
+脚本自动选择架构、校验 `SHA256SUMS`、安装到 `~/.local/bin/reconsole` 并配置 PATH。请重新连接 SSH 使其生效。完整包解压后用 `./install.sh`。Linux 重新接入时会恢复当前标题、可见屏幕和输入模式，不回放完整输出历史。[交给 Agent 部署与检查](docs/deploy-agent.md)
 
 ### Windows
 
 安装程序会自动将安装目录加入当前用户的 `PATH`。便携 ZIP 不修改 `PATH`，请将其完整解压到可信目录，保留随附的可执行文件。Windows 还支持只读查看当前屏幕、可选的彩色回滚和串口会话。
 
 ## 跨设备接入
+
+远程接入要求 ReConsole SSH v2 握手。请同步更新客户端和远端程序，并重启远端管理器。软件版本可以不同；主协议版本不一致或旧服务没有握手时会拒绝连接。可选能力按通道协商。
 
 通过 SSH 登录即可访问该账户的服务，无需额外的网络端口或第二次登录。首次远程请求自动拉起管理器。**能登录该账户的客户端可以管理全部会话，并以该账户运行程序。** 确认非交互 SSH 的 PATH 中可以找到 `reconsole`。
 

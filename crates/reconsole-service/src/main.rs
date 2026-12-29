@@ -17,6 +17,7 @@ mod watch;
 
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command, FsAction, RecentAction, Scope, SshKeyAction};
+use reconsole_protocol::{MAX_REQUEST, hello, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -28,18 +29,69 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-// Check before waking a manager and again at the IPC boundary. A bridge can
-// share the owner's logon but must never exercise local management rights.
-fn check_ssh_request(request: &Value) -> io::Result<()> {
-    reconsole_protocol::ssh_client(request)?;
-    match request["op"].as_str() {
-        None | Some("") => Err(invalid("missing operation")),
-        Some("status" | "stop" | "clients") => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "local owner only",
-        )),
-        Some(_) => Ok(()),
+// Validate before waking a manager, and independently at the IPC boundary.
+// The bridge forwards the original frame; the manager retains only the labels.
+struct SshHello {
+    frame: Vec<u8>,
+    client: Value,
+    offer: hello::Offer,
+}
+
+fn read_ssh_hello(input: &mut impl Read) -> Result<SshHello, Value> {
+    let required = || hello::rejection("protocol_required");
+    let frame = read_frame(input, hello::MAX_HELLO).map_err(|_| required())?;
+    let mut body: Value = serde_json::from_slice(&frame).map_err(|_| required())?;
+    let offer = hello::offer(&body).map_err(|_| required())?;
+    if offer.protocol.major != hello::CURRENT.major {
+        return Err(hello::rejection("protocol_mismatch"));
     }
+    Ok(SshHello {
+        frame,
+        client: body["client"].take(),
+        offer,
+    })
+}
+
+// A bridge can share the owner's logon but must never exercise local rights
+// or change identity after the greeting.
+fn check_ssh_request(request: &Value, features: hello::Features) -> io::Result<()> {
+    if request.get("client").is_some() {
+        return Err(invalid("SSH client identity belongs only in hello"));
+    }
+    match request["op"].as_str() {
+        None | Some("") => return Err(invalid("missing operation")),
+        Some("hello") => return Err(invalid("unexpected second hello")),
+        Some("status" | "stop" | "clients") => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "local owner only",
+            ));
+        }
+        Some(_) => {}
+    }
+    if let Some(feature) = features.missing(request) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("ReConsole capability '{feature}' was not negotiated"),
+        ));
+    }
+    Ok(())
+}
+
+fn read_ssh_request(
+    input: &mut impl Read,
+    features: hello::Features,
+) -> io::Result<(Vec<u8>, Value)> {
+    let frame = read_frame(input, MAX_REQUEST)?;
+    // An incomplete JSON body in a complete frame is not transport EOF.
+    let request = serde_json::from_slice(&frame).map_err(|_| invalid("invalid SSH request"))?;
+    check_ssh_request(&request, features)?;
+    Ok((frame, request))
+}
+
+fn reject<T>(out: &mut impl Write, reply: Value) -> io::Result<Option<T>> {
+    write_frame(out, &serde_json::to_vec(&reply)?)?;
+    Ok(None)
 }
 
 fn watch_request(scope: &Scope) -> Value {
@@ -66,6 +118,13 @@ fn working_directory(cwd: Option<&std::path::Path>, remote: bool) -> io::Result<
     Ok(Value::String(text.into()))
 }
 
+fn launch_budget(req: &mut Value, budget: Option<&str>) {
+    req["history"] = budget.unwrap_or("0").into();
+    if budget.is_none() {
+        req["history_default"] = true.into();
+    }
+}
+
 fn run(cli: &Cli) -> io::Result<()> {
     use Command::*;
     let service = cli.service();
@@ -87,6 +146,8 @@ fn run(cli: &Cli) -> io::Result<()> {
         Bridge { instance } => return client::bridge(instance),
         Watch(scope) => watch_request(scope),
         List | Ps { .. } => json!({"op":"list"}),
+        History { rows: Some(rows) } => json!({"op":"history.set","rows":rows}),
+        History { rows: None } => json!({"op":"history.get"}),
         Fs(action) => match action {
             FsAction::Roots => json!({"op":"fs.roots"}),
             FsAction::Home => json!({"op":"fs.home"}),
@@ -125,9 +186,9 @@ fn run(cli: &Cli) -> io::Result<()> {
             no_recent,
         } => {
             let cwd = working_directory(cwd.as_deref(), ssh.is_some())?;
-            // Service v1's start operation already means detached creation.
             let op = if mode.detach { "start" } else { "run" };
-            let mut req = json!({"op":op,"history":history,"command":command});
+            let mut req = json!({"op":op,"command":command});
+            launch_budget(&mut req, history.as_deref());
             req["cwd"] = cwd;
             if let Some(name) = name {
                 req["name"] = json!(name);
@@ -194,5 +255,47 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stderr(), "error: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod test_wire {
+    use super::*;
+
+    // Separate queues let tests check exactly which bytes each peer consumed.
+    #[derive(Default)]
+    pub struct Wire {
+        pub input: io::Cursor<Vec<u8>>,
+        pub output: Vec<u8>,
+    }
+
+    impl Wire {
+        pub fn new(frames: &[&[u8]]) -> Self {
+            let mut wire = Self::default();
+            for frame in frames {
+                write_frame(wire.input.get_mut(), frame).unwrap();
+            }
+            wire
+        }
+    }
+
+    impl Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Wire {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    pub fn json_frame(input: &mut impl Read) -> Value {
+        serde_json::from_slice(&read_frame(input, hello::MAX_HELLO).unwrap()).unwrap()
     }
 }

@@ -219,7 +219,7 @@ impl Runtime {
         &self,
         name: &str,
         directory: Option<&Path>,
-        history: usize,
+        history: impl Into<Option<usize>>,
     ) -> io::Result<Session> {
         // Take a snapshot and release its lock before entering the registry.
         let mut entries = self.profiles()?;

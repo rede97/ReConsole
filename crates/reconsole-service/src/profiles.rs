@@ -31,9 +31,9 @@ pub enum Action {
         /// COM device on the Windows host, required for a serial template
         #[arg(long)]
         port: Option<String>,
-        /// Scrollback budget in bytes, KiB or MiB
-        #[arg(long, default_value = "0", value_parser = crate::cli::history)]
-        history: String,
+        /// Override the service scrollback budget in bytes, KiB or MiB
+        #[arg(long, value_parser = crate::cli::history)]
+        history: Option<String>,
     },
 }
 
@@ -182,7 +182,8 @@ pub fn request(
             } else {
                 "profile.run"
             };
-            let mut req = json!({"op":op, "alias":alias, "history":history});
+            let mut req = json!({"op":op, "alias":alias});
+            crate::launch_budget(&mut req, history.as_deref());
             if let Some(port) = port {
                 req["port"] = json!(port);
             } else {

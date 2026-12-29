@@ -54,6 +54,7 @@ impl Pty {
         let parent = process::id() as libc::pid_t;
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .env_remove(reconsole_tty::unix::HISTORY_LIMITS_ENV)
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave);

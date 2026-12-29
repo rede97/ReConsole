@@ -191,6 +191,18 @@ fn independent_instances(runtime: &Runtime, namespace: &str) -> io::Result<()> {
     assert_eq!(runtime.recent()?[0].id, *id);
     assert_eq!(runtime.sessions()?.len(), 6);
 
+    // This recipe previously ran with an explicit zero budget. A replay
+    // is a new instance, not a reattachment to a host with the old limits.
+    let view = replay.attach_view(80, 24)?;
+    let paged = cfg!(unix) || replay.info()?.host.unwrap().extra.contains_key("telemetry");
+    assert_eq!(view.capabilities().session_id().is_some(), paged);
+    drop(view);
+    wait_for(&replay, Status::Detached)?;
+    let view = from_profile.attach_view(80, 24)?;
+    assert!(view.capabilities().session_id().is_none());
+    drop(view);
+    wait_for(&from_profile, Status::Detached)?;
+
     let mut tty = first.attach()?;
     #[cfg(windows)]
     {
@@ -327,12 +339,12 @@ fn persistent_shell() -> io::Result<()> {
         assert_eq!(
             runtime
                 .session("work")
-                .history(1024)
+                .history(reconsole::MAX_HISTORY_BYTES + 1)
                 .start("/bin/sh", &[])
                 .err()
                 .unwrap()
                 .kind(),
-            ErrorKind::Unsupported
+            ErrorKind::InvalidInput
         );
         assert!(
             runtime
@@ -566,6 +578,7 @@ fn persistent_shell() -> io::Result<()> {
     let path = runtime.directory().join("session-work.json");
     let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     record.as_object_mut().unwrap().remove("history");
+    record.as_object_mut().unwrap().remove("history_rows");
     std::fs::write(path, serde_json::to_vec(&record)?)?;
     let mut terminal = std::thread::scope(|scope| {
         let other = scope.spawn(|| session.open());

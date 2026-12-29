@@ -1,8 +1,7 @@
-//! Service v1 wire format. The transport is a duplex byte stream, not a PTY.
-//!
-//! This crate does not open sockets or run SSH. Establish a trusted transport
-//! first. For an attached session, decode input frames with [`Input::decode`]
-//! and read output as **raw VT**, not length-prefixed frames.
+//! ReConsole service framing and [SSH negotiation](hello). The transport is
+//! a duplex byte stream, not a PTY. This crate does not open sockets or run SSH.
+//! After an attach, decode input with [`Input::decode`]. Output is raw VT
+//! unless the operation explicitly negotiated native view records.
 //!
 //! ```
 //! use reconsole_protocol::{read_frame, write_frame, MAX_REQUEST};
@@ -15,6 +14,7 @@
 // Retain the old wire codec for SDK users, never enable it in the manager or clients.
 #[cfg(feature = "device")]
 pub mod device;
+pub mod hello;
 pub mod watch;
 
 use std::io::{self, Read, Write};
@@ -26,7 +26,7 @@ pub const MAX_REPLY: usize = 16 * 1024 * 1024;
 
 /// Local IPC marker sent only by the SSH bridge before the client's JSON frame.
 /// It selects the restricted bridge path even for same-logon connections.
-pub const SSH_HELLO: &[u8] = b"ReConsole/ssh/v1";
+pub const SSH_HELLO: &[u8] = b"ReConsole/ssh/v2";
 
 /// Extract display-only identification. Neither this label nor the IPC marker
 /// authenticates a user; that requires SSH and the local account checks.

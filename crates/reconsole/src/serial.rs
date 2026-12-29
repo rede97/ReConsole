@@ -165,7 +165,11 @@ pub(crate) fn recipe(args: &[String]) -> io::Result<Option<Settings>> {
 impl Runtime {
     /// Start a generated serial session. An absent port retries in the host;
     /// dropping this SDK handle does not close the port or end the session.
-    pub fn launch_serial(&self, settings: &Settings, history: usize) -> io::Result<Session> {
+    pub fn launch_serial(
+        &self,
+        settings: &Settings,
+        history: impl Into<Option<usize>>,
+    ) -> io::Result<Session> {
         self.launch()
             .history(history)
             .cwd(self.directory())

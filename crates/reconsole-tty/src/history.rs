@@ -1,4 +1,52 @@
+use serde::{Deserialize, Serialize};
 use std::io;
+
+/// Maximum number of main-screen rows retained by a session.
+pub const MAX_HISTORY_ROWS: u32 = 100_000;
+
+/// Per-session limits. The first limit reached evicts the oldest rows.
+/// Neither limit allocates storage ahead of output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryLimits {
+    /// Number of physical rows above the visible main grid.
+    pub rows: u32,
+    /// Budget for retained text, attributes and indexing.
+    pub bytes: usize,
+}
+
+impl Default for HistoryLimits {
+    fn default() -> Self {
+        Self {
+            rows: 10_000,
+            bytes: 16 << 20,
+        }
+    }
+}
+
+impl HistoryLimits {
+    /// Check limits at both the configuration and the process boundary.
+    pub fn validate(&self) -> io::Result<()> {
+        if self.rows > MAX_HISTORY_ROWS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 0 to 100000 history rows",
+            ));
+        }
+        if self.bytes > crate::MAX_HISTORY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a history budget from 0 to 64MiB",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Zero in either dimension disables host scrollback, not the live page.
+    pub fn enabled(&self) -> bool {
+        self.rows != 0 && self.bytes != 0
+    }
+}
 
 /// Parse a scrollback budget in bytes or case-insensitive `B`, `KiB`, `MiB`.
 /// The maximum is 64 MiB. A zero budget disables history.

@@ -1,5 +1,5 @@
 //! Service RPC boundary. Neither the SDK nor the host understands service requests.
-use super::{fs, launchers};
+use super::{fs, history, launchers};
 use crate::invalid;
 use reconsole::{Profile, Runtime, Session, Terminal};
 use reconsole_protocol::valid_name;
@@ -11,6 +11,11 @@ use std::path::Path;
 pub(super) enum Reply {
     Data(Vec<u8>),
     Attached(Terminal),
+    View {
+        name: String,
+        pid: u32,
+        view: reconsole::View,
+    },
     Watch(Option<String>),
     #[cfg(windows)]
     Observe(Session, u32),
@@ -71,6 +76,22 @@ fn directory(req: &Value) -> io::Result<Option<&str>> {
     }
 }
 
+// Old managers require a numeric history string. A new client sends zero
+// alongside history_default so an older Unix host can still start the shell.
+fn history_override(req: &Value) -> io::Result<Option<usize>> {
+    let bytes = req
+        .get("history")
+        .map(|_| reconsole::parse_history(string(req, "history")?))
+        .transpose()?;
+    match req.get("history_default") {
+        None | Some(Value::Bool(false)) => Ok(bytes),
+        Some(Value::Bool(true)) if bytes.unwrap_or_default() == 0 => Ok(None),
+        _ => Err(invalid(
+            "expected a byte budget or the service history default",
+        )),
+    }
+}
+
 fn launch_profile(runtime: &Runtime, req: &Value) -> io::Result<Session> {
     let target = match (directory(req)?, req.get("port")) {
         (cwd, None) => cwd,
@@ -79,15 +100,18 @@ fn launch_profile(runtime: &Runtime, req: &Value) -> io::Result<Session> {
         }
         _ => return Err(invalid("select a shell directory or a COM port, not both")),
     };
-    let history = reconsole::parse_history(string(req, "history")?)?;
-    runtime.launch_profile(string(req, "alias")?, target.map(Path::new), history)
+    runtime.launch_profile(
+        string(req, "alias")?,
+        target.map(Path::new),
+        history_override(req)?,
+    )
 }
 
 struct Launch<'a> {
     name: Option<&'a str>,
     cwd: Option<&'a str>,
     remember: bool,
-    history: usize,
+    history: Option<usize>,
     program: &'a str,
     args: Vec<&'a str>,
 }
@@ -105,7 +129,7 @@ impl<'a> Launch<'a> {
             _ => return Err(invalid("remember must be a boolean")),
         };
         let cwd = directory(req)?;
-        let history = reconsole::parse_history(string(req, "history")?)?;
+        let history = history_override(req)?;
         let command = req["command"]
             .as_array()
             .ok_or_else(|| invalid("expected command array"))?;
@@ -145,12 +169,23 @@ impl<'a> Launch<'a> {
     }
 }
 
-pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
+pub(super) fn dispatch(
+    runtime: &Runtime,
+    views: &history::Views,
+    req: &Value,
+) -> io::Result<Reply> {
     let op = string(req, "op")?;
-    if (op.starts_with("recent.") || op.starts_with("profile.")) && req.get("name").is_some() {
+    if (op.starts_with("recent.")
+        || op.starts_with("profile.")
+        || matches!(op, "history.get" | "history.set"))
+        && req.get("name").is_some()
+    {
         return Err(invalid("catalog operations do not accept a session name"));
     }
     match op {
+        "history.get" => return Reply::data(serde_json::json!({"rows":runtime.history_rows()?})),
+        "history.set" => return history::configure(runtime, req),
+        "history.page" => return views.page(req),
         "profile.list" => return launchers::list(req, runtime.profiles()?),
         "profile.create" => {
             runtime.create_profile(&Profile::deserialize(&req["profile"])?)?;
@@ -216,6 +251,21 @@ pub(super) fn dispatch(runtime: &Runtime, req: &Value) -> io::Result<Reply> {
             "profile.start" | "profile.run" => launch_profile(runtime, req)?,
             _ => runtime.get(string(req, "name")?)?,
         };
+        if op == "attach_for"
+            && let Some(version) = req.get("view")
+        {
+            if version.as_u64() != Some(1) {
+                return Err(invalid("unsupported terminal view version"));
+            }
+            let (cols, rows) = size.ok_or_else(|| invalid("a terminal view requires a grid"))?;
+            let pid = host_pid(req)?;
+            let view = session.attach_view_for(pid, cols, rows)?;
+            return Ok(Reply::View {
+                name: session.name().to_owned(),
+                pid,
+                view,
+            });
+        }
         let terminal = match (op, size) {
             ("start" | "recent.start" | "profile.start", _) => return Reply::data(session.info()?),
             ("open", Some((cols, rows))) => session.open_sized(cols, rows)?,
@@ -298,7 +348,7 @@ mod tests {
         let mut req = json!({"command":["tool"], "history":"1MiB", "remember":false});
         let launch = Launch::parse(&req).unwrap();
         assert!(!launch.remember);
-        assert_eq!(launch.history, 1024 * 1024);
+        assert_eq!(launch.history, Some(1024 * 1024));
         for bad in [Value::Null, json!(0), json!("false")] {
             req["remember"] = bad;
             assert!(Launch::parse(&req).is_err());
@@ -307,6 +357,24 @@ mod tests {
         for bad in [json!(""), json!("relative"), json!(false)] {
             req["cwd"] = bad;
             assert!(Launch::parse(&req).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_zero_opts_out_while_legacy_compatible_default_inherits() {
+        assert_eq!(history_override(&json!({})).unwrap(), None);
+        assert_eq!(history_override(&json!({"history":"0"})).unwrap(), Some(0));
+        assert_eq!(
+            history_override(&json!({"history":"0MiB","history_default":true})).unwrap(),
+            None
+        );
+        for req in [
+            json!({"history_default":1}),
+            json!({"history":null}),
+            json!({"history":"1MiB","history_default":true}),
+            json!({"history":"65MiB"}),
+        ] {
+            assert!(history_override(&req).is_err());
         }
     }
 

@@ -71,12 +71,18 @@ pub enum Command {
         /// Working directory (use an absolute path on remote hosts)
         #[arg(short = 'w', long, value_name = "DIR")]
         cwd: Option<PathBuf>,
-        /// Scrollback budget in bytes, KiB or MiB (max 64MiB; 0 disables scrollback)
-        #[arg(long, value_name = "SIZE", default_value = "0", value_parser = history)]
-        history: String,
+        /// Override the service scrollback budget in bytes, KiB or MiB (max 64MiB; 0 disables)
+        #[arg(long, value_name = "SIZE", value_parser = history)]
+        history: Option<String>,
         /// Executable followed by its arguments
         #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
         command: Vec<String>,
+    },
+    /// Show or set the service's scrollback rows for future sessions
+    History {
+        /// Maximum rows to keep per session (0 disables host scrollback)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100000))]
+        rows: Option<u32>,
     },
     /// Manage and launch shared shell and serial templates on the service
     #[command(

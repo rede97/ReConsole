@@ -3,11 +3,11 @@ use super::host::{Session, TIMEOUT};
 use super::{WindowsTerminal, ipc, launch, raw_params, view_params};
 use crate::{Terminal, View, grid};
 use reconsole_platform_windows::host::Namespace;
-use reconsole_tty::MAX_HISTORY_BYTES;
+use reconsole_tty::HistoryLimits;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf, absolute};
 use std::sync::Arc;
 use std::time::Instant;
@@ -124,8 +124,9 @@ impl DirectSession {
         Session::new(&self.scope, &self.name, self.key()?.as_ref()).write_snapshot(format, out)
     }
 
-    /// Stream `text` lines or a `json` timeline without attaching. An optional
-    /// positive byte limit selects recent whole segments, not encoded output bytes.
+    /// Stream retained scrollback as `text` or styled `json` lines without
+    /// attaching. An optional positive byte limit selects the newest whole
+    /// rows by storage cost, not encoded output bytes.
     pub fn history(&self, format: &str, limit: Option<usize>, out: impl Write) -> io::Result<()> {
         Session::new(&self.scope, &self.name, self.key()?.as_ref())
             .write_history(format, limit, out)
@@ -214,9 +215,11 @@ impl DirectSession {
         connect: impl Fn(&Session<'_>, u32, Instant) -> io::Result<T>,
     ) -> io::Result<(T, Option<Secret>)> {
         grid(cols, rows)?;
-        if history > MAX_HISTORY_BYTES {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        let limits = HistoryLimits {
+            bytes: history,
+            ..Default::default()
+        };
+        limits.validate()?;
         // Reserve the key file exclusively before launching. The host receives
         // only an inherited reader; rollback never removes a file by name.
         let (key, pending) = if let Some(path) = &self.key_file {
@@ -233,7 +236,7 @@ impl DirectSession {
             size: Some((cols, rows)),
             pending,
         };
-        let result = launch.start(&session, command, history, |pid, deadline| {
+        let result = launch.start(&session, command, limits, |pid, deadline| {
             connect(&session, pid, deadline)
         })?;
         Ok((result, key))

@@ -355,6 +355,13 @@ fn pages_preserve_utf8_styles_and_handle_eviction_or_generation_changes() {
         {"line_id":7,"text":"","wrapped":false}
     ]));
     let decoded = download(&response, 8).unwrap();
+    let service_page = page(serde_json::to_value(&decoded.lines).unwrap());
+    assert_eq!(
+        crate::decode_history_page(service_page, ID, 2, 8, 2).unwrap(),
+        decoded
+    );
+    assert!(crate::decode_history_page(response.clone(), ID, 3, 8, 2).is_err());
+    assert!(crate::decode_history_page(response.clone(), ID, 2, 9, 2).is_err());
     assert_eq!(decoded.boundary.next, 10);
     assert_eq!(decoded.lines[0].text, "界OK ");
     assert!(decoded.lines[0].wrapped);

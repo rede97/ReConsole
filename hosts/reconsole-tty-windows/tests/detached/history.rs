@@ -40,7 +40,7 @@ fn text(session: &Session) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn timeline(session: &Session, limit: &[&str]) -> Value {
+fn rows_json(session: &Session, limit: &[&str]) -> Value {
     let output = session
         .command("history")
         .args(["--format", "json"])
@@ -53,13 +53,7 @@ fn timeline(session: &Session, limit: &[&str]) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!output.stdout.contains(&0x1b));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    for segment in json["segments"].as_array().unwrap() {
-        let start = &segment["events"][0];
-        assert_eq!(start["kind"], "snapshot");
-        assert!(start["data"].as_str().unwrap().starts_with("\x1bc"));
-    }
-    json
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -231,16 +225,16 @@ fn scrollback_is_independent_authenticated_and_safe() {
     assert!(lines.contains("row-2390-"));
     assert_eq!(lines.matches("row-0150-").count(), 1);
     assert!(!lines.contains("CURRENT_SCREEN") && !lines.contains('\x1b'));
-    let before = timeline(&s, &[]);
-    assert!(before["segments"].as_array().unwrap().len() > 1);
-    assert_eq!(
-        timeline(&s, &["--limit", "1KiB"])["segments"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let before = rows_json(&s, &[]);
+    let all = before["lines"].as_array().unwrap();
+    assert_eq!(before["stored_rows"], all.len());
+    assert_eq!(before["budget_rows"], 10_000);
+    let limited = rows_json(&s, &["--limit", "1KiB"]);
+    let suffix = limited["lines"].as_array().unwrap();
+    assert!(!suffix.is_empty() && suffix.len() < all.len());
+    assert_eq!(suffix, &all[all.len() - suffix.len()..]);
     assert!(!before.to_string().contains("PRIVATE_TITLE_9442"));
+    assert!(!before.to_string().contains("CURRENT_SCREEN"));
     let mut view = View::attach(&s);
     view.expect("CURRENT_SCREEN");
     assert!(!String::from_utf8_lossy(&view.screen).contains("row-0000-"));
@@ -258,41 +252,38 @@ fn scrollback_is_independent_authenticated_and_safe() {
     ready.wait();
     #[cfg(core_title)]
     assert_eq!(s.info()["title"], "界".repeat(512));
-    let paused = timeline(&s, &[]);
-    assert!(!paused.to_string().contains("STILL_EDITING"));
+    let paused = rows_json(&s, &[]);
+    assert_eq!(paused["lines"], before["lines"]);
     advance.signal();
     ready.wait();
-    let completed = timeline(&s, &[]);
-    let events: Vec<_> = completed["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|s| s["events"].as_array().unwrap())
-        .collect();
-    assert!(
-        events
-            .iter()
-            .any(|e| e["kind"] == "resize" && e["cols"] == 98 && e["rows"] == 12)
-    );
-    assert!(events.iter().any(|e|e["kind"]=="delta" && e["data"].as_str().unwrap().contains("FINISHED_FRAME")));
+    let completed = rows_json(&s, &[]);
+    assert_eq!(completed["lines"], before["lines"]);
+    assert_eq!(completed["stored_bytes"], before["stored_bytes"]);
+    assert!(!completed.to_string().contains("FINISHED_FRAME"));
     assert!(!text(&s).contains("ALT_ONLY"));
-    assert_eq!(s.info()["pid"], info["pid"]);
+    let current = s.info();
+    assert_eq!(current["pid"], info["pid"]);
+    assert_eq!(
+        (current["cols"].as_u64(), current["rows"].as_u64()),
+        (Some(98), Some(12))
+    );
+    let mut resumed = View::attach(&s);
+    resumed.expect("FINISHED_FRAME");
+    resumed.detach(&s);
     advance.signal();
 }
 
 #[test]
-fn elastic_budget_keeps_the_newest_complete_segment() {
+fn history_never_exceeds_a_tiny_byte_budget() {
     let s = session(false);
     let (_ready, _advance) = start(&s, "128B");
     let info = s.info();
     let history = &info["history"];
-    assert_eq!(history["segments"], 1);
-    assert!(history["stored_bytes"].as_u64().unwrap() > 128);
-    assert!(history["evicted_segments"].as_u64().unwrap() > 0);
-    let json = timeline(&s, &[]);
-    assert_eq!(json["segments"].as_array().unwrap().len(), 1);
-    assert!(!json.to_string().contains("row-0000-"));
-    assert!(json.to_string().contains("CURRENT_SCREEN"));
+    assert!(history["stored_bytes"].as_u64().unwrap() <= 128);
+    assert!(history["pending_bytes"].as_u64().unwrap() <= 128);
+    assert_eq!(history["stored_rows"], 0);
+    assert_eq!(text(&s), "");
+    assert_eq!(rows_json(&s, &[])["lines"], serde_json::json!([]));
 }
 
 #[test]
@@ -322,8 +313,8 @@ fn history_is_opt_in_and_invalid_budgets_do_not_launch() {
             .unwrap();
         view.expect("LINE_64");
         assert_eq!(text(&s), "");
-        let h = timeline(&s, &[]);
-        assert_eq!(h["segments"], serde_json::json!([]));
+        let h = rows_json(&s, &[]);
+        assert_eq!(h["lines"], serde_json::json!([]));
         assert_eq!(s.info()["history"]["stored_bytes"], 0);
         denied(s.command("history").args(["--limit", "0"]));
         denied(s.command("history").args(["--format", "vt"]));

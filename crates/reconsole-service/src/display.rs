@@ -174,8 +174,13 @@ fn info(out: &mut impl Write, session: &Value) -> io::Result<()> {
     )?;
     let history = &host["history"];
     if let Some(budget) = history["budget_bytes"].as_u64() {
-        if budget == 0 {
+        if budget == 0 || history["budget_rows"].as_u64() == Some(0) {
             writeln!(out, "History      off")?;
+        } else if let (Some(used), Some(limit)) = (
+            history["stored_rows"].as_u64(),
+            history["budget_rows"].as_u64(),
+        ) {
+            writeln!(out, "History      {used} / {limit} rows")?;
         } else {
             writeln!(
                 out,
@@ -314,6 +319,10 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
             )
         }
         List | Ps { .. } => list(&mut out, value),
+        History { .. } => {
+            let rows = value["rows"].as_u64().ok_or(io::ErrorKind::InvalidData)?;
+            writeln!(out, "New sessions: {rows} scrollback rows")
+        }
         Info(_) => info(&mut out, value),
         Inspect(_) => writeln!(out, "{value:#}"),
         Run { .. }

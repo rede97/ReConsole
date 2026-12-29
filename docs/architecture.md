@@ -83,7 +83,7 @@ Windows 和 Linux 使用相同的用户级会话管理模型。`reconsole` 按�
 
 ### 图形接入和可选输出分帧
 
-SDK 提供两个不混用的接口。`attach()` 和 `attach_sized()` 只消费原始 VT，服务转发同样使用该模式。`attach_view()` 显式请求 `scrollback:1` 和 `activity:1`，只以响应中各自的版本字段为准。协议版本错误不能当作“不支持”。两项都未获确认时按原始 VT 处理，不探测输出内容。在 Windows 上，普通应用验证同目录 `OpenConsole.exe`；显式组合模式仅供 `openconsole-cpui.exe` 使用。非注册直连必须在首次连接前选择用户身份或外部密钥，密钥失败不得切换身份。SDK 注册会话仍始终使用会话密钥。
+SDK 提供两个不混用的接口。`attach()` 和 `attach_sized()` 只消费原始 VT。`attach_view()` 显式请求 `scrollback:1` 和 `activity:1`，只以响应中各自的版本字段为准。服务仅为显式请求 `view:1` 的 `attach_for` 转发协商后的记录流。协议版本错误不能当作“不支持”。两项都未获确认时按原始 VT 处理，不探测输出内容。在 Windows 上，普通应用验证同目录 `OpenConsole.exe`；显式组合模式仅供 `openconsole-cpui.exe` 使用。非注册直连必须在首次连接前选择用户身份或外部密钥，密钥失败不得切换身份。SDK 注册会话仍始终使用会话密钥。
 
 只要协商成功一项，输出就是小端 `u32` 记录流：正长度 1–16 MiB 后为 VT 字节；零后为四个 `u64`（提交序号、代次、最早行、下一行），只在历史协商成功时允许；`0xffffffff` 后为四个字节（活动类型、百分比、是否为初始状态、零保留位），只在活动协商成功时允许。输入仍是原始 VT。传输分块不等于记录边界；同一连接保留一个增量解码器，结束时检查截断。
 
@@ -97,7 +97,7 @@ SDK 应用和 Linux 完整包默认启动相邻的 `reconsole-pty`。Linux 服�
 
 Linux 的宿主和 SDK 客户端均以 glibc 2.17 为发布基线。启动时 SDK 隔离标准流之外的文件描述符；内核不支持 `close_range(CLOSE_RANGE_CLOEXEC)` 时逐个设置 `FD_CLOEXEC`，不要求 Linux 5.11。
 
-Linux 已有管理服务；macOS 暂只提供 SDK 和宿主。以下屏幕与历史是后续设计目标。PTY 不是模拟器，当前不提供快照与回滚。
+Linux 已有管理服务；macOS 暂只提供 SDK 和宿主。Unix 宿主在内存中维护当前屏幕，交互重连时先恢复标题与可见画面，再接收后续输出。与 Windows 一样，历史只保留滚出主屏的行，不依赖快照或增量链。Unix 不提供独立的只读屏幕快照。
 
 ```mermaid
 flowchart LR
@@ -184,9 +184,9 @@ flowchart LR
 
 SSH 服务验证主机和账户，ReConsole 在本机 IPC 上核对用户与进程。登录该账户即可管理对应实例中的所有会话，包括创建程序。不能通过桥接停止管理器、修改启动策略或查询本机管理信息。
 
-每次操作通过 SSH 打开无 PTY 的 `reconsole bridge SERVICE`。第一帧是小端 u32 长度和 JSON 请求，例如 `{"op":"watch","client":{"name":"workstation","platform":"windows","app":"terraterm"}}`。客户端名称、平台和应用均为 1–64 个 ASCII 字母、数字、下划线或连字符。它们是自报标签，不证明身份。`reconsole clients` 仅在本机显示按这些字段分组的活动连接数。
+每次操作通过 SSH 打开无 PTY 的 `reconsole bridge SERVICE`。第一帧是带客户端标识、协议主次版本及可选能力的 `hello`，使用小端 u32 长度和 JSON。客户端名称、平台和应用均为 1–64 个 ASCII 字母、数字、下划线或连字符。它们是自报标签，不证明身份。`reconsole clients` 仅在本机显示按这些字段分组的活动连接数。
 
-桥接先验证客户端标识，再连接同一账户的管理器。桥接向本机 IPC 写入独立的 `ReConsole/ssh/v1` 标记帧和原请求帧；不能把 SSH 输入当作本机所有者请求。管理器再次验证来访账户、请求来源和标识。回复、订阅流及终端协议不变，详见[服务协议](../crates/reconsole-protocol/README.md#ssh-requests)。
+桥接核对握手，再连接同一账户的管理器。桥接向本机 IPC 写入独立的 `ReConsole/ssh/v2` 标记帧，管理器核对来访账户、请求来源和握手。双方协议主版本一致后，在同一通道发一条不含 `client` 的操作请求。次版本取较低值，能力取交集。连接池仅复用 SSH 登录，不跨通道复用握手结果。操作的回复、订阅流和本机终端协议不变，详见[服务协议](../crates/reconsole-protocol/README.md#ssh-requests)。
 
 `ssh.install_key` 仅接受已登录账户自己的 SSH 公钥，目录由操作系统账户确定，不接受客户端指定路径。它影响账户级 SSH 登录，不局限于单个实例。SSH 主机密钥仍须核对，私钥始终留在客户端。
 

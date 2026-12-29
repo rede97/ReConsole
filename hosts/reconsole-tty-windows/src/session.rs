@@ -111,6 +111,8 @@ impl Output for Sink {
             return;
         }
         let mark = history::boundary();
+        // A quiet ED 3 or recorder gap can advance the history boundary
+        // without producing any display bytes.
         if !q.pending && q.last == Some(mark) {
             return;
         }

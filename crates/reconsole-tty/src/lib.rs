@@ -46,9 +46,10 @@ pub use control::{
     read_reply, read_request, read_server_request, read_user_reply, write_reply, write_request,
 };
 pub use export::{
-    ExportWriter, read_history, read_page, read_snapshot, write_history, write_snapshot,
+    ExportWriter, decode_history_page, read_history, read_page, read_snapshot, write_history,
+    write_snapshot,
 };
-pub use history::parse_history;
+pub use history::{HistoryLimits, MAX_HISTORY_ROWS, parse_history};
 pub use model::{
     Activity, ActivityKind, Boundary, HistoryLine, HistoryPage, HostInfo, Snapshot, StyleRun,
 };

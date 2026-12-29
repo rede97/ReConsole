@@ -102,13 +102,13 @@ pub enum Action {
         #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
     },
-    /// Export scrolled lines or a JSON timeline without attaching
+    /// Export retained main-screen rows as text or styled JSON without attaching
     History {
         #[command(flatten)]
         target: Target,
         #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
-        /// Select recent whole segments by byte budget (the newest may exceed it)
+        /// Select a suffix of complete rows by byte budget
         #[arg(long, value_name = "SIZE", value_parser = limit_bytes)]
         limit: Option<usize>,
     },

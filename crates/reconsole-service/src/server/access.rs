@@ -1,10 +1,11 @@
 //! Listener::accept verifies the account and client image. Its owner flag
 //! permits local RPC, but a bridge may also share the owner's logon.
-use reconsole_protocol::{MAX_REQUEST, SSH_HELLO, read_frame};
+use crate::{read_ssh_hello, read_ssh_request, reject};
+use reconsole_protocol::{MAX_REQUEST, SSH_HELLO, hello, read_frame, write_frame};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex};
 
 pub(super) enum Request {
@@ -16,23 +17,40 @@ pub(super) enum Request {
 }
 
 impl Request {
-    pub(super) fn read(input: &mut impl Read, owner: bool) -> io::Result<Self> {
-        let first = read_frame(input, MAX_REQUEST)?;
-        if first == SSH_HELLO {
-            let bytes = read_frame(input, MAX_REQUEST)?;
-            let mut req: Value = serde_json::from_slice(&bytes)?;
-            crate::check_ssh_request(&req)?;
-            let client = serde_json::from_value(req["client"].take())?;
-            return Ok(Self::Ssh(client, req));
+    // None means the refusal has already been written. Never dispatch or
+    // register a client until both frames on this same stream are valid.
+    pub(super) fn read(stream: &mut (impl Read + Write), owner: bool) -> io::Result<Option<Self>> {
+        let request = match read_frame(stream, MAX_REQUEST) {
+            Ok(first) if first == SSH_HELLO => {
+                let greeting = match read_ssh_hello(stream) {
+                    Ok(greeting) => greeting,
+                    Err(reply) => return reject(stream, reply),
+                };
+                let client = serde_json::from_value(greeting.client)?;
+                let platform = std::env::consts::OS;
+                let reply = greeting.offer.reply(env!("CARGO_PKG_VERSION"), platform);
+                write_frame(stream, &serde_json::to_vec(&reply)?)?;
+                read_ssh_request(stream, greeting.offer.selected(platform))
+                    .map(|(_, req)| Self::Ssh(client, req))
+            }
+            Ok(first) if !owner || first.starts_with(b"ReConsole/ssh/") => {
+                return reject(stream, hello::rejection("protocol_required"));
+            }
+            Ok(first) => Self::local(&first),
+            Err(e) => Err(e),
+        };
+        match request {
+            Ok(req) => Ok(Some(req)),
+            Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::TimedOut) => Err(e),
+            Err(e) => reject(stream, json!({"error":e.to_string()})),
         }
-        if !owner {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "SSH marker required",
-            ));
-        }
-        let req: Value = serde_json::from_slice(&first)?;
-        if req.get("client").is_some() || req["op"] == "ssh.install_key" {
+    }
+
+    fn local(first: &[u8]) -> io::Result<Self> {
+        let req: Value = serde_json::from_slice(first).map_err(io::Error::other)?;
+        if req.get("client").is_some()
+            || matches!(req["op"].as_str(), Some("hello" | "ssh.install_key"))
+        {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "SSH marker required",
@@ -111,63 +129,137 @@ impl Drop for Connection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reconsole_protocol::write_frame;
-    use serde_json::json;
+    use crate::test_wire::{Wire, json_frame};
 
-    fn read(owner: bool, frames: &[&[u8]]) -> io::Result<Request> {
-        let mut wire = Vec::new();
-        for frame in frames {
-            write_frame(&mut wire, frame)?;
-        }
-        Request::read(&mut wire.as_slice(), owner)
+    fn greeting() -> Value {
+        hello::request(json!({"name":"desk","platform":"linux","app":"terraterm"})).unwrap()
     }
 
-    fn remote(op: &str) -> Value {
-        json!({"op":op,"client":{"name":"desk","platform":"linux","app":"terraterm"}})
+    fn read(owner: bool, frames: &[&[u8]]) -> Option<Request> {
+        Request::read(&mut Wire::new(frames), owner).unwrap()
     }
 
     #[test]
-    fn marker_requires_valid_metadata_even_on_the_owner_logon() {
-        let good = serde_json::to_vec(&remote("watch")).unwrap();
+    fn manager_replies_before_one_identity_free_request_and_leaves_input_intact() {
+        let mut hello = greeting();
+        hello["protocol"]["minor"] = json!(hello::CURRENT.minor + 1);
+        hello["capabilities"] = json!(["observe", "scrollback", "future"]);
+        let bytes = serde_json::to_vec(&hello).unwrap();
+        let request = br#"{"op":"attach_for","view":1}"#;
         for owner in [true, false] {
-            assert!(matches!(
-                read(owner, &[SSH_HELLO, &good]),
-                Ok(Request::Ssh(_, req)) if req["op"] == "watch"
-            ));
-            assert!(read(owner, &[&good]).is_err());
-            assert!(read(owner, &[SSH_HELLO, br#"{"op":"list"}"#]).is_err());
-            for field in ["name", "platform", "app"] {
-                let mut bad = remote("watch");
-                bad["client"][field] = json!("../invalid");
-                let bytes = serde_json::to_vec(&bad).unwrap();
-                assert!(read(owner, &[SSH_HELLO, &bytes]).is_err());
+            let mut wire = Wire::new(&[SSH_HELLO, &bytes, request, b"\0\xff"]);
+            let Some(Request::Ssh(client, req)) = Request::read(&mut wire, owner).unwrap() else {
+                panic!("not a bridge request");
+            };
+            assert_eq!(client.name, "desk");
+            assert_eq!(req, json!({"op":"attach_for","view":1}));
+            assert_eq!(read_frame(&mut wire, MAX_REQUEST).unwrap(), b"\0\xff");
+            let mut out = wire.output.as_slice();
+            let reply = hello::negotiate(&json_frame(&mut out)).unwrap();
+            assert!(out.is_empty());
+            assert_eq!(reply.remote, hello::CURRENT);
+            assert_eq!(reply.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(reply.platform, std::env::consts::OS);
+            assert_eq!(reply.capabilities.observe, cfg!(windows));
+            assert!(reply.capabilities.scrollback);
+            assert!(!reply.capabilities.install_key);
+        }
+    }
+
+    #[test]
+    fn old_marker_or_bad_hello_replies_once_without_consuming_an_operation() {
+        let mut mismatch = greeting();
+        mismatch["protocol"]["major"] = json!(hello::CURRENT.major + 1);
+        for owner in [true, false] {
+            for field in ["name", "app", "platform"] {
+                let mut invalid = greeting();
+                invalid["client"][field] = json!("../invalid");
+                let bytes = serde_json::to_vec(&invalid).unwrap();
+                assert!(read(owner, &[SSH_HELLO, &bytes, br#"{"op":"list"}"#]).is_none());
             }
+            for (first, code) in [
+                (mismatch.to_string(), "protocol_mismatch"),
+                (r#"{"op":"watch"}"#.into(), "protocol_required"),
+                ("x".repeat(hello::MAX_HELLO + 1), "protocol_required"),
+            ] {
+                let mut wire = Wire::new(&[SSH_HELLO, first.as_bytes(), br#"{"op":"stop"}"#]);
+                assert!(Request::read(&mut wire, owner).unwrap().is_none());
+                let mut out = wire.output.as_slice();
+                assert_eq!(json_frame(&mut out), hello::rejection(code));
+                assert!(out.is_empty());
+                if first.len() <= hello::MAX_HELLO {
+                    assert_eq!(json_frame(&mut wire)["op"], "stop");
+                }
+            }
+            let mut wire = Wire::new(&[b"ReConsole/ssh/v1", br#"{"op":"stop"}"#]);
+            assert!(Request::read(&mut wire, owner).unwrap().is_none());
+            assert_eq!(json_frame(&mut wire)["op"], "stop");
+            assert_eq!(
+                json_frame(&mut wire.output.as_slice())["code"],
+                "protocol_required"
+            );
         }
     }
 
     #[test]
     fn neither_metadata_nor_a_second_frame_can_grant_owner_access() {
+        let hello = greeting().to_string();
         for op in ["status", "stop", "clients"] {
-            let local = serde_json::to_vec(&json!({"op":op})).unwrap();
-            let ssh = serde_json::to_vec(&remote(op)).unwrap();
+            let local = json!({"op":op}).to_string();
+            let local = local.as_bytes();
             assert!(matches!(
-                (op, read(true, &[&local]).unwrap()),
+                (op, read(true, &[local]).unwrap()),
                 ("status", Request::Status)
                     | ("stop", Request::Stop)
                     | ("clients", Request::Clients)
             ));
-            assert!(read(false, &[&local]).is_err());
-            assert!(read(true, &[b"ReConsole/device/v1", &local]).is_err());
+            assert!(read(false, &[local]).is_none());
+            assert!(read(true, &[b"ReConsole/device/v1", local]).is_none());
             for owner in [true, false] {
-                assert!(read(owner, &[SSH_HELLO, &ssh]).is_err());
+                assert!(read(owner, &[SSH_HELLO, hello.as_bytes(), local]).is_none());
+                assert!(read(owner, &[hello.as_bytes(), local]).is_none());
             }
         }
-        let key = serde_json::to_vec(&remote("ssh.install_key")).unwrap();
+        assert!(matches!(
+            read(true, &[br#"{"op":"list"}"#]),
+            Some(Request::Local(_))
+        ));
+        let key = br#"{"op":"ssh.install_key"}"#;
         for owner in [true, false] {
-            assert!(read(owner, &[br#"{"op":"ssh.install_key"}"#]).is_err());
+            assert!(read(owner, &[key]).is_none());
             assert!(matches!(
-                read(owner, &[SSH_HELLO, &key]),
-                Ok(Request::Ssh(_, req)) if req["op"] == "ssh.install_key"
+                read(owner, &[SSH_HELLO, hello.as_bytes(), key]),
+                Some(Request::Ssh(_, req)) if req["op"] == "ssh.install_key"
+            ));
+        }
+    }
+
+    #[test]
+    fn manager_enforces_negotiated_capabilities_and_rejects_identity_changes() {
+        let mut hello = greeting();
+        hello["capabilities"] = json!([]);
+        let bytes = serde_json::to_vec(&hello).unwrap();
+        for owner in [true, false] {
+            for op in [
+                json!({"op":"list","client":hello["client"]}),
+                json!({"op":"watch","client":null}),
+                json!({"op":"hello"}),
+                json!({"op":"attach_for","view":1}),
+                json!({"op":"ssh.install_key"}),
+                json!({"op":"recent.clear"}),
+                json!({"op":"history.set"}),
+                json!({"op":"snapshot"}),
+            ] {
+                let mut wire = Wire::new(&[SSH_HELLO, &bytes, op.to_string().as_bytes()]);
+                assert!(Request::read(&mut wire, owner).unwrap().is_none());
+                let mut out = wire.output.as_slice();
+                assert_eq!(json_frame(&mut out)["ok"]["capabilities"], json!([]));
+                assert!(json_frame(&mut out)["error"].is_string());
+                assert!(out.is_empty());
+            }
+            assert!(matches!(
+                read(owner, &[SSH_HELLO, &bytes, br#"{"op":"attach_for"}"#]),
+                Some(Request::Ssh(_, _))
             ));
         }
     }
@@ -176,11 +268,13 @@ mod tests {
     fn grouping_is_by_all_three_labels_and_only_counts_live_connections() {
         let clients = Clients::default();
         let track = |platform: &str| {
-            let mut req = remote("watch");
+            let mut req = greeting();
             req["client"]["platform"] = json!(platform);
             req["extra"] = json!("not for display");
             let bytes = serde_json::to_vec(&req).unwrap();
-            let Request::Ssh(client, _) = read(false, &[SSH_HELLO, &bytes]).unwrap() else {
+            let Request::Ssh(client, _) =
+                read(false, &[SSH_HELLO, &bytes, br#"{"op":"watch"}"#]).unwrap()
+            else {
                 panic!("not a bridge request");
             };
             clients.track(client)

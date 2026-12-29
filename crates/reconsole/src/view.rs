@@ -37,6 +37,15 @@ pub struct View {
     capabilities: Capabilities,
 }
 
+impl From<Terminal> for View {
+    fn from(terminal: Terminal) -> Self {
+        Self {
+            terminal,
+            capabilities: Capabilities::default(),
+        }
+    }
+}
+
 impl View {
     pub(crate) fn new(
         (stream, capabilities): (<Backend as SessionBackend>::Stream, Capabilities),

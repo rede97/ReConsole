@@ -5,6 +5,7 @@ use super::{
     host::{Session, TIMEOUT},
     ipc::check,
 };
+use reconsole_tty::HistoryLimits;
 use std::{
     ffi::OsStr,
     fs::File,
@@ -84,12 +85,61 @@ fn key_pipe(key: &Secret) -> io::Result<OwnedHandle> {
     Ok(reader)
 }
 
+// A v1 host rejects unknown arguments. Pass non-default limits only to the
+// new process; never change the calling application's environment, even
+// briefly. Windows supplies a sorted UTF-16 environment block, including
+// drive-specific working directories; keep its order and replace stale keys.
+fn environment(limits: HistoryLimits) -> io::Result<Option<Vec<u16>>> {
+    const NAME: &str = "RECONSOLE_TTY_HISTORY_LIMITS";
+    let custom = limits.rows != HistoryLimits::default().rows;
+    if !custom && std::env::var_os(NAME).is_none() {
+        return Ok(None);
+    }
+    let mut entry = custom.then(|| serde_json::to_string(&limits)).transpose()?;
+    let mut block = Vec::new();
+    let insert = |block: &mut Vec<u16>, value: String| {
+        block.extend(NAME.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(value.encode_utf16());
+        block.push(0);
+    };
+    for (key, value) in std::env::vars_os() {
+        let order = key
+            .as_encoded_bytes()
+            .iter()
+            .map(u8::to_ascii_uppercase)
+            .cmp(NAME.bytes());
+        if order.is_eq() {
+            continue;
+        }
+        if order.is_gt()
+            && let Some(value) = entry.take()
+        {
+            insert(&mut block, value);
+        }
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if let Some(value) = entry {
+        insert(&mut block, value);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(Some(block))
+}
+
 fn spawn(
     exe: &Path,
     cwd: Option<&Path>,
     mut line: Vec<u16>,
     reader: Option<OwnedHandle>,
+    limits: HistoryLimits,
 ) -> io::Result<(u32, OwnedHandle)> {
+    let env = environment(limits)?;
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
     let exe = wide(exe);
     let cwd = cwd.map(wide);
@@ -109,8 +159,8 @@ fn spawn(
                 null(),
                 null(),
                 i32::from(inherit),
-                DETACHED_PROCESS | flags,
-                null(),
+                DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | flags,
+                env.as_ref().map_or(null(), |v| v.as_ptr().cast()),
                 cwd.as_ref().map_or(null(), |p| p.as_ptr()),
                 startup,
                 &mut process,
@@ -176,7 +226,7 @@ impl Launch<'_> {
         self,
         session: &Session<'_>,
         args: &[impl AsRef<OsStr>],
-        history: usize,
+        limits: HistoryLimits,
         mut connect: impl FnMut(u32, Instant) -> io::Result<T>,
     ) -> io::Result<T> {
         let (exe, image) = match self.host {
@@ -189,6 +239,8 @@ impl Launch<'_> {
             }
             DirectHost::Embedded => (std::env::current_exe()?, "openconsole-cpui.exe"),
         };
+        // A legacy host enforces only --history. Zero rows must disable it too.
+        let history = if limits.enabled() { limits.bytes } else { 0 };
         let mut line: Vec<_> = format!(
             "{image} --persistent {} --namespace {} --history {history}",
             session.name,
@@ -222,7 +274,7 @@ impl Launch<'_> {
         } else {
             application(&mut line, args)?;
         }
-        let (pid, process) = spawn(&exe, self.cwd, line, reader).map_err(|err| {
+        let (pid, process) = spawn(&exe, self.cwd, line, reader, limits).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             io::Error::new(
                 err.kind(),

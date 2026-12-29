@@ -81,7 +81,7 @@ pub struct HistoryPage {
 }
 
 /// A main-screen line, not VT to replay.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HistoryLine {
     /// Host-lifetime line identifier, starting at zero.
     pub line_id: u64,
@@ -90,7 +90,7 @@ pub struct HistoryLine {
     /// Whether the text continues on the next line via a soft wrap.
     pub wrapped: bool,
     /// Ordered style changes; the style before the first change is the default.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<StyleRun>,
 }
 
@@ -110,6 +110,19 @@ pub struct StyleRun {
     pub background: i32,
     /// Underline color.
     pub underline: i32,
+}
+
+impl Serialize for StyleRun {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            self.offset,
+            self.flags,
+            self.foreground,
+            self.background,
+            self.underline,
+        )
+            .serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for StyleRun {

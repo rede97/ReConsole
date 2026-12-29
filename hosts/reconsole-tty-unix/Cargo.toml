@@ -12,6 +12,8 @@ bench = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 anstyle-parse = { version = "1", default-features = false }
+# Keep the active page, not a transcript. vte's no_std parser bounds OSC storage.
+vt100 = { version = "0.18.1", default-features = false }
 reconsole-tty = { workspace = true, features = ["unix"] }
 serde_json.workspace = true
 libc.workspace = true

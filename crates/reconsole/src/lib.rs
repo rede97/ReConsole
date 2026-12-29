@@ -55,8 +55,9 @@ pub use profile::Profile;
 pub use recent::LaunchInfo;
 use recent::Recent;
 pub use reconsole_tty::{
-    Activity, ActivityKind, Boundary, Capabilities, HistoryLine, HistoryPage, HostInfo, Output,
-    OutputDecoder, Snapshot, StyleRun, parse_history, valid_grid, valid_name,
+    Activity, ActivityKind, Boundary, Capabilities, HistoryLimits, HistoryLine, HistoryPage,
+    HostInfo, MAX_HISTORY_BYTES, MAX_HISTORY_ROWS, Output, OutputDecoder, Snapshot, StyleRun,
+    decode_history_page, parse_history, valid_grid, valid_name,
 };
 use reconsole_tty::{SessionBackend, Terminal as NativeTerminal};
 use registry::{Name, Registry};
@@ -123,7 +124,7 @@ impl Runtime {
             runtime: self,
             name: None,
             cwd: None,
-            history: 0,
+            history: None,
             remember: true,
         }
     }
@@ -203,7 +204,7 @@ pub struct SessionBuilder<'a> {
     runtime: &'a Runtime,
     name: Option<&'a str>,
     cwd: Option<PathBuf>,
-    history: usize,
+    history: Option<usize>,
     remember: bool,
 }
 
@@ -214,10 +215,10 @@ impl SessionBuilder<'_> {
         self
     }
 
-    /// Set the host's scrollback budget in bytes (0 through 64 MiB; default 0).
-    /// Hosts without history support reject a nonzero budget.
-    pub fn history(mut self, bytes: usize) -> Self {
-        self.history = bytes;
+    /// Override the namespace's byte budget for this launch. Zero disables
+    /// history; `None` inherits the current default. The row limit still applies.
+    pub fn history(mut self, bytes: impl Into<Option<usize>>) -> Self {
+        self.history = bytes.into();
         self
     }
 

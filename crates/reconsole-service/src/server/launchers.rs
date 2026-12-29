@@ -60,7 +60,7 @@ pub(super) fn list(req: &Value, saved: Vec<Profile>) -> io::Result<Reply> {
     let discovered = discover(&saved, login.as_ref(), &dirs);
     Reply::data(Catalog {
         home,
-        history: cfg!(windows),
+        history: true,
         login,
         saved,
         discovered,

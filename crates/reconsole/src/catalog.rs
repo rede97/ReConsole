@@ -39,9 +39,9 @@ impl Catalog {
         })
     }
 
-    pub fn read<T: DeserializeOwned>(&self) -> io::Result<Vec<T>> {
+    pub fn read<T: DeserializeOwned + Default>(&self) -> io::Result<T> {
         match fs::read(&self.path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
             bytes => Ok(serde_json::from_slice(&bytes?)?),
         }
     }

@@ -333,7 +333,7 @@ fn activity_survives_detach() {
         if !scrollback {
             let info = peer.request("session.info", json!({}));
             assert_eq!(info["result"]["history"]["budget_bytes"], 0);
-            assert_eq!(info["result"]["history"]["segments"], 0);
+            assert_eq!(info["result"]["history"]["stored_rows"], 0);
             assert_eq!(info["result"]["history"]["stored_bytes"], 0);
         }
         advance.signal();
@@ -414,6 +414,8 @@ fn paged_scrollback_tracks_the_real_snapshot() {
     advance.signal();
     ready.wait();
     let (_, cleared) = until_mark(&stream, "\x1b[3J");
+    assert!(cleared[0] > erased[0]);
+    assert_eq!(cleared[1], erased[1]);
     assert_eq!(cleared[2], cleared[3]);
     assert_eq!(cleared[3], erased[3]);
     assert!(
