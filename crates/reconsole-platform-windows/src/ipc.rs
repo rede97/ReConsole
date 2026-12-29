@@ -183,7 +183,6 @@ enum Peer {
     Host,
     HostClient,
     Service,
-    Client,
 }
 
 struct Endpoint {
@@ -353,7 +352,7 @@ impl Identity {
                 "session belongs to another host",
             ));
         }
-        let (process, _) = self.verify(pid, Peer::Host)?;
+        let process = self.verify(pid, Peer::Host)?;
         Ok((stream, HostProcess { pid, process }))
     }
 
@@ -371,13 +370,13 @@ impl Identity {
             expected_pid.is_none_or(|expected| expected == pid),
             "unexpected terminal client",
         )?;
-        let (process, _) = self.verify(pid, Peer::HostClient)?;
+        let process = self.verify(pid, Peer::HostClient)?;
         Ok((pid, process))
     }
 
     // Hold the process open across the handoff so the PID cannot be recycled
     // between checking these credentials and binding the second pipe to it.
-    fn verify(&self, pid: u32, peer: Peer) -> io::Result<(OwnedHandle, bool)> {
+    fn verify(&self, pid: u32, peer: Peer) -> io::Result<OwnedHandle> {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
             return Err(io::Error::last_os_error());
@@ -395,17 +394,15 @@ impl Identity {
             } != 0)
         };
         require(same_sid(TokenUser)?, "different Windows user")?;
-        let local = same_sid(TokenLogonSid)?
-            && match peer {
-                Peer::Host | Peer::HostClient => same_sid(TokenIntegrityLevel)?,
-                _ => integrity(&theirs)? == MEDIUM,
-            };
         match peer {
             Peer::Host | Peer::HostClient => {
-                require(local, "different host logon or integrity level")?;
+                require(
+                    same_sid(TokenLogonSid)? && same_sid(TokenIntegrityLevel)?,
+                    "different host logon or integrity level",
+                )?;
                 // A desktop client need not be the host or service executable.
                 if matches!(peer, Peer::HostClient) {
-                    return Ok((process, local));
+                    return Ok(process);
                 }
                 let mut buffer = [0; 32768];
                 let actual = image(process.as_raw_handle(), &mut buffer)?;
@@ -414,10 +411,10 @@ impl Identity {
                         actual == trusted.as_slice(),
                         "pipe server is not the selected OpenConsole.exe",
                     )?;
-                    return Ok((process, local));
+                    return Ok(process);
                 }
                 if self.embedded_host && actual == self.image {
-                    return Ok((process, local));
+                    return Ok(process);
                 }
                 let end = self
                     .image
@@ -433,19 +430,15 @@ impl Identity {
                         })
                 });
                 require(adjacent, "pipe server is not the adjacent OpenConsole.exe")?;
-                return Ok((process, local));
+                return Ok(process);
             }
             Peer::Service => require_service_token(&theirs)?,
-            Peer::Client => require(
-                integrity(&theirs)? >= MEDIUM,
-                "reconsole client must have at least medium integrity",
-            )?,
         }
         require(
             image(process.as_raw_handle(), &mut [0; 32768])? == self.image,
             "pipe peer must run the same reconsole executable path",
         )?;
-        Ok((process, local))
+        Ok(process)
     }
 }
 
@@ -468,7 +461,16 @@ impl Security {
         let sid = sid_text(token, class)?;
         // OWNER RIGHTS limits the implicit owner grant to READ_CONTROL, not
         // WRITE_DAC. Neither ACE grants permission to create a pipe instance.
-        Self::from_sddl(format!("D:P(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;{sid})"))
+        // Manager pipes are account scoped. Require medium or higher for
+        // both directions, including clients from another Windows logon.
+        let label = if class == TokenUser {
+            "S:(ML;;NRNW;;;ME)"
+        } else {
+            ""
+        };
+        Self::from_sddl(format!(
+            "D:P(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;{sid}){label}"
+        ))
     }
 
     pub(super) fn owner_only() -> io::Result<Self> {
@@ -818,7 +820,6 @@ fn data_name(id: [u8; 16]) -> io::Result<CString> {
 // single permanent rendezvous instance and hand out single-use data pipes.
 /// Single-instance rendezvous that hands each client a separate data pipe.
 pub struct Listener {
-    endpoint: Endpoint,
     security: Security,
     rendezvous: Stream,
 }
@@ -831,13 +832,13 @@ impl Listener {
         let security = Security::new(&endpoint.identity.token, TokenUser)?;
         let rendezvous = security.create(&endpoint.name, 4096)?;
         Ok(Self {
-            endpoint,
             security,
             rendezvous,
         })
     }
 
-    /// The second value is true only for a verified local owner logon.
+    /// Windows authorizes the account at both pipe opens. The SSH bridge
+    /// still declares SSH_HELLO and uses the restricted request set.
     pub fn accept(&mut self, wait_ms: Option<u32>) -> io::Result<(Stream, bool)> {
         let result = self.handoff(wait_ms.unwrap_or(INFINITE));
         self.rendezvous.disconnect();
@@ -847,14 +848,17 @@ impl Listener {
     fn handoff(&mut self, wait_ms: u32) -> io::Result<(Stream, bool)> {
         self.rendezvous.listen(wait_ms)?;
         let pid = self.rendezvous.client_pid()?;
-        let (_peer, local) = self.endpoint.identity.verify(pid, Peer::Client)?;
+        // A medium-integrity manager cannot reliably query an elevated
+        // OpenSSH process token. Both pipes have the same protected account
+        // DACL, medium mandatory label and PIPE_REJECT_REMOTE_CLIENTS.
+        // Bind the single-use data pipe to the PID reported by the kernel.
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
         let stream = self.security.create(&data_name(id)?, 65536)?;
         self.rendezvous.write_all(&id)?;
         stream.listen(TIMEOUT_MS)?;
         require(stream.client_pid()? == pid, "unexpected data pipe client")?;
-        Ok((stream, local))
+        Ok((stream, true))
     }
 }
 

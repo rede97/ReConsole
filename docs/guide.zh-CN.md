@@ -2,6 +2,10 @@
 
 [中文首页](../README.zh-CN.md) · [会话管理](#会话管理) · [安装与卸载](#安装与卸载) · [远程接入](#远程接入) · [Rust SDK](#rust-sdk) · [从源码构建](building.md)
 
+Windows 管理器应从普通权限的桌面会话启动。使用同一账户通过 SSH 登录后，即使 Shell 已提权，也可以直接运行 `reconsole service status`、`reconsole list` 和 `reconsole ps`。先用 `where.exe reconsole` 确认 CLI 和管理器来自同一目录。更改用户 PATH 后请重新登录 SSH。
+
+同一账户下中等及以上完整性级别的本机程序都能管理实例，包括停止服务。通过 `--ssh` 发出的桥接请求仍不允许管理服务。已提权的 Shell 不能直接启动管理器。
+
 以下命令以普通用户运行。没有指定 `--service` 时，实例名为 `default`。在 Linux 上，可将 Windows 示例中的 `cmd.exe /d /q` 换为 `/bin/sh`；终端快照、输出回滚和串口仅适用于 Windows。
 
 ## 服务实例

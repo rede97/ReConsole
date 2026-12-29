@@ -1,5 +1,5 @@
-//! Listener::accept verifies the account and client image. Its owner flag
-//! permits local RPC, but a bridge may also share the owner's logon.
+//! Listener::accept authenticates the account. An SSH greeting always
+//! selects restricted RPCs, even on an owner-authorized pipe.
 use crate::{read_ssh_hello, read_ssh_request, reject};
 use reconsole_protocol::{MAX_REQUEST, SSH_HELLO, hello, read_frame, write_frame};
 use serde::{Deserialize, Serialize, Serializer};
