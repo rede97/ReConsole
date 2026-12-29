@@ -16,6 +16,7 @@ categories = ["encoding", "authentication"]
 device = ["dep:base64", "dep:ed25519-dalek", "dep:sha2"]
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 base64 = { version = "0.22", optional = true }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"], optional = true }

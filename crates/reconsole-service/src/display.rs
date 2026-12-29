@@ -413,7 +413,7 @@ pub fn response(cli: &Cli, value: &Value) -> io::Result<()> {
         }
         #[cfg(windows)]
         Direct(_) => Ok(()),
-        Watch(_) | Bridge { .. } | Attach(_) | Open(_) => Ok(()),
+        Watch(_) | StatusWatch | Bridge { .. } | Attach(_) | Open(_) => Ok(()),
     }
 }
 

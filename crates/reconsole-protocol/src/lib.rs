@@ -15,6 +15,7 @@
 #[cfg(feature = "device")]
 pub mod device;
 pub mod hello;
+pub mod status;
 pub mod watch;
 
 use std::io::{self, Read, Write};

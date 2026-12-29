@@ -139,4 +139,8 @@ The original v0.1.0 host does not advertise paged history or activity. Build the
 
 Namespaces group sessions; they are not a sandbox. Windows hosts require the same logon and integrity level. Reattachment is not recovery after host exit, logout or a system reboot.
 
+## Host status
+
+`Runtime::session_counts()` returns the live `(attached, detached)` counts for a local namespace without reading commands or taking a terminal seat. For a remote status page, use `reconsole::status` on a dedicated, authenticated SSH bridge. Negotiate `status`, send `status::request()` and verify the ACK before `status::read_event(&mut stream)` (or `status::parse(&body)` with your own framing). Drop the bridge when the page closes. This is separate from session `watch`. See the [wire format and units](../reconsole-protocol/README.md#on-demand-host-status).
+
 [API](https://docs.rs/reconsole) · [Repository](https://github.com/rede97/ReConsole) · Rust 1.89+ · MIT OR Apache-2.0

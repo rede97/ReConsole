@@ -51,6 +51,7 @@ pub struct Features {
     pub observe: bool,
     pub recent: bool,
     pub install_key: bool,
+    pub status: bool,
 }
 
 impl Features {
@@ -59,6 +60,7 @@ impl Features {
         observe: true,
         recent: true,
         install_key: true,
+        status: true,
     };
 
     fn parse(v: &Value) -> Result<Self, Error> {
@@ -80,6 +82,7 @@ impl Features {
                 "observe" => features.observe = true,
                 "recent" => features.recent = true,
                 "install_key" => features.install_key = true,
+                "status" => features.status = true,
                 _ => {}
             }
         }
@@ -92,6 +95,7 @@ impl Features {
             ("observe", self.observe),
             ("recent", self.recent),
             ("install_key", self.install_key),
+            ("status", self.status),
         ];
         Value::Array(
             flags
@@ -107,6 +111,7 @@ impl Features {
             && (!self.observe || other.observe)
             && (!self.recent || other.recent)
             && (!self.install_key || other.install_key)
+            && (!self.status || other.status)
     }
 
     /// Tests only the feature requirement. This is not authorization or
@@ -124,6 +129,7 @@ impl Features {
             }
             "observe" | "snapshot" if !self.observe => Some("observe"),
             "ssh.install_key" if !self.install_key => Some("install_key"),
+            "status.watch" if !self.status => Some("status"),
             op if op.starts_with("recent.") && !self.recent => Some("recent"),
             _ => None,
         }
@@ -234,6 +240,13 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+pub(crate) fn valid_version(version: &str) -> bool {
+    (1..=64).contains(&version.len())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
 /// Parse the entire response envelope before sending anything else. In
 /// particular, the legacy `ok:true` ACK is not a successful handshake.
 pub fn negotiate(reply: &Value) -> Result<Negotiated, Error> {
@@ -269,11 +282,7 @@ pub fn negotiate(reply: &Value) -> Result<Negotiated, Error> {
     }
     let version = ok["version"]
         .as_str()
-        .filter(|s| {
-            (1..=64).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-        })
+        .filter(|s| valid_version(s))
         .ok_or(Error::Invalid)?;
     let platform = ok["platform"]
         .as_str()
@@ -350,6 +359,7 @@ mod tests {
         let none = Features::default();
         for op in [
             "history.set",
+            "status.watch",
             "observe",
             "snapshot",
             "recent.run",
@@ -360,6 +370,27 @@ mod tests {
         assert!(!none.allows(&json!({"op":"attach_for","view":1})));
         for op in ["watch", "start", "attach_for"] {
             assert!(none.allows(&json!({"op":op})));
+        }
+    }
+
+    #[test]
+    fn status_requires_mutual_opt_in_but_never_changes_session_watch() {
+        let mut legacy = client();
+        let modern = offer(&legacy).unwrap();
+        legacy["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v != "status");
+        let old = offer(&legacy).unwrap();
+        for platform in ["linux", "windows"] {
+            let selected = negotiate(&old.reply("0.2.0", platform))
+                .unwrap()
+                .capabilities;
+            assert_eq!(selected.missing(&crate::status::request()), Some("status"));
+            assert!(selected.allows(&json!({"op":"watch"})));
+            let new = modern.selected(platform);
+            assert!(!new.is_subset_of(selected));
+            assert!(new.allows(&crate::status::request()));
         }
     }
 

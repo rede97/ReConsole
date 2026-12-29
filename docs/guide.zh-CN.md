@@ -92,6 +92,12 @@ reconsole run -it --name build -w "/srv/my project" -- /bin/bash
 
 查看远端时，在子命令前加上相同的连接参数，例如 `reconsole --ssh alice@server --remote reconsole --client laptop fs home`。CLI 和 GUI 可以用 [目录查询接口](../crates/reconsole-protocol/README.md#directory-picker) 逐页选取 `path`，直接传给 `-w`。只列目录，不读取文件内容、不跟随符号链接或 Windows 重解析点；Windows 只接受本地卷路径。
 
+### 主机实时信息
+
+用 `reconsole status-watch` 查看本机实例，或用 `reconsole --ssh user@host --service lab status-watch` 查看远端实例。每行是一份完整 JSON，包含系统、CPU、物理内存、各 GPU、管理器运行时间和活动会话统计。按 Ctrl+C 结束。它不是 `service status`，也不改变普通 `watch` 的输出。
+
+仅在状态页打开时订阅；客户端共享约一秒一次的采样。字段不可用或尚未形成有效采样区间时显示未知，而非零。内存和显存以字节计，利用率为百分比。旧服务不支持 `status` 时，只停用这个页面。
+
 ### 只看状态，不接管输入
 
 ```cmd

@@ -608,6 +608,21 @@ impl Registry {
         Ok(self.names()?.next().transpose()?.is_none())
     }
 
+    pub(crate) fn session_counts(&self) -> io::Result<(u32, u32)> {
+        let mut attached = 0;
+        let mut detached = 0;
+        for name in self.names()? {
+            if let Some(host) = self.backend.info(name?.as_str())? {
+                if host.attached {
+                    attached += 1;
+                } else {
+                    detached += 1;
+                }
+            }
+        }
+        Ok((attached, detached))
+    }
+
     /// Sample only registered, requested hosts. Never load launch records,
     /// acquire the interactive seat, or read screen text.
     pub fn statuses(&self, selected: impl Fn(&str) -> bool) -> io::Result<BTreeMap<String, Value>> {

@@ -409,6 +409,44 @@ impl UnixBackend {
     }
 }
 
+// Linux exports starttime in USER_HZ since boot (proc_pid_stat(5), field 22).
+// Read it while the credential-verified control connection is still live. An
+// unavailable procfs is not an error for the session, nor is it a start time of 0.
+#[cfg(target_os = "linux")]
+fn started_at_ms(pid: u32) -> Option<u64> {
+    static CLOCK: std::sync::LazyLock<Option<(u64, u64)>> = std::sync::LazyLock::new(|| {
+        // SAFETY: sysconf with _SC_CLK_TCK has no pointer arguments.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz <= 0 {
+            return None;
+        }
+        let stat = fs::read_to_string("/proc/stat").ok()?;
+        let boot = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .parse()
+            .ok()?;
+        Some((boot, hz as u64))
+    });
+    let (boot, hz) = (*CLOCK)?;
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    linux_start(&stat, boot, hz)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_start(stat: &[u8], boot: u64, hz: u64) -> Option<u64> {
+    // comm can include whitespace, invalid UTF-8, and parentheses.
+    let tail = &stat[stat.iter().rposition(|&c| c == b')')? + 1..];
+    let ticks = std::str::from_utf8(tail)
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()?;
+    boot.checked_mul(1000)?
+        .checked_add(ticks.checked_mul(1000)?.checked_div(hz)?)
+}
+
 impl Session {
     fn connect(&self, channel: Channel) -> io::Result<UnixStream> {
         let path = self.scope.socket(self.inode, channel);
@@ -428,6 +466,10 @@ impl Session {
         let stream = self.connect(Channel::Control)?;
         let mut io = Timed::new(&stream, TIMEOUT);
         write_request(&mut io, method, &params)?;
+        #[cfg(target_os = "linux")]
+        let start = (method == "session.info")
+            .then(|| started_at_ms(self.pid))
+            .flatten();
         let value = read_reply(
             &mut io,
             method,
@@ -443,6 +485,12 @@ impl Session {
                     "unsolicited terminal framing",
                 ));
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(start) = start {
+            let mut value = value;
+            value["started_at_ms"] = start.into();
+            return Ok(value);
         }
         Ok(value)
     }
@@ -549,6 +597,14 @@ impl UnixBackend {
     }
 }
 
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn proc_starttime_uses_field_22_not_a_parenthesis_in_the_process_name() {
+    let row = b"12 (sh) 42 (\xff) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 2345 19";
+    assert_eq!(linux_start(row, 1700000000, 100), Some(1700000023450));
+    assert_eq!(linux_start(b"13 (exited) Z 1", 1700000000, 100), None);
+    assert_eq!(linux_start(row, u64::MAX, 100), None);
+}
 impl SessionBackend for UnixBackend {
     type Stream = UnixTerminal;
 

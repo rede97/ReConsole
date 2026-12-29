@@ -17,6 +17,7 @@ pub(super) enum Reply {
         view: reconsole::View,
     },
     Watch(Option<String>),
+    HostStatus,
     #[cfg(windows)]
     Observe(Session, u32),
 }
@@ -216,6 +217,12 @@ pub(super) fn dispatch(
         "fs.list" => return fs::list(string(req, "path")?, req),
         "fs.stat" => return fs::stat(string(req, "path")?),
         "list" => return Reply::data(runtime.sessions()?),
+        "status.watch" => {
+            if req.as_object().is_none_or(|fields| fields.len() != 1) {
+                return Err(invalid("status.watch accepts no arguments"));
+            }
+            return Ok(Reply::HostStatus);
+        }
         "watch" if req.get("name").is_none() => return Ok(Reply::Watch(None)),
         #[cfg(windows)]
         "observe" => {

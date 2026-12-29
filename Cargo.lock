@@ -737,6 +737,7 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
  "reconsole-platform-windows",
+ "reconsole-protocol",
  "reconsole-tty",
  "serde",
  "serde_json",
@@ -774,6 +775,7 @@ version = "0.2.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
 ]

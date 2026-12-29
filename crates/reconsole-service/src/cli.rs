@@ -133,6 +133,8 @@ pub enum Command {
     Snapshot(Session),
     /// Stream status changes as JSON Lines; Ctrl+C stops watching
     Watch(Scope),
+    /// Stream host and manager metrics as JSON Lines; Ctrl+C stops sampling
+    StatusWatch,
     /// Release the interactive connection without stopping the program
     Detach(Session),
     /// Change the terminal grid, in character cells

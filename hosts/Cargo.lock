@@ -396,6 +396,7 @@ dependencies = [
  "getrandom",
  "libc",
  "reconsole-platform-windows",
+ "reconsole-protocol",
  "reconsole-tty",
  "serde",
  "serde_json",
@@ -412,6 +413,14 @@ dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "reconsole-protocol"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

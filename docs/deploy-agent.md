@@ -38,6 +38,7 @@ macOS 或其他平台：
 1. 新进程执行 reconsole --version、reconsole clients --help。软件版本相同也不代表协议兼容。用支持 v2.0 握手的新客户端验证远端，主协议版本不同或无握手时明确报告需要同步更新客户端、管理器和桥接程序，禁止跳过协商或用旧客户端代替验收。
 2. 在客户端开一个全新、无 PTY 的 SSH 连接。Linux 执行 ssh -T HOST 'command -v reconsole; reconsole --version'；Windows 执行 ssh -T HOST where.exe reconsole.exe。确认安装路径在非交互环境可见，而不是只在当前 Shell 中 export 成功。
 3. 选择全新、唯一的临时实例名。用新版 TerraTerm Remote 选择该 SSH 主机和实例，或用新版 CLI 执行 reconsole --ssh HOST --remote reconsole --service NAME --client deploy-check --json ps（Windows 目标可使用 --remote reconsole.exe）。无需预先启动服务，也无需 SSH 开关、配对或审批。单独执行 service status 不验证 SSH 桥接。保持订阅时，在主机运行 reconsole --service NAME --json clients，核对客户端名称、应用和平台。
+   需要主机实时信息时，另开一条通道，在隔离实例执行 reconsole --ssh HOST --service NAME status-watch，验证约一秒一次的完整快照，关闭后确认订阅释放。缺少 status 能力时仅新版状态页不可用，普通 watch 和终端不能受影响。不要在部署检查中公开设备名称、客户端身份或终端内容。
 4. 如果用户要求更新现有服务，按原来的管理方式重启目标实例。升级单文件时用旧程序停止管理器，再原子替换文件并用新程序启动，避免旧进程与新映像互相拒绝。不要终止任何用户终端。复测服务 PID、会话和远端访问；出错则按备份回滚。停止并清理仅本次验证创建的实例和临时文件。
 5. 输出已验证的目标、版本、架构、路径、SHA-256、PATH 检查结果、管理器 PID、现有会话是否保留、远程自动启动结果和回滚位置。区分“已验证”和“无法验证”；遇到问题分清 SSH 登录、主机指纹、非交互 PATH、版本和服务进程，不泄露密钥、口令或终端内容。
 ````

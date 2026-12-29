@@ -37,13 +37,13 @@ After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"att
 Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` without a PTY for each operation. Even on a pooled SSH connection, each new channel starts with its own `hello` and reply. Frame both as little-endian `u32` length and UTF-8 JSON, at most 4,096 bytes per body. Never send an operation, terminal input, command arguments or a public key before accepting the reply.
 
 ```json
-{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key"]}
+{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key","status"]}
 ```
 
 A Linux manager might respond:
 
 ```json
-{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key"]}}
+{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key","status"]}}
 ```
 
 `version` is the software release, not a compatibility check. Protocol components are unsigned 16-bit integers with a nonzero major. Require equal majors and use the lower minor. A major mismatch returns `{"error":"incompatible protocol","code":"protocol_mismatch","protocol":{"major":2,"minor":0}}` with the **server's** version. Close on mismatch, missing or malformed hello, or a legacy response such as `ok:true`. Do not retry without negotiation. Upgrade the client, bridge and manager together.
@@ -57,6 +57,25 @@ After a successful handshake send **one** ordinary operation on that channel, e.
 Each client label is 1–64 ASCII letters, digits, underscores or hyphens. Labels are for display, **not authentication**. The bridge alone sends `SSH_HELLO` on local IPC. A valid hello can start a missing manager. The manager checks the OS account, restricted bridge marker and negotiation independently before dispatch.
 
 Only the local owner can request `{"op":"clients"}`. Its `ok` array groups active SSH channels by `name`, `app` and `platform` with a `connections` count. The SSH-only `ssh.install_key` operation takes a `public_key` field with a single public key line and returns `{"ok":{"added":true,"fingerprint":"SHA256:…"}}`. An existing key reports `added:false`. Confirm the account and fingerprint before submitting. This grants SSH access to the whole account; never send a private key.
+
+## On-demand host status
+
+`status` is an optional v2.0 capability, not permission to invoke the local-owner `status`, `stop` or `clients` operations. Only when a status view opens, negotiate a **separate** bridge, send exactly `{"op":"status.watch"}`, and require `{"ok":true}`. A peer without this capability can still use terminal sessions and ordinary `watch`; do not send this operation or poll `list` as a substitute.
+
+Read full `event:"status"` JSON snapshots (little-endian u32 byte length, maximum 65,536 bytes per body). There are no heartbeats, deltas or additional requests. The first sample is taken on demand; concurrent subscribers to one manager share a sample for about one second. Keep both channel directions open. Close the channel on page exit or disconnect: stdin EOF or any further input cancels this stream. A malformed frame or EOF ends the subscription. Never merge snapshots across channels.
+
+```json
+{"event":"status","sampled_at_ms":1783000000012,"hostname":"build-node","os":"Linux","arch":"x86_64","uptime_seconds":86400,
+ "cpu":{"model":null,"physical_cores":4,"logical_cores":8,"usage_percent":null},
+ "memory":{"used_bytes":4294967296,"total_bytes":8589934592},
+ "gpus":[{"name":"PCI 1002:73bf","usage_percent":null,"used_bytes":null,"total_bytes":null}],
+ "manager":{"namespace":"lab","version":"0.2.0","pid":231,"uptime_seconds":120,"sessions":3,"attached":1,"detached":2}}
+```
+
+- `sampled_at_ms` is Unix time in milliseconds. Both uptimes are seconds. CPU and GPU load are percentages (0–100). Missing or `null` readings, including the first interval of a delta counter, are unknown, **not zero**.
+- Physical memory use is total minus available. GPU byte counts refer to dedicated VRAM, never shared system memory. At most 64 adapters, stable order for a subscription, including duplicate model names. An empty `gpus` array means no visible adapters. Do not use a model name as a unique ID.
+- `manager` identifies the current instance, not the SSH bridge. Counts are live sessions only: `sessions = attached + detached`. If a complete count cannot be established all three are absent or null. No terminal content, launch arguments, client labels or credentials are included.
+- Rust: `status::request()`, then `status::read_event(&mut stream)` or `status::parse(&body)` after the ACK. Kotlin: `client.watchStatus(bridge) { sample -> ... }` on a blocking I/O thread. Callers own the bridge.
 
 ## Paged scrollback
 

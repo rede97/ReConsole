@@ -26,6 +26,7 @@ enum Mode {
     Call,
     Attach,
     Subscription,
+    Status,
 }
 
 impl Mode {
@@ -35,6 +36,7 @@ impl Mode {
                 Self::Attach
             }
             Some("watch" | "observe") => Self::Subscription,
+            Some("status.watch") => Self::Status,
             _ => Self::Call,
         }
     }
@@ -204,6 +206,22 @@ fn exchange(
     size: Option<Size>,
 ) -> io::Result<Value> {
     let result = begin(&mut reader, &mut writer, request)?;
+    if mode == Mode::Status {
+        use reconsole_protocol::status;
+        if result != true {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid status acknowledgement",
+            ));
+        }
+        let mut output = io::stdout().lock();
+        loop {
+            let snapshot = status::read_event(&mut reader)?;
+            output.write_all(&status::encode(&snapshot)?)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+    }
     if mode == Mode::Subscription {
         let mut output = io::stdout().lock();
         loop {
@@ -440,15 +458,38 @@ pub fn bridge(service: &str) -> io::Result<()> {
         Mode::Call => Ok(()),
         Mode::Attach => relay(pipe.try_clone()?, pipe, true, None),
         Mode::Subscription => forward_frames(&mut pipe, &mut out),
+        Mode::Status => {
+            // A channel can close its input while stdout is blocked or still open.
+            // The bridge is a single-use process: drop both IPC handles on either EOF.
+            let (done, events) = mpsc::channel();
+            let closed = done.clone();
+            thread::Builder::new().spawn(move || {
+                let _ = io::stdin().read(&mut [0]);
+                let _ = closed.send(Ok(()));
+            })?;
+            thread::Builder::new().spawn(move || {
+                let result = forward_bounded(
+                    pipe,
+                    &mut io::stdout(),
+                    reconsole_protocol::status::MAX_FRAME,
+                );
+                let _ = done.send(result);
+            })?;
+            events.recv().map_err(io::Error::other)?
+        }
     }
 }
 
 // Read only the service side. SSH stdin has no meaning after a subscription, not
 // even an empty detach or resize frame. EOF between frames is a clean close.
 fn forward_frames(input: impl Read, out: &mut impl Write) -> io::Result<()> {
+    forward_bounded(input, out, MAX_REPLY)
+}
+
+fn forward_bounded(input: impl Read, out: &mut impl Write, limit: usize) -> io::Result<()> {
     let mut reader = io::BufReader::new(input);
     while !reader.fill_buf()?.is_empty() {
-        let frame = read_frame(&mut reader, MAX_REPLY)?;
+        let frame = read_frame(&mut reader, limit)?;
         write_frame(out, &frame)?;
     }
     Ok(())
@@ -687,6 +728,7 @@ mod tests {
             ("list", Mode::Call),
             ("ssh.install_key", Mode::Call),
             ("watch", Mode::Subscription),
+            ("status.watch", Mode::Status),
             ("profile.run", Mode::Attach),
         ] {
             let frame = format!(r#"{{ "op":"{op}" }}"#);
@@ -809,6 +851,7 @@ mod tests {
             json!({"op":"stop"}),
             json!({"op":"clients"}),
             json!({"op":"status"}),
+            json!({"op":"status.watch"}),
             json!({"op":"hello"}),
             json!({"op":"list","client":hello["client"]}),
             json!({"op":"recent.run"}),

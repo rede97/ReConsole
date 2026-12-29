@@ -13,6 +13,7 @@ mod platform;
 mod profiles;
 mod server;
 mod ssh_keys;
+mod status;
 mod watch;
 
 use clap::{CommandFactory, Parser};
@@ -145,6 +146,7 @@ fn run(cli: &Cli) -> io::Result<()> {
         Service(action) => return display::response(cli, &manage::run(service, action)?),
         Bridge { instance } => return client::bridge(instance),
         Watch(scope) => watch_request(scope),
+        StatusWatch => reconsole_protocol::status::request(),
         List | Ps { .. } => json!({"op":"list"}),
         History { rows: Some(rows) } => json!({"op":"history.set","rows":rows}),
         History { rows: None } => json!({"op":"history.get"}),

@@ -54,6 +54,8 @@ pub use backend::unix;
 pub use profile::Profile;
 pub use recent::LaunchInfo;
 use recent::Recent;
+/// Typed `status.watch` request and snapshot decoder for authenticated channels.
+pub use reconsole_protocol::status;
 pub use reconsole_tty::{
     Activity, ActivityKind, Boundary, Capabilities, HistoryLimits, HistoryLine, HistoryPage,
     HostInfo, MAX_HISTORY_BYTES, MAX_HISTORY_ROWS, Output, OutputDecoder, Snapshot, StyleRun,
@@ -177,6 +179,12 @@ impl Runtime {
     /// Exited and unavailable registrations still count.
     pub fn is_empty(&self) -> io::Result<bool> {
         self.registry.is_empty()
+    }
+
+    /// Count live (attached, detached) hosts without loading launch records, collecting
+    /// registrations or taking a seat. An unavailable host invalidates the whole count.
+    pub fn session_counts(&self) -> io::Result<(u32, u32)> {
+        self.registry.session_counts()
     }
 
     /// Query registrations in name order, including exited and unavailable hosts.

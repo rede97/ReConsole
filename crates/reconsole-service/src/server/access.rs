@@ -247,6 +247,7 @@ mod tests {
                 json!({"op":"attach_for","view":1}),
                 json!({"op":"ssh.install_key"}),
                 json!({"op":"recent.clear"}),
+                json!({"op":"status.watch"}),
                 json!({"op":"history.set"}),
                 json!({"op":"snapshot"}),
             ] {

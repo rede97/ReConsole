@@ -22,6 +22,7 @@ struct Service {
     name: String,
     runtime: Runtime,
     watches: Arc<Hub>,
+    status: crate::status::Hub,
     views: history::Views,
     #[cfg(windows)]
     observers: observe::Hub,
@@ -74,6 +75,13 @@ impl Service {
             Ok(Reply::View { name, pid, view }) => {
                 return self.views.serve(&mut stream, name, pid, view);
             }
+            Ok(Reply::HostStatus) => match self.status.subscribe(&self.runtime, &self.name) {
+                Ok(subscription) => {
+                    write_frame(&mut stream, br#"{"ok":true}"#)?;
+                    return subscription.stream(&mut stream);
+                }
+                Err(e) => serde_json::to_vec(&json!({"error":e.to_string()}))?,
+            },
             Ok(Reply::Watch(name)) => match self.watches.subscribe(&self.runtime, name) {
                 Ok(subscription) => {
                     write_frame(&mut stream, br#"{"ok":true}"#)?;
@@ -200,6 +208,7 @@ pub fn serve(name: &str, on_demand: bool) -> io::Result<()> {
         clients: Clients::default(),
         runtime,
         watches: Arc::default(),
+        status: crate::status::Hub::new(),
         views: history::Views::default(),
         #[cfg(windows)]
         observers: observe::Hub::default(),

@@ -31,6 +31,10 @@ SSH 登录后，每个通道先完成 [ReConsole v2 协议握手](../reconsole-p
 
 首次登录后，可用 `reconsole --ssh user@host ssh-key install id_ed25519.pub` 安装自己的 SSH 公钥。只传公钥，不传私钥。该密钥用于登录当前 SSH 账户，不局限于当前服务。
 
+## 按需查看主机状态
+
+`reconsole status-watch` 或 `reconsole --ssh user@host status-watch` 输出 JSON Lines，Ctrl+C 关闭订阅。远程模式需要协商 `status` 能力，不影响旧客户端的会话 `watch`。每个实例仅在有订阅请求时采样，同一秒内的多个客户端共享完整快照。硬件或权限不支持的字段为 `null`，不会伪造零值。见 [status.watch](../reconsole-protocol/README.md#on-demand-host-status)。
+
 ## 共享启动配置
 
 ```cmd
