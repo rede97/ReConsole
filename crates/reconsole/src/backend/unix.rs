@@ -682,6 +682,12 @@ pub struct UnixTerminal {
     caps: Capabilities,
 }
 
+impl UnixTerminal {
+    pub(crate) fn target(&self) -> (&str, u32) {
+        (&self.session.name, self.session.pid)
+    }
+}
+
 impl Terminal for UnixTerminal {
     fn read(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
         Timed::new(&self.vt, Duration::from_millis(timeout_ms.max(1).into())).read(buf)

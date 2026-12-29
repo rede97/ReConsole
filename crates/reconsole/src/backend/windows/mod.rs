@@ -288,6 +288,10 @@ pub struct WindowsTerminal {
 }
 
 impl WindowsTerminal {
+    pub(crate) fn target(&self) -> (&str, u32) {
+        (&self.name, self.host.id())
+    }
+
     fn attach(
         scope: &Arc<Namespace>,
         name: &str,

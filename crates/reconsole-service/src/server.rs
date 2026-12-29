@@ -27,6 +27,7 @@ struct Service {
     #[cfg(windows)]
     observers: observe::Hub,
     clients: Clients,
+    seats: access::Seats,
     #[cfg(target_os = "linux")]
     shutdown: ipc::Shutdown,
     #[cfg(target_os = "linux")]
@@ -39,7 +40,7 @@ impl Service {
         let mut stop = false;
         // Hold the registration until the final write or streaming relay ends,
         // including early returns on busy subscriptions and broken pipes.
-        let connection;
+        let mut connection = None;
         let Some(request) = Request::read(&mut stream, owner)? else {
             return Ok(());
         };
@@ -52,9 +53,9 @@ impl Service {
                 Reply::data(true)
             }
             Request::Clients => Reply::data(&self.clients),
-            Request::Local(req) => dispatch(&self.runtime, &self.views, &req),
+            Request::Local(req) => dispatch(self, &req),
             Request::Ssh(client, req) => {
-                connection = self.clients.track(client);
+                let connection = connection.insert(self.clients.track(client));
                 if req["op"] == "ssh.install_key" {
                     req["public_key"]
                         .as_str()
@@ -62,18 +63,14 @@ impl Service {
                         .and_then(|key| crate::ssh_keys::install(key, connection.name()))
                         .and_then(Reply::data)
                 } else {
-                    dispatch(&self.runtime, &self.views, &req)
+                    dispatch(self, &req)
                 }
             }
         };
         let bytes = match result {
-            Ok(Reply::Attached(terminal)) => {
-                // After this reply only raw VT may be written, even on error.
-                write_frame(&mut stream, br#"{"ok":true}"#)?;
-                return relay(&mut stream, &terminal.into());
-            }
-            Ok(Reply::View { name, pid, view }) => {
-                return self.views.serve(&mut stream, name, pid, view);
+            Ok(Reply::Attached(view)) => {
+                let _seat = self.seats.register(view.target(), connection.as_ref());
+                return self.views.serve(&mut stream, view);
             }
             Ok(Reply::HostStatus) => match self.status.subscribe(&self.runtime, &self.name) {
                 Ok(subscription) => {
@@ -206,6 +203,7 @@ pub fn serve(name: &str, on_demand: bool) -> io::Result<()> {
     let service = Arc::new(Service {
         name: name.to_owned(),
         clients: Clients::default(),
+        seats: access::Seats::default(),
         runtime,
         watches: Arc::default(),
         status: crate::status::Hub::new(),

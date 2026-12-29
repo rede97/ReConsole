@@ -1,7 +1,7 @@
 //! Service RPC boundary. Neither the SDK nor the host understands service requests.
 use super::{fs, history, launchers};
 use crate::invalid;
-use reconsole::{Profile, Runtime, Session, Terminal};
+use reconsole::{Profile, Runtime, Session, SessionInfo, View};
 use reconsole_protocol::valid_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,12 +10,7 @@ use std::path::Path;
 
 pub(super) enum Reply {
     Data(Vec<u8>),
-    Attached(Terminal),
-    View {
-        name: String,
-        pid: u32,
-        view: reconsole::View,
-    },
+    Attached(View),
     Watch(Option<String>),
     HostStatus,
     #[cfg(windows)]
@@ -170,11 +165,49 @@ impl<'a> Launch<'a> {
     }
 }
 
-pub(super) fn dispatch(
-    runtime: &Runtime,
-    views: &history::Views,
-    req: &Value,
-) -> io::Result<Reply> {
+// Session details are opt-in. Never enrich list, watch, launch or status events
+// with per-seat labels. A legacy, unpinned info request retains its old shape.
+fn info(service: &super::Service, name: &str, req: &Value) -> io::Result<Reply> {
+    #[derive(Serialize)]
+    struct Detail<'a> {
+        #[serde(flatten)]
+        session: &'a SessionInfo,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        occupant: Option<&'a super::access::Client>,
+        #[cfg(windows)]
+        observers: usize,
+    }
+
+    let expected = req.get("pid").map(|_| host_pid(req)).transpose()?;
+    let session = service.runtime.get(name)?.info()?;
+    let Some(pid) = expected else {
+        return Reply::data(session);
+    };
+    let host = session
+        .host
+        .as_ref()
+        .filter(|host| host.pid == pid)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "selected host is no longer running",
+            )
+        })?;
+    let occupant = if host.attached {
+        service.seats.occupant(&session.name, pid)
+    } else {
+        None
+    };
+    Reply::data(Detail {
+        session: &session,
+        occupant: occupant.as_deref(),
+        #[cfg(windows)]
+        observers: service.observers.count(&session.name, pid),
+    })
+}
+
+pub(super) fn dispatch(service: &super::Service, req: &Value) -> io::Result<Reply> {
+    let runtime = &service.runtime;
     let op = string(req, "op")?;
     if (op.starts_with("recent.")
         || op.starts_with("profile.")
@@ -186,7 +219,7 @@ pub(super) fn dispatch(
     match op {
         "history.get" => return Reply::data(serde_json::json!({"rows":runtime.history_rows()?})),
         "history.set" => return history::configure(runtime, req),
-        "history.page" => return views.page(req),
+        "history.page" => return service.views.page(req),
         "profile.list" => return launchers::list(req, runtime.profiles()?),
         "profile.create" => {
             runtime.create_profile(&Profile::deserialize(&req["profile"])?)?;
@@ -267,11 +300,7 @@ pub(super) fn dispatch(
             let (cols, rows) = size.ok_or_else(|| invalid("a terminal view requires a grid"))?;
             let pid = host_pid(req)?;
             let view = session.attach_view_for(pid, cols, rows)?;
-            return Ok(Reply::View {
-                name: session.name().to_owned(),
-                pid,
-                view,
-            });
+            return Ok(Reply::Attached(view));
         }
         let terminal = match (op, size) {
             ("start" | "recent.start" | "profile.start", _) => return Reply::data(session.info()?),
@@ -284,7 +313,7 @@ pub(super) fn dispatch(
             (_, Some((cols, rows))) => session.attach_sized(cols, rows)?,
             (_, None) => session.attach()?,
         };
-        return Ok(Reply::Attached(terminal));
+        return Ok(Reply::Attached(terminal.into()));
     }
     let name = string(req, "name")?;
     // A subscription may precede registration; do not look up a host here.
@@ -302,7 +331,7 @@ pub(super) fn dispatch(
             session.restart()?;
             return Reply::data(session.info()?);
         }
-        "info" => return Reply::data(session()?.info()?),
+        "info" => return info(service, name, req),
         "snapshot" => return Reply::data(session()?.snapshot()?),
         "forget" => session()?.forget()?,
         "detach" => session()?.detach()?,

@@ -56,6 +56,12 @@ impl View {
         }
     }
 
+    /// Name and authenticated host PID of this connection. Does not re-query a
+    /// registration that might since have been replaced by a different process.
+    pub fn target(&self) -> (&str, u32) {
+        self.terminal.0.target()
+    }
+
     /// Features acknowledged by this host, not merely requested by the client.
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities

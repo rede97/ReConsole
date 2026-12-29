@@ -40,26 +40,22 @@ struct Page<'a> {
 }
 
 impl Views {
-    pub(super) fn serve(
-        &self,
-        stream: &mut ipc::Stream,
-        name: String,
-        pid: u32,
-        view: View,
-    ) -> io::Result<()> {
+    pub(super) fn serve(&self, stream: &mut ipc::Stream, view: View) -> io::Result<()> {
         let caps = view.capabilities();
-        let mut reply = json!({});
+        let Some(id) = caps.session_id() else {
+            if caps.activity() {
+                write_frame(stream, br#"{"ok":{"activity":1}}"#)?;
+            } else {
+                write_frame(stream, br#"{"ok":true}"#)?;
+            }
+            return relay(stream, &view);
+        };
+        let (name, pid) = view.target();
+        let name = name.to_owned();
+        let mut reply = json!({"scrollback":{"version":1,"session_id":id}});
         if caps.activity() {
             reply["activity"] = 1.into();
         }
-        let Some(id) = caps.session_id() else {
-            if !caps.activity() {
-                reply = Value::Bool(true);
-            }
-            write_frame(&mut *stream, &serde_json::to_vec(&json!({"ok":reply}))?)?;
-            return relay(stream, &view);
-        };
-        reply["scrollback"] = json!({"version":1, "session_id":id});
         let ack = serde_json::to_vec(&json!({"ok":reply}))?;
         let view = Arc::new(view);
         self.0.lock().unwrap().insert(

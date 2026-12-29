@@ -4,6 +4,7 @@ use reconsole::{Session, Snapshot};
 use reconsole_protocol::{MAX_REPLY, write_frame};
 use serde_json::json;
 use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ pub(super) struct Hub {
 
 pub(super) struct Subscription {
     source: Arc<Source>,
+    established: AtomicBool,
 }
 
 // A host has only one snapshot export pipe. Serialize capture for this host,
@@ -35,6 +37,20 @@ struct Sample {
 }
 
 impl Hub {
+    pub(super) fn count(&self, name: &str, pid: u32) -> usize {
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| {
+                s.established.load(Ordering::Relaxed)
+                    && s.source.pid == pid
+                    && s.source.session.name() == name
+            })
+            .count()
+    }
+
     pub(super) fn subscribe(&self, session: Session, pid: u32) -> io::Result<Arc<Subscription>> {
         let mut subscriptions = self.subscriptions.lock().unwrap();
         subscriptions.retain(|sub| sub.strong_count() != 0);
@@ -53,7 +69,10 @@ impl Hub {
                     latest: Mutex::default(),
                 })
             });
-        let sub = Arc::new(Subscription { source });
+        let sub = Arc::new(Subscription {
+            source,
+            established: AtomicBool::new(false),
+        });
         subscriptions.push(Arc::downgrade(&sub));
         Ok(sub)
     }
@@ -86,6 +105,8 @@ impl Subscription {
                 }
             };
             if previous.is_none() {
+                // Only count a reader after the host accepted its PID-bound first capture.
+                self.established.store(true, Ordering::Relaxed);
                 write_frame(out, br#"{"ok":true}"#)?;
             }
             let current = Arc::downgrade(&frame);

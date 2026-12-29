@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub(super) enum Request {
     Status,
@@ -72,6 +72,48 @@ pub(super) struct Client {
     name: String,
     app: String,
     platform: String,
+}
+
+/// Independent of grouped SSH connections: a watch/list channel is never the
+/// interactive occupant. The only strong Seat reference belongs to its relay.
+#[derive(Default)]
+pub(super) struct Seats(Mutex<Vec<Weak<Seat>>>);
+
+pub(super) struct Seat {
+    name: String,
+    pid: u32,
+    client: Arc<Client>,
+}
+
+impl Seats {
+    pub(super) fn register(
+        &self,
+        (name, pid): (&str, u32),
+        connection: Option<&Connection<'_>>,
+    ) -> Option<Arc<Seat>> {
+        let mut active = self.0.lock().unwrap();
+        // An old relay can still be unwinding during a rapid seat handoff.
+        // A local attach supersedes it too but has no SSH identity to publish.
+        active.retain(|seat| seat.upgrade().is_some_and(|s| s.name != name));
+        let connection = connection?;
+        let seat = Arc::new(Seat {
+            name: name.to_owned(),
+            pid,
+            client: Arc::clone(&connection.client),
+        });
+        active.push(Arc::downgrade(&seat));
+        Some(seat)
+    }
+
+    pub(super) fn occupant(&self, name: &str, pid: u32) -> Option<Arc<Client>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|s| s.pid == pid && s.name == name)
+            .map(|s| Arc::clone(&s.client))
+    }
 }
 
 #[derive(Default)]
@@ -263,6 +305,34 @@ mod tests {
                 Some(Request::Ssh(_, _))
             ));
         }
+    }
+
+    #[test]
+    fn occupant_is_bound_to_an_exact_relay_not_to_other_channels_with_the_same_labels() {
+        let seats = Seats::default();
+        let clients = Clients::default();
+        let connect = |name: &str| {
+            clients.track(Client {
+                name: name.into(),
+                app: "terminal".into(),
+                platform: "android".into(),
+            })
+        };
+        let first = connect("phone");
+        let _same_login_watch = connect("phone");
+        let old = seats.register(("work", 3), Some(&first)).unwrap();
+        assert!(seats.occupant("other", 3).is_none());
+        assert!(seats.occupant("work", 4).is_none());
+        assert_eq!(seats.occupant("work", 3).unwrap().name, "phone");
+        let next = connect("desktop");
+        let current = seats.register(("work", 3), Some(&next)).unwrap();
+        drop(old);
+        assert_eq!(seats.occupant("work", 3).unwrap().name, "desktop");
+        drop(current);
+        assert!(seats.occupant("work", 3).is_none());
+        let _last = seats.register(("work", 4), Some(&first)).unwrap();
+        assert!(seats.register(("work", 4), None).is_none());
+        assert!(seats.occupant("work", 4).is_none());
     }
 
     #[test]

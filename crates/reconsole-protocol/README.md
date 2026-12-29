@@ -125,6 +125,15 @@ One entry represents the initial absolute directory and exact program/argument a
 
 For a live session, `info` and `list` may also include `host.title`, `host.cwd` (a live working directory hint) and `host.started_at_ms` (host process creation time, Unix milliseconds). Treat titles and directory hints as untrusted display text; never execute them or use them to open a path. `host.profile` is the full alias if exactly one current template matches the registered command and arguments, excluding the selected serial port. This is a display hint, not a record of how the session was launched. The top-level `cwd` is the original directory, not the shell's current directory.
 
+## Selected session details
+
+On the detail page only, request `{"op":"info","name":"work","pid":123}` on a fresh authenticated channel. `ok` is one session record. Reject a different name, a missing or different `host.pid`, and non-live states, even after a successful response: older managers ignore the PID on `info`. Never refresh a selection by name alone.
+
+- `status` is `attached` or `detached`. `host.cols`, `host.rows`, `host.started_at_ms`, `host.title`, `host.cwd` and `host.profile` describe the running host. Top-level `cwd` is the launch directory; `auto_remove:false` marks a named registration. Preserve every `command` argument, including empty ones. Treat the entire vector as sensitive: do not log it or include it in diagnostic strings.
+- Optional `host.history` may supply `budget_rows`, `stored_rows`, `budget_bytes` and `stored_bytes`. Do not confuse missing counters with zero or substitute current manager settings for this session's actual budget.
+- Only PID-selected details can additionally report `occupant:{"name":"phone","app":"terraterm","platform":"android"}` for a live interactive SSH relay through this manager. This is a self-reported label, not proof of identity. Local SDK connections, other managers and older services have no such label. Windows reports `observers` as the number of established read-only streams through this manager for that exact host. Missing means unknown. Use negotiated `observe` for feature support, not the count.
+- The Kotlin extensions are `client.info(bridge, target)` and `client.killFor(bridge, target, expectedAttached, confirmed)`. Use the exact selection and seat state from the confirmation prompt. A label is not a termination guard. To release your own seat, send an empty input frame on **your original attachment**, not a separate `detach` request.
+
 ## Directory picker
 
 Use server-native absolute UTF-8 paths, not client-side canonicalization. No file contents or filesystem mutations are exposed. Symlinks, Windows reparse points, UNC paths and parent traversal are rejected.
