@@ -5,6 +5,7 @@
 - ReConsole 是跨平台会话管理服务。当前可用后端为 Windows x64 / MSVC。服务维护其启动的多个独立会话，服务退出不能结束宿主。一个宿主进程只服务一个会话；会话可以包含 Shell 和子进程。服务不维护第二套终端模拟器或客户端布局。
 - Windows 宿主及本机 SDK 属于独立项目 openconsole-rs。保持 `OpenConsole.exe` 文件名，不替换 Windows 系统文件，也不把系统 ConPTY 回退当成成功。不在服务仓库引入微软 Terminal 子模块或原生构建。
 - 不引入网络监听、WebSocket 或端口转发。当前远程入口只由系统 OpenSSH 执行固定 `reconsole.exe bridge SERVICE`。管道拒绝远程客户端，不提供跨用户授权。终端输入等同于以会话用户身份执行命令。
+- 压缩策略属于客户端。桥接程序和管理器不探测或配置 SSH zlib；`zstd` 与 `zstd_frames` 是独立的可选能力，只有协商成功且客户端在操作中明确选择后才能使用。保持不实现 Zstd 的客户端可用，勿将 TerraTerm 的默认策略变成协议要求。
 
 ## 源码和构建
 

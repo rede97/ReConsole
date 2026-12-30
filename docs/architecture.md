@@ -188,6 +188,8 @@ SSH 服务验证登录账户，ReConsole 在本机 IPC 上校验账户并绑定�
 
 桥接核对握手，再连接同一账户的管理器。桥接向本机 IPC 写入独立的 `ReConsole/ssh/v2` 标记帧，管理器核对来访账户、请求来源和握手。双方协议主版本一致后，在同一通道发一条不含 `client` 的操作请求。次版本取较低值，能力取交集。连接池仅复用 SSH 登录，不跨通道复用握手结果。详见[服务协议](../crates/reconsole-protocol/README.md#ssh-requests)。
 
+**客户端选择压缩策略，ReConsole 提供可选的应用层编码。** SSH zlib 由 SSH 两端在 `hello` 前协商，对桥接程序和管理器透明。是否避免重复压缩由客户端决定，不把 SSH 算法写进 ReConsole 握手。TerraTerm 的标准实现请求 Zstd；第三方客户端可以只用 SSH zlib 或保持原流，不必实现 Zstd。详见[客户端选择](../crates/reconsole-protocol/README.md#choosing-compression)。
+
 协商到 `zstd` 后，仅 SSH 的 `attach_for` 可另行请求 `"compression":"zstd"`。管理器在明文应答的 `ok` 对象中同名确认后，将该通道的下行终端字节编码为一个带校验和的连续 Zstd 帧。桥接只转发该字节流；接收方先解压，再按应答中独立协商的视图字段处理原始 VT 或记录流。不请求时完全保留原应答和输出。输入、调整尺寸、分离和本机终端协议不变。详见[下行压缩](../crates/reconsole-protocol/README.md#compressed-terminal-output)。
 
 另一个独立能力 `zstd_frames` 允许客户端逐次请求 `"accept_zstd":true`，仅适用于 `history.page`、`list`、`snapshot` 的单次答复与 `watch`、`observe` 确认后的事件。管理器和桥接分别校验请求，管理器仍发送原始 IPC 帧。桥接按帧选择是否压缩，以长度字段最高位标记；每帧独立校验和解码，不等待后续事件。握手、订阅确认、空心跳和 `status.watch` 不使用此格式。详见[逐帧压缩](../crates/reconsole-protocol/README.md#compressed-json-frames)。

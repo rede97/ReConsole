@@ -64,6 +64,8 @@ Setup adds the installation folder to your user `PATH`. The portable ZIP leaves 
 
 Remote access requires a ReConsole SSH v2 handshake. Update the client and remote executable together, then restart the remote manager. Software releases may differ; incompatible protocol majors or an older service without a handshake are rejected. Optional features are negotiated per channel.
 
+**The client chooses compression.** ReConsole offers optional Zstd for terminal output and large replies. TerraTerm uses these capabilities, but third-party clients can use SSH zlib alone or no compression. The bridge and manager neither detect nor configure SSH compression.
+
 ReConsole uses the authenticated SSH account, without a network listener or a second login. A remote request starts the manager when needed. Anyone with SSH access to that account can manage **all its sessions** and start programs as that user. Make sure `reconsole` is on the host’s non-interactive SSH `PATH`.
 
 ```sh

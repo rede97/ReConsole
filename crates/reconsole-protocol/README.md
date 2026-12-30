@@ -58,6 +58,12 @@ Each client label is 1–64 ASCII letters, digits, underscores or hyphens. Label
 
 Only the local owner can request `{"op":"clients"}`. Its `ok` array groups active SSH channels by `name`, `app` and `platform` with a `connections` count. The SSH-only `ssh.install_key` operation takes a `public_key` field with a single public key line and returns `{"ok":{"added":true,"fingerprint":"SHA256:…"}}`. An existing key reports `added:false`. Confirm the account and fingerprint before submitting. This grants SSH access to the whole account; never send a private key.
 
+## Choosing compression
+
+SSH negotiates transport compression before the ReConsole handshake. The bridge and manager do not inspect that negotiation. The client decides whether to request either of the two independent Zstd capabilities below. Advertising a capability in `hello` does not select it.
+
+TerraTerm uses application-level Zstd for Remote. A third-party client can instead request SSH zlib (for example, with `ssh -C`) or use no compression. In either case, omit `zstd` and `zstd_frames` from the offer and omit `compression` and `accept_zstd` from operations. Keep the v2 handshake and any other capabilities you need. The same operations remain available without a Zstd decoder.
+
 ## Compressed terminal output
 
 The optional `zstd` capability permits, but does not select, download compression. Check `hello::Negotiated.capabilities.zstd` on **this channel**. If absent, omit `compression` or close the channel if compression is required. Only an SSH `attach_for` may select it, independently of `view:1`. For example:
