@@ -390,7 +390,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "reconsole"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "close_fds",
  "getrandom",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-platform-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom",
  "reconsole-tty",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-tty"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom",
  "hmac",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-tty-unix"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anstyle-parse",
  "getrandom",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "reconsole-tty-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "getrandom",

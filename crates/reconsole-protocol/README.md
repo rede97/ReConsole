@@ -43,7 +43,7 @@ Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` wit
 A Linux manager might respond:
 
 ```json
-{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key","status","zstd","zstd_frames"]}}
+{"ok":{"protocol":{"major":2,"minor":0},"version":"0.3.0","platform":"linux","capabilities":["scrollback","recent","install_key","status","zstd","zstd_frames"]}}
 ```
 
 `version` is the software release, not a compatibility check. Protocol components are unsigned 16-bit integers with a nonzero major. Require equal majors and use the lower minor. A major mismatch returns `{"error":"incompatible protocol","code":"protocol_mismatch","protocol":{"major":2,"minor":0}}` with the **server's** version. Close on mismatch, missing or malformed hello, or a legacy response such as `ok:true`. Do not retry without negotiation. Upgrade the client, bridge and manager together.
@@ -112,7 +112,7 @@ Read full `event:"status"` JSON snapshots (little-endian u32 byte length, maximu
  "cpu":{"model":null,"physical_cores":4,"logical_cores":8,"usage_percent":null},
  "memory":{"used_bytes":4294967296,"total_bytes":8589934592},
  "gpus":[{"name":"PCI 1002:73bf","usage_percent":null,"used_bytes":null,"total_bytes":null}],
- "manager":{"namespace":"lab","version":"0.2.0","pid":231,"uptime_seconds":120,"sessions":3,"attached":1,"detached":2}}
+ "manager":{"namespace":"lab","version":"0.3.0","pid":231,"uptime_seconds":120,"sessions":3,"attached":1,"detached":2}}
 ```
 
 - `sampled_at_ms` is Unix time in milliseconds. Both uptimes are seconds. CPU and GPU load are percentages (0–100). Missing or `null` readings, including the first interval of a delta counter, are unknown, **not zero**.
