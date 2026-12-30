@@ -26,6 +26,9 @@ use std::process::ExitCode;
 #[cfg(all(target_os = "linux", feature = "single-binary"))]
 const PTY_HOST: &str = "__pty-host";
 
+// Drain up to one bridge buffer of already available output. Never wait to fill it.
+const OUTPUT_CHUNK: usize = 32 << 10;
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }

@@ -171,7 +171,7 @@ fn send_output(
     mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
 ) -> io::Result<()> {
     let mut pump = |out: &mut dyn Write| {
-        let mut buf = [0; 16384];
+        let mut buf = [0; crate::OUTPUT_CHUNK];
         loop {
             match read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::TimedOut => continue,
@@ -369,7 +369,13 @@ mod tests {
 
     #[test]
     fn zstd_flushes_every_read_without_ending_the_frame() {
-        let chunks: &[&[u8]] = &[b"\x1b", b"[2J\xff\0", &[0x80; 16384], b"x"];
+        let chunks: &[&[u8]] = &[
+            b"\x1b",
+            b"[2J\xff\0",
+            &[0x80; 16384],
+            &[0x81; crate::OUTPUT_CHUNK],
+            b"x",
+        ];
         let mut reads = chunks.iter();
         let mut idle = false;
         let mut capture = Capture::default();

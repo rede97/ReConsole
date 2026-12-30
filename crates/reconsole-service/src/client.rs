@@ -495,6 +495,30 @@ fn forward_bounded(input: impl Read, out: &mut impl Write, limit: usize) -> io::
     Ok(())
 }
 
+// The attach ACK has already been flushed. The remaining stream is binary:
+// a newline in VT or Zstd must not split a ready chunk into two stdout writes.
+fn bridge_output(mut input: impl Read) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle;
+
+    #[cfg(windows)]
+    let handle = io::stdout().as_handle().try_clone_to_owned()?;
+    #[cfg(target_os = "linux")]
+    let handle = io::stdout().as_fd().try_clone_to_owned()?;
+    let mut out = std::fs::File::from(handle);
+    let mut buf = [0; crate::OUTPUT_CHUNK];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => out.write_all(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn relay(
     mut reader: impl Read + Send + 'static,
     writer: impl Write + Send + 'static,
@@ -514,7 +538,12 @@ fn relay(
     let (done, events) = mpsc::channel();
     let output_done = done.clone();
     thread::Builder::new().spawn(move || {
-        let _ = output_done.send(Event::Output(copy_output(|buf| reader.read(buf))));
+        let result = if bridge {
+            bridge_output(reader)
+        } else {
+            copy_output(|buf| reader.read(buf))
+        };
+        let _ = output_done.send(Event::Output(result));
     })?;
     let writer = Arc::new(Mutex::new(writer));
     let input = Arc::clone(&writer);
