@@ -10,9 +10,12 @@ pub const MAX_HELLO: usize = 4096;
 /// Major versions must match. The lower minor is the shared revision.
 pub const CURRENT: Version = Version { major: 2, minor: 0 };
 
+/// SSH wire protocol revision, independent of the software release number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
+    /// Incompatible revisions have different major numbers.
     pub major: u16,
+    /// Peers use the lower of their two minor numbers.
     pub minor: u16,
 }
 
@@ -47,10 +50,15 @@ impl fmt::Display for Version {
 /// Optional operations. New feature names are ignored by older peers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
+    /// Permit paged terminal views and history operations.
     pub scrollback: bool,
+    /// Permit read-only snapshots and screen subscriptions on Windows.
     pub observe: bool,
+    /// Permit listing, replaying and removing recent launches.
     pub recent: bool,
+    /// Permit installing a public key for the authenticated SSH account.
     pub install_key: bool,
+    /// Permit a separate `status.watch` host telemetry subscription.
     pub status: bool,
     /// SSH `attach_for` may explicitly request a Zstd download.
     pub zstd: bool,
@@ -159,9 +167,12 @@ pub fn request(client: Value) -> io::Result<Value> {
     Ok(hello)
 }
 
+/// Client proposal parsed from a single channel's opening `hello` frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
+    /// Highest protocol revision the client supports.
     pub protocol: Version,
+    /// Features offered by the client, before platform and manager selection.
     pub capabilities: Features,
 }
 
@@ -217,18 +228,28 @@ impl Offer {
 /// Information verified for one SSH channel. Never cache across reconnects.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Negotiated {
+    /// Common protocol revision for the next operation.
     pub protocol: Version,
+    /// Highest protocol revision reported by the manager.
     pub remote: Version,
+    /// Manager software version, for display rather than feature detection.
     pub version: String,
+    /// Operating system reported by the manager, such as `linux` or `windows`.
     pub platform: String,
+    /// Optional operations and encodings available on this channel.
     pub capabilities: Features,
 }
 
+/// Reason the client cannot send an operation after the hello exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// The peer did not provide a protocol handshake.
     Legacy,
+    /// The reply was malformed or internally inconsistent.
     Invalid,
+    /// The bridge could not reach or start the manager.
     ManagerUnavailable,
+    /// The peer advertised a different protocol major version.
     Incompatible(Version),
 }
 

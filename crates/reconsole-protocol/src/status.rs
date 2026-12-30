@@ -15,37 +15,58 @@ pub const MAX_GPUS: usize = 64;
 /// `None` means unavailable (including a counter's first interval), never zero.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostStatus {
+    /// Sample time in milliseconds since the Unix epoch.
     pub sampled_at_ms: u64,
+    /// Machine name reported by the host, not the client's SSH alias.
     pub hostname: Option<String>,
+    /// Operating system description.
     pub os: Option<String>,
+    /// Host processor architecture.
     pub arch: Option<String>,
+    /// Seconds since the host booted.
     pub uptime_seconds: Option<u64>,
+    /// Host processor topology and load.
     pub cpu: CpuStatus,
+    /// Host physical memory usage.
     pub memory: MemoryStatus,
+    /// Visible graphics adapters in subscription order; names may repeat.
     pub gpus: Vec<GpuStatus>,
+    /// Manager serving this subscription, not the SSH bridge.
     pub manager: ManagerStatus,
 }
 
+/// CPU readings for the whole machine rather than a single session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CpuStatus {
+    /// Processor model reported by the operating system.
     pub model: Option<String>,
+    /// Number of physical processor cores.
     pub physical_cores: Option<u32>,
+    /// Number of logical processors, including hardware threads.
     pub logical_cores: Option<u32>,
+    /// Aggregate utilization from 0 to 100; absent until measurable.
     pub usage_percent: Option<f64>,
 }
 
+/// Physical memory readings, excluding swap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryStatus {
+    /// Total minus available physical memory, in bytes.
     pub used_bytes: Option<u64>,
+    /// Total physical memory in bytes.
     pub total_bytes: Option<u64>,
 }
 
 /// One adapter. Memory is dedicated video memory, not shared system RAM.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuStatus {
+    /// Adapter label for display, not a unique identifier.
     pub name: String,
+    /// Adapter utilization from 0 to 100.
     pub usage_percent: Option<f64>,
+    /// Dedicated video memory in use, in bytes.
     pub used_bytes: Option<u64>,
+    /// Dedicated video memory capacity in bytes.
     pub total_bytes: Option<u64>,
 }
 
@@ -53,12 +74,19 @@ pub struct GpuStatus {
 /// is reported as three absent values, not as a partial or stale total.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerStatus {
+    /// Service instance name selected by the client.
     pub namespace: String,
+    /// Manager software version, independent of the SSH protocol revision.
     pub version: String,
+    /// Process ID of the running manager.
     pub pid: u32,
+    /// Seconds since the manager started.
     pub uptime_seconds: u64,
+    /// Live sessions, equal to the sum of attached and detached sessions.
     pub sessions: Option<u32>,
+    /// Live sessions with an interactive client.
     pub attached: Option<u32>,
+    /// Live sessions without an interactive client.
     pub detached: Option<u32>,
 }
 
