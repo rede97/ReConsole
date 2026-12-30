@@ -188,7 +188,9 @@ SSH 服务验证登录账户，ReConsole 在本机 IPC 上校验账户并绑定�
 
 桥接核对握手，再连接同一账户的管理器。桥接向本机 IPC 写入独立的 `ReConsole/ssh/v2` 标记帧，管理器核对来访账户、请求来源和握手。双方协议主版本一致后，在同一通道发一条不含 `client` 的操作请求。次版本取较低值，能力取交集。连接池仅复用 SSH 登录，不跨通道复用握手结果。详见[服务协议](../crates/reconsole-protocol/README.md#ssh-requests)。
 
-协商到 `zstd` 后，仅 SSH 的 `attach_for` 可另行请求 `"compression":"zstd"`。管理器在明文应答的 `ok` 对象中同名确认后，将该通道的下行终端字节编码为一个带校验和的连续 Zstd 帧。桥接只转发字节；接收方先解压，再按应答中独立协商的视图字段处理原始 VT 或记录流。不请求时完全保留原应答和输出。输入、调整尺寸、分离、订阅、历史分页和本机终端协议不变。详见[下行压缩](../crates/reconsole-protocol/README.md#compressed-terminal-output)。
+协商到 `zstd` 后，仅 SSH 的 `attach_for` 可另行请求 `"compression":"zstd"`。管理器在明文应答的 `ok` 对象中同名确认后，将该通道的下行终端字节编码为一个带校验和的连续 Zstd 帧。桥接只转发该字节流；接收方先解压，再按应答中独立协商的视图字段处理原始 VT 或记录流。不请求时完全保留原应答和输出。输入、调整尺寸、分离和本机终端协议不变。详见[下行压缩](../crates/reconsole-protocol/README.md#compressed-terminal-output)。
+
+另一个独立能力 `zstd_frames` 允许客户端逐次请求 `"accept_zstd":true`，仅适用于 `history.page`、`list`、`snapshot` 的单次答复与 `watch`、`observe` 确认后的事件。管理器和桥接分别校验请求，管理器仍发送原始 IPC 帧。桥接按帧选择是否压缩，以长度字段最高位标记；每帧独立校验和解码，不等待后续事件。握手、订阅确认、空心跳和 `status.watch` 不使用此格式。详见[逐帧压缩](../crates/reconsole-protocol/README.md#compressed-json-frames)。
 
 `ssh.install_key` 仅接受已登录账户自己的 SSH 公钥，目录由操作系统账户确定，不接受客户端指定路径。它影响账户级 SSH 登录，不局限于单个实例。SSH 主机密钥仍须核对，私钥始终留在客户端。
 

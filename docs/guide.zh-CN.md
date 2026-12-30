@@ -123,6 +123,8 @@ Windows 上，GUI 还可用 [observe 接口](../crates/reconsole-protocol/README
 
 支持[终端下行压缩](../crates/reconsole-protocol/README.md#compressed-terminal-output)的客户端可在 SSH 接入时请求 Zstd。只更新桥接程序不会让旧管理器获得此能力。以每条通道的握手和接入应答为准；未请求压缩的客户端仍收到原始格式。无需升级终端宿主。
 
+会话列表、历史分页、屏幕快照及 `watch`、`observe` 的订阅事件可单独使用 [Zstd 逐帧压缩](../crates/reconsole-protocol/README.md#compressed-json-frames)。客户端在当前 SSH 通道协商到 `zstd_frames` 后，可在对应请求中加入 `"accept_zstd":true`。桥接程序只压缩至少 1 KiB 且压缩后更小的内容；订阅确认和心跳不变。旧管理器未提供此能力时省略该字段即可，旧桥接程序仍可返回原始数据。无需更改 SSH 配置。
+
 ## 安装与卸载
 
 **每位用户独立安装、独立运行。** 不需要以管理员身份运行 ReConsole，也没有一个以 SYSTEM 身份替所有人执行命令的进程。Alice 和 Bob 可以各自选择版本、设置和会话名称。

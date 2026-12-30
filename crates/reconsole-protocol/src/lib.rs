@@ -25,6 +25,21 @@ pub const MAX_REQUEST: usize = 65536;
 /// Maximum service response or watch event payload in bytes.
 pub const MAX_REPLY: usize = 16 * 1024 * 1024;
 
+/// Marks an opted-in SSH response length. The low bits count the decoded
+/// length field (four bytes) and the independent Zstd frame together.
+pub const ZSTD_FRAME_FLAG: u32 = 1 << 31;
+/// Minimum original JSON body size eligible for frame compression.
+pub const ZSTD_FRAME_MIN: usize = 1024;
+
+/// Operations that accept `accept_zstd: true` after negotiating `zstd_frames`.
+/// For subscriptions this applies to events only, not the opening reply.
+pub fn supports_zstd_frame(op: &str) -> bool {
+    matches!(
+        op,
+        "history.page" | "list" | "snapshot" | "watch" | "observe"
+    )
+}
+
 /// Local IPC marker sent only by the SSH bridge before the client's JSON frame.
 /// It selects the restricted bridge path even for same-logon connections.
 pub const SSH_HELLO: &[u8] = b"ReConsole/ssh/v2";
@@ -58,18 +73,22 @@ pub fn valid_name(name: &str) -> bool {
 /// Write and flush one little-endian `u32` length and payload.
 /// The caller enforces any operation-specific size limit.
 pub fn write_frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let size = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if bytes.len() >= ZSTD_FRAME_FLAG as usize {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let size = bytes.len() as u32;
     out.write_all(&size.to_le_bytes())?;
     out.write_all(bytes)?;
     out.flush()
 }
 
-/// Read one frame, rejecting lengths above `max` before allocating.
+/// Read an ordinary frame, rejecting flagged lengths and sizes above `max`
+/// before allocating. This reader never opts in to compressed SSH frames.
 pub fn read_frame(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
-    if size > max {
+    if size >= ZSTD_FRAME_FLAG as usize || size > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame too large",
@@ -132,6 +151,18 @@ mod tests {
         req["client"]["owner"] = json!(true);
         assert!(ssh_client(&req).is_err());
         assert!(ssh_client(&json!({"op":"list"})).is_err());
+    }
+
+    #[test]
+    fn ordinary_reader_rejects_a_flagged_length_before_consuming_the_body() {
+        let mut input = (ZSTD_FRAME_FLAG | 5).to_le_bytes().to_vec();
+        input.extend_from_slice(b"plain");
+        let mut reader = input.as_slice();
+        assert_eq!(
+            read_frame(&mut reader, MAX_REPLY).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader, b"plain");
     }
 
     #[test]

@@ -50,6 +50,7 @@ impl Request {
         let req: Value = serde_json::from_slice(first).map_err(io::Error::other)?;
         if req.get("client").is_some()
             || req.get("compression").is_some()
+            || req.get("accept_zstd").is_some()
             || matches!(req["op"].as_str(), Some("hello" | "ssh.install_key"))
         {
             return Err(io::Error::new(
@@ -306,6 +307,51 @@ mod tests {
     }
 
     #[test]
+    fn frame_compression_is_an_explicit_ssh_request_only() {
+        let hello = greeting().to_string();
+        for op in ["list", "watch", "history.page", "snapshot", "observe"] {
+            let request = json!({"op":op,"accept_zstd":true}).to_string();
+            assert!(read(true, &[request.as_bytes()]).is_none());
+            let supported = cfg!(windows) || !matches!(op, "snapshot" | "observe");
+            for owner in [true, false] {
+                let mut wire = Wire::new(&[SSH_HELLO, hello.as_bytes(), request.as_bytes()]);
+                let result = Request::read(&mut wire, owner).unwrap();
+                assert_eq!(matches!(result, Some(Request::Ssh(_, _))), supported);
+                let ack = json_frame(&mut wire.output.as_slice());
+                assert!(hello::negotiate(&ack).unwrap().capabilities.zstd_frames);
+            }
+        }
+        for op in [
+            "status.watch",
+            "attach",
+            "attach_for",
+            "history.get",
+            "history.set",
+            "recent.list",
+            "profile.list",
+            "info",
+            "start",
+            "resize",
+            "ssh.install_key",
+            "new.op",
+        ] {
+            let request = json!({"op":op,"accept_zstd":true}).to_string();
+            assert!(read(true, &[SSH_HELLO, hello.as_bytes(), request.as_bytes()]).is_none());
+        }
+        for value in [
+            json!(false),
+            json!(1),
+            json!(null),
+            json!("true"),
+            json!([]),
+        ] {
+            let request = json!({"op":"list","accept_zstd":value}).to_string();
+            assert!(read(true, &[request.as_bytes()]).is_none());
+            assert!(read(false, &[SSH_HELLO, hello.as_bytes(), request.as_bytes()]).is_none());
+        }
+    }
+
+    #[test]
     fn manager_enforces_negotiated_capabilities_and_rejects_identity_changes() {
         let mut hello = greeting();
         hello["capabilities"] = json!([]);
@@ -314,6 +360,7 @@ mod tests {
             for op in [
                 json!({"op":"list","client":hello["client"]}),
                 json!({"op":"watch","client":null}),
+                json!({"op":"list","accept_zstd":true}),
                 json!({"op":"hello"}),
                 json!({"op":"attach_for","view":1}),
                 json!({"op":"attach_for","compression":"zstd"}),

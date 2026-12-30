@@ -1,7 +1,8 @@
 use crate::platform::{self, ipc};
 use crate::{check_ssh_request, invalid, read_ssh_hello, read_ssh_request, reject};
 use reconsole_protocol::{
-    Input, MAX_REPLY, MAX_REQUEST, SSH_HELLO, hello, read_frame, valid_name, write_frame,
+    Input, MAX_REPLY, MAX_REQUEST, SSH_HELLO, ZSTD_FRAME_FLAG, ZSTD_FRAME_MIN, hello, read_frame,
+    valid_name, write_frame,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -404,11 +405,14 @@ fn bridge_hello<P: Read + Write>(
     }
 }
 
+// Native page JSON plus the manager's {"ok":...} envelope.
+const MAX_HISTORY_REPLY: usize = (4 << 20) + 7;
+
 fn bridge_request<P: Read + Write>(
     input: &mut impl Read,
     out: &mut impl Write,
     connect: impl FnOnce() -> io::Result<P>,
-) -> io::Result<Option<(P, Mode)>> {
+) -> io::Result<Option<(P, Mode, bool)>> {
     let (mut pipe, greeting, features) = match bridge_hello(input, connect) {
         Ok(accepted) => accepted,
         Err(reply) => return reject(out, reply),
@@ -421,13 +425,20 @@ fn bridge_request<P: Read + Write>(
         Err(e) => return reject(out, json!({"error":e.to_string()})),
     };
     let mode = Mode::for_request(&request);
+    let accept_zstd = request["accept_zstd"] == true;
+    let limit = if request["op"] == "history.page" {
+        MAX_HISTORY_REPLY
+    } else {
+        MAX_REPLY
+    };
     // Never retry: the manager may already have acted if the reply is lost.
-    let result = write_frame(&mut pipe, &frame).and_then(|()| read_frame(&mut pipe, MAX_REPLY));
+    let result = write_frame(&mut pipe, &frame).and_then(|()| read_frame(&mut pipe, limit));
     let response = match result {
         Ok(response) => response,
         Err(e) => return reject(out, json!({"error":e.to_string()})),
     };
-    write_frame(out, &response)?;
+    // All stream handshakes (including a first-frame refusal) stay plain.
+    FrameEncoder::default().write(out, &response, mode == Mode::Call && accept_zstd)?;
     if mode != Mode::Call
         && serde_json::from_slice::<Value>(&response)?
             .get("ok")
@@ -435,7 +446,7 @@ fn bridge_request<P: Read + Write>(
     {
         return Ok(None);
     }
-    Ok(Some((pipe, mode)))
+    Ok(Some((pipe, mode, accept_zstd)))
 }
 
 /// The SSH bridge never forwards a local-owner request, even on loopback.
@@ -451,13 +462,14 @@ pub fn bridge(service: &str) -> io::Result<()> {
             || platform::launch_on_demand(service),
         )
     };
-    let Some((mut pipe, mode)) = bridge_request(&mut io::stdin(), &mut out, connect)? else {
+    let Some((pipe, mode, accept_zstd)) = bridge_request(&mut io::stdin(), &mut out, connect)?
+    else {
         return Ok(());
     };
     match mode {
         Mode::Call => Ok(()),
         Mode::Attach => relay(pipe.try_clone()?, pipe, true, None),
-        Mode::Subscription => forward_frames(&mut pipe, &mut out),
+        Mode::Subscription => forward_frames(pipe, &mut out, MAX_REPLY, accept_zstd),
         Mode::Status => {
             // A channel can close its input while stdout is blocked or still open.
             // The bridge is a single-use process: drop both IPC handles on either EOF.
@@ -468,10 +480,11 @@ pub fn bridge(service: &str) -> io::Result<()> {
                 let _ = closed.send(Ok(()));
             })?;
             thread::Builder::new().spawn(move || {
-                let result = forward_bounded(
+                let result = forward_frames(
                     pipe,
                     &mut io::stdout(),
                     reconsole_protocol::status::MAX_FRAME,
+                    false,
                 );
                 let _ = done.send(result);
             })?;
@@ -480,17 +493,58 @@ pub fn bridge(service: &str) -> io::Result<()> {
     }
 }
 
-// Read only the service side. SSH stdin has no meaning after a subscription, not
-// even an empty detach or resize frame. EOF between frames is a clean close.
-fn forward_frames(input: impl Read, out: &mut impl Write) -> io::Result<()> {
-    forward_bounded(input, out, MAX_REPLY)
+// Only the SSH bridge encodes manager frames. Reuse the scratch space and
+// context across events, but start a new, independent Zstd frame every time.
+#[derive(Default)]
+struct FrameEncoder {
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    encoded: Vec<u8>,
 }
 
-fn forward_bounded(input: impl Read, out: &mut impl Write, limit: usize) -> io::Result<()> {
+impl FrameEncoder {
+    fn write(&mut self, out: &mut impl Write, body: &[u8], accept_zstd: bool) -> io::Result<()> {
+        if !accept_zstd || body.len() < ZSTD_FRAME_MIN {
+            return write_frame(out, body);
+        }
+        let compressor = match &mut self.compressor {
+            Some(compressor) => compressor,
+            slot @ None => {
+                let mut compressor = zstd::bulk::Compressor::new(1)?;
+                compressor.window_log(20)?;
+                compressor.include_checksum(true)?;
+                slot.insert(compressor)
+            }
+        };
+        // read_frame already bounded the body by this operation's reply limit.
+        self.encoded.clear();
+        self.encoded
+            .try_reserve_exact(zstd::compress_bound(body.len()))
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        compressor.compress_to_buffer(body, &mut self.encoded)?;
+        let size = 4 + self.encoded.len();
+        if size >= body.len() {
+            return write_frame(out, body);
+        }
+        out.write_all(&(ZSTD_FRAME_FLAG | size as u32).to_le_bytes())?;
+        out.write_all(&(body.len() as u32).to_le_bytes())?;
+        out.write_all(&self.encoded)?;
+        out.flush()
+    }
+}
+
+// Read only the service side. SSH stdin has no meaning after a subscription, not
+// even an empty detach or resize frame. EOF between frames is a clean close.
+fn forward_frames(
+    input: impl Read,
+    out: &mut impl Write,
+    limit: usize,
+    accept_zstd: bool,
+) -> io::Result<()> {
     let mut reader = io::BufReader::new(input);
+    let mut encoder = FrameEncoder::default();
     while !reader.fill_buf()?.is_empty() {
         let frame = read_frame(&mut reader, limit)?;
-        write_frame(out, &frame)?;
+        encoder.write(out, &frame, accept_zstd)?;
     }
     Ok(())
 }
@@ -619,18 +673,18 @@ mod tests {
         write_frame(&mut input, br#"{"text":"line 2"}"#).unwrap();
         write_frame(&mut input, br#"{"error":"session exited"}"#).unwrap();
         let mut out = Vec::new();
-        forward_frames(&input[..], &mut out).unwrap();
+        forward_frames(&input[..], &mut out, MAX_REPLY, false).unwrap();
         assert_eq!(out, input);
         input.pop();
         assert_eq!(
-            forward_frames(&input[..], &mut io::sink())
+            forward_frames(&input[..], &mut io::sink(), MAX_REPLY, true)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof
         );
         let oversized = ((MAX_REPLY + 1) as u32).to_le_bytes();
         assert_eq!(
-            forward_frames(&oversized[..], &mut io::sink())
+            forward_frames(&oversized[..], &mut io::sink(), MAX_REPLY, true)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
@@ -717,6 +771,179 @@ mod tests {
         hello::offer(hello).unwrap().reply("8.0.1-rc1", "linux")
     }
 
+    fn expect_compressed(input: &mut &[u8], expected: &[u8]) {
+        let length = u32::from_le_bytes(input[..4].try_into().unwrap());
+        assert_ne!(length & ZSTD_FRAME_FLAG, 0);
+        let size = (length & !ZSTD_FRAME_FLAG) as usize;
+        assert!(size > 4 && size < expected.len());
+        assert_eq!(input[4..8], (expected.len() as u32).to_le_bytes());
+        let frame = &input[8..4 + size];
+        assert_eq!(&frame[..4], b"\x28\xb5\x2f\xfd");
+        assert_eq!(frame[4] & 7, 4); // checksum, no dictionary ID
+        let mut decoder = zstd::Decoder::with_buffer(frame).unwrap().single_frame();
+        decoder.window_log_max(20).unwrap();
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, expected);
+        assert!(decoder.finish().is_empty());
+        *input = &input[4 + size..];
+    }
+
+    #[test]
+    fn bridge_compresses_only_opted_in_large_replies_without_rewriting_json() {
+        let hello = greeting();
+        let reply = hello::offer(&hello).unwrap().reply("1.0", "windows");
+        for op in ["history.page", "list", "snapshot"] {
+            for (opt_in, size) in [(false, 4096), (true, 1023), (true, 1024), (true, 1048577)] {
+                let mut request = json!({"op":op});
+                if opt_in {
+                    request["accept_zstd"] = true.into();
+                }
+                let mut wire =
+                    Wire::new(&[hello.to_string().as_bytes(), request.to_string().as_bytes()]);
+                let mut body = br#"{ "ok" : [] }"#.to_vec();
+                body.resize(size, b' ');
+                let manager = Wire::new(&[reply.to_string().as_bytes(), &body]);
+                let (pipe, mode, _) =
+                    bridge_request(&mut wire.input, &mut wire.output, || Ok(manager))
+                        .unwrap()
+                        .unwrap();
+                assert!(mode == Mode::Call);
+                let mut ipc = pipe.output.as_slice();
+                assert_eq!(read_frame(&mut ipc, MAX_REQUEST).unwrap(), SSH_HELLO);
+                assert_eq!(json_frame(&mut ipc), hello);
+                assert_eq!(json_frame(&mut ipc), request);
+                assert!(ipc.is_empty());
+                let mut out = wire.output.as_slice();
+                assert_eq!(json_frame(&mut out), reply);
+                if opt_in && size >= 1024 {
+                    expect_compressed(&mut out, &body);
+                } else {
+                    assert_eq!(read_frame(&mut out, MAX_REPLY).unwrap(), body);
+                }
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn old_manager_or_client_keeps_large_replies_plain() {
+        let mut old = greeting();
+        old["capabilities"] = json!(["zstd"]);
+        let reply = manager_reply(&old).to_string();
+        let body = json!({"ok":["entry".repeat(512)]}).to_string();
+        for client in [old, greeting()] {
+            let mut wire = Wire::new(&[client.to_string().as_bytes(), br#"{"op":"list"}"#]);
+            let manager = Wire::new(&[reply.as_bytes(), body.as_bytes()]);
+            bridge_request(&mut wire.input, &mut wire.output, || Ok(manager))
+                .unwrap()
+                .unwrap();
+            let mut out = wire.output.as_slice();
+            assert_eq!(
+                read_frame(&mut out, hello::MAX_HELLO).unwrap(),
+                reply.as_bytes()
+            );
+            assert_eq!(read_frame(&mut out, MAX_REPLY).unwrap(), body.as_bytes());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn oversized_or_already_flagged_manager_page_is_rejected_before_the_body() {
+        let hello = greeting();
+        let reply = manager_reply(&hello);
+        for size in [(4 << 20) + 8, ZSTD_FRAME_FLAG | 128] {
+            let mut wire = Wire::new(&[
+                hello.to_string().as_bytes(),
+                br#"{"op":"history.page","accept_zstd":true}"#,
+            ]);
+            let mut manager = Wire::new(&[reply.to_string().as_bytes()]);
+            manager
+                .input
+                .get_mut()
+                .extend_from_slice(&size.to_le_bytes());
+            manager.input.get_mut().extend_from_slice(b"unread");
+            assert!(
+                bridge_request(&mut wire.input, &mut wire.output, || Ok(&mut manager))
+                    .unwrap()
+                    .is_none()
+            );
+            let mut out = wire.output.as_slice();
+            assert_eq!(json_frame(&mut out), reply);
+            assert!(json_frame(&mut out)["error"].is_string());
+            assert!(out.is_empty());
+            let mut remaining = Vec::new();
+            manager.read_to_end(&mut remaining).unwrap();
+            assert_eq!(remaining, b"unread");
+        }
+    }
+
+    #[test]
+    fn incompressible_frames_keep_the_original_length_and_bytes() {
+        let mut seed = 42u32;
+        let mut bytes = [0; 4096];
+        for byte in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        let mut out = Vec::new();
+        FrameEncoder::default()
+            .write(&mut out, &bytes, true)
+            .unwrap();
+        assert_eq!(read_frame(&mut out.as_slice(), MAX_REPLY).unwrap(), bytes);
+    }
+
+    #[test]
+    fn subscribed_events_are_independent_and_never_compress_the_initial_reply() {
+        let hello = greeting();
+        let reply = hello::offer(&hello).unwrap().reply("1.0", "windows");
+        let first = json!({"text":"first".repeat(400)}).to_string();
+        let second = json!({"text":"second".repeat(900)}).to_string();
+        let small = br#"{"text":"next"}"#;
+        for op in ["observe", "watch"] {
+            let request = json!({"op":op,"accept_zstd":true}).to_string();
+            for ok in [true, false] {
+                let mut ack = if ok {
+                    json!({"ok":true})
+                } else {
+                    json!({"error":"busy"})
+                }
+                .to_string();
+                ack.push_str(&" ".repeat(1200));
+                let mut wire = Wire::new(&[hello.to_string().as_bytes(), request.as_bytes()]);
+                let manager = Wire::new(&[
+                    reply.to_string().as_bytes(),
+                    ack.as_bytes(),
+                    first.as_bytes(),
+                    b"",
+                    small,
+                    second.as_bytes(),
+                ]);
+                let result =
+                    bridge_request(&mut wire.input, &mut wire.output, || Ok(manager)).unwrap();
+                if ok {
+                    let (pipe, mode, accept_zstd) = result.unwrap();
+                    assert!(mode == Mode::Subscription);
+                    forward_frames(pipe, &mut wire.output, MAX_REPLY, accept_zstd).unwrap();
+                } else {
+                    assert!(result.is_none());
+                }
+                let mut out = wire.output.as_slice();
+                assert_eq!(json_frame(&mut out), reply);
+                assert_eq!(read_frame(&mut out, MAX_REPLY).unwrap(), ack.as_bytes());
+                if ok {
+                    expect_compressed(&mut out, first.as_bytes());
+                    assert!(read_frame(&mut out, MAX_REPLY).unwrap().is_empty());
+                    assert_eq!(read_frame(&mut out, MAX_REPLY).unwrap(), small);
+                    expect_compressed(&mut out, second.as_bytes());
+                }
+                assert!(out.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn legacy_malformed_or_incompatible_first_frame_cannot_wake_the_manager() {
         let mut incompatible = greeting();
@@ -725,12 +952,15 @@ mod tests {
         bad_name["client"]["name"] = json!("x.y");
         let mut premature = greeting();
         premature["compression"] = json!("zstd");
+        let mut premature_frame = greeting();
+        premature_frame["accept_zstd"] = true.into();
         for frame in [
             json!({"op":"stop"}).to_string(),
             json!({"op":"list","client":client_identity(Some("Laptop_1"))}).to_string(),
             json!({"op":"hello","client":{"name":"x"}}).to_string(),
             bad_name.to_string(),
             premature.to_string(),
+            premature_frame.to_string(),
             incompatible.to_string(),
             "x".repeat(hello::MAX_HELLO + 1),
             "ReConsole/ssh/v1".into(),
@@ -769,11 +999,12 @@ mod tests {
             let mut manager = Wire::new(&[reply.as_bytes(), ack]);
             let trailing = b"\x1b[2J\xff";
             manager.input.get_mut().extend_from_slice(trailing);
-            let (mut pipe, actual) =
+            let (mut pipe, actual, accept_zstd) =
                 bridge_request(&mut wire.input, &mut wire.output, || Ok(manager))
                     .unwrap()
                     .unwrap();
             assert!(mode == actual);
+            assert!(!accept_zstd);
             let mut output = pipe.output.as_slice();
             assert_eq!(read_frame(&mut output, MAX_REQUEST).unwrap(), SSH_HELLO);
             assert_eq!(json_frame(&mut output), hello);
@@ -886,6 +1117,9 @@ mod tests {
             json!({"op":"status.watch"}),
             json!({"op":"hello"}),
             json!({"op":"list","client":hello["client"]}),
+            json!({"op":"list","accept_zstd":true}),
+            json!({"op":"watch","accept_zstd":null}),
+            json!({"op":"status.watch","accept_zstd":true}),
             json!({"op":"recent.run"}),
             json!({"op":"history.page"}),
             json!({"op":"attach_for","view":1}),

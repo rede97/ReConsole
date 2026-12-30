@@ -18,7 +18,7 @@ mod watch;
 
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command, FsAction, RecentAction, Scope, SshKeyAction};
-use reconsole_protocol::{MAX_REQUEST, hello, read_frame, write_frame};
+use reconsole_protocol::{MAX_REQUEST, hello, read_frame, supports_zstd_frame, write_frame};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -62,7 +62,7 @@ fn check_ssh_request(request: &Value, features: hello::Features) -> io::Result<(
     if request.get("client").is_some() {
         return Err(invalid("SSH client identity belongs only in hello"));
     }
-    match request["op"].as_str() {
+    let op = match request["op"].as_str() {
         None | Some("") => return Err(invalid("missing operation")),
         Some("hello") => return Err(invalid("unexpected second hello")),
         Some("status" | "stop" | "clients") => {
@@ -71,10 +71,17 @@ fn check_ssh_request(request: &Value, features: hello::Features) -> io::Result<(
                 "local owner only",
             ));
         }
-        Some(_) => {}
+        Some(op) => op,
+    };
+    if let Some(accept) = request.get("accept_zstd")
+        && (accept != true || !supports_zstd_frame(op))
+    {
+        return Err(invalid(
+            "expected accept_zstd: true on an eligible SSH operation",
+        ));
     }
     if let Some(compression) = request.get("compression")
-        && (request["op"] != "attach_for" || compression != "zstd")
+        && (op != "attach_for" || compression != "zstd")
     {
         return Err(invalid(
             "expected compression 'zstd' on SSH attach_for only",

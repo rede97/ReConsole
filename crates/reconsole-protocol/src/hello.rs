@@ -54,6 +54,8 @@ pub struct Features {
     pub status: bool,
     /// SSH `attach_for` may explicitly request a Zstd download.
     pub zstd: bool,
+    /// Eligible SSH operations may opt in to individually compressed responses.
+    pub zstd_frames: bool,
 }
 
 impl Features {
@@ -64,6 +66,7 @@ impl Features {
         install_key: true,
         status: true,
         zstd: true,
+        zstd_frames: true,
     };
 
     fn parse(v: &Value) -> Result<Self, Error> {
@@ -87,6 +90,7 @@ impl Features {
                 "install_key" => features.install_key = true,
                 "status" => features.status = true,
                 "zstd" => features.zstd = true,
+                "zstd_frames" => features.zstd_frames = true,
                 _ => {}
             }
         }
@@ -101,6 +105,7 @@ impl Features {
             ("install_key", self.install_key),
             ("status", self.status),
             ("zstd", self.zstd),
+            ("zstd_frames", self.zstd_frames),
         ];
         Value::Array(
             flags
@@ -118,6 +123,7 @@ impl Features {
             && (!self.install_key || other.install_key)
             && (!self.status || other.status)
             && (!self.zstd || other.zstd)
+            && (!self.zstd_frames || other.zstd_frames)
     }
 
     /// Tests only the feature requirement. This is not authorization or
@@ -138,6 +144,7 @@ impl Features {
             "ssh.install_key" if !self.install_key => Some("install_key"),
             "status.watch" if !self.status => Some("status"),
             op if op.starts_with("recent.") && !self.recent => Some("recent"),
+            _ if request.get("accept_zstd").is_some() && !self.zstd_frames => Some("zstd_frames"),
             _ => None,
         }
     }
@@ -161,7 +168,10 @@ pub struct Offer {
 /// Validate the client's opening frame before starting the manager. A
 /// different major is reported separately so the client can show both ends.
 pub fn offer(frame: &Value) -> io::Result<Offer> {
-    if frame["op"] != "hello" || frame.get("compression").is_some() {
+    if frame["op"] != "hello"
+        || frame.get("compression").is_some()
+        || frame.get("accept_zstd").is_some()
+    {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "protocol handshake required",
@@ -257,6 +267,9 @@ pub(crate) fn valid_version(version: &str) -> bool {
 /// Parse the entire response envelope before sending anything else. In
 /// particular, the legacy `ok:true` ACK is not a successful handshake.
 pub fn negotiate(reply: &Value) -> Result<Negotiated, Error> {
+    if reply.get("accept_zstd").is_some() || reply["ok"].get("accept_zstd").is_some() {
+        return Err(Error::Invalid);
+    }
     if reply.get("error").is_some() {
         if reply.get("ok").is_some() || !reply["error"].is_string() {
             return Err(Error::Invalid);
@@ -407,6 +420,51 @@ mod tests {
         }
         req["compression"] = "zstd".into();
         assert!(offer(&req).is_err());
+    }
+
+    #[test]
+    fn frame_opt_in_never_grants_the_operation_or_terminal_compression() {
+        let mut hello = client();
+        let modern = offer(&hello).unwrap();
+        assert!(modern.capabilities.zstd_frames);
+        hello["capabilities"] = json!(["zstd_frames"]);
+        let frames = offer(&hello).unwrap();
+        for platform in ["linux", "windows"] {
+            let selected = negotiate(&frames.reply("1.0", platform))
+                .unwrap()
+                .capabilities;
+            assert!(selected.zstd_frames);
+            assert!(!selected.is_subset_of(Features::default()));
+            assert_eq!(
+                selected.missing(&json!({"op":"attach_for","compression":"zstd"})),
+                Some("zstd")
+            );
+            let all = modern.selected(platform);
+            let old = Features {
+                zstd_frames: false,
+                ..all
+            };
+            assert!(!all.is_subset_of(old));
+            for (op, base) in [
+                ("list", None),
+                ("watch", None),
+                ("observe", Some("observe")),
+                ("snapshot", Some("observe")),
+                ("history.page", Some("scrollback")),
+            ] {
+                let request = json!({"op":op,"accept_zstd":true});
+                assert_eq!(selected.missing(&request), base);
+                if old.allows(&json!({"op":op})) {
+                    assert_eq!(old.missing(&request), Some("zstd_frames"));
+                    assert!(all.allows(&request));
+                }
+            }
+        }
+        hello["accept_zstd"] = true.into();
+        assert!(offer(&hello).is_err());
+        let mut ack = modern.reply("1.0", "windows");
+        ack["ok"]["accept_zstd"] = true.into();
+        assert_eq!(negotiate(&ack), Err(Error::Invalid));
     }
 
     #[test]

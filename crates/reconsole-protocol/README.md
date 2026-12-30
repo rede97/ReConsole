@@ -37,13 +37,13 @@ After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"att
 Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` without a PTY for each operation. Even on a pooled SSH connection, each new channel starts with its own `hello` and reply. Frame both as little-endian `u32` length and UTF-8 JSON, at most 4,096 bytes per body. Never send an operation, terminal input, command arguments or a public key before accepting the reply.
 
 ```json
-{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key","status","zstd"]}
+{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key","status","zstd","zstd_frames"]}
 ```
 
 A Linux manager might respond:
 
 ```json
-{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key","status","zstd"]}}
+{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key","status","zstd","zstd_frames"]}}
 ```
 
 `version` is the software release, not a compatibility check. Protocol components are unsigned 16-bit integers with a nonzero major. Require equal majors and use the lower minor. A major mismatch returns `{"error":"incompatible protocol","code":"protocol_mismatch","protocol":{"major":2,"minor":0}}` with the **server's** version. Close on mismatch, missing or malformed hello, or a legacy response such as `ok:true`. Do not retry without negotiation. Upgrade the client, bridge and manager together.
@@ -70,7 +70,30 @@ Read the usual uncompressed, length-prefixed JSON reply. Require `{"ok":{"compre
 
 After confirmation, read **one standard Zstd frame** until EOF, without an outer length. The manager uses level 1, a window of at most 1 MiB, a content checksum and no dictionary. It flushes after each terminal read and ends the frame on normal close. Use a fresh streaming decoder per attachment with a 1 MiB window limit and bounded output buffers. Feed only decoded bytes to the VT or view decoder, in order. Check the checksum, frame completion, absence of trailing bytes and completion of any view records. On failure close the channel; do not switch to plaintext.
 
-Input, resize and detach frames, local calls, read-only observation, history paging and all other operations keep their existing formats. The native terminal host does not need compression support.
+This stream format never applies to input, resize, detach, local calls or other operations. The native terminal host does not need compression support.
+
+## Compressed JSON frames
+
+`zstd_frames` is independent of `zstd`. `hello::request` offers both, but neither enables compression by itself. Only if **this channel** negotiated `zstd_frames` may the operation include `"accept_zstd":true`, for example `{"op":"list","accept_zstd":true}`. Otherwise omit the field; `false`, `null`, other types, use in `hello` or local requests, and use on any other operation are invalid.
+
+| Operation | Frames eligible after opt-in | Additional capability |
+| --- | --- | --- |
+| `list` | Single JSON reply | None |
+| `history.page` | Single JSON reply | `scrollback` |
+| `snapshot` | Single JSON reply | `observe` |
+| `watch` | Events only | None |
+| `observe` | Events only | `observe` |
+
+There is no extra acknowledgment. The subscription's opening reply (success or error), empty heartbeats, `status.watch`, and all requests remain uncompressed. The manager writes ordinary IPC frames. The SSH bridge may compress each eligible frame independently, without waiting for another. Always accept ordinary frames too, including from an older bridge. An older manager that omits the capability still supports the original operation when its own requirements are met.
+
+Read the little-endian `u32` length:
+
+- Bit 31 clear: read that many original JSON bytes, as before.
+- Bit 31 set (`ZSTD_FRAME_FLAG`): the low 31 bits give **N**, the entire encoded body size. Read a little-endian `u32` decoded length **D**, then exactly **N − 4** bytes containing one standard Zstd frame (level 1, window at most 1 MiB, required content checksum, no dictionary). **D** counts the original JSON bytes only, excluding their length prefix. The sender uses this representation only when **D ≥ 1024** (`ZSTD_FRAME_MIN`) and **N < D**.
+
+Reject a flag without both negotiation and explicit opt-in, or on an ineligible frame. Before allocating, require **4 < N < D ≤ limit** and **D ≥ 1024**. The limit is 4 MiB + 7 bytes for the `history.page` reply including its `ok` wrapper, 16 MiB otherwise. Validate the standard header, window, dictionary absence and checksum, require exactly **D** decoded bytes, and reject truncation, concatenated frames and trailing bytes. Parse the original JSON only after verification. On failure close the channel without retrying or logging the payload.
+
+Rust: `supports_zstd_frame(op)` checks the operation list, not channel capabilities. `read_frame` and `watch::read_event` handle ordinary framing only. Omit `accept_zstd` when using those readers directly.
 
 ## On-demand host status
 
