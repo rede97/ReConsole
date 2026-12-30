@@ -9,7 +9,8 @@ use reconsole_tty::{Boundary, ExportWriter, Output as Record, read_server_reques
 use serde_json::{Value, json};
 use std::borrow::Borrow;
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,23 @@ struct Framing {
     activity: bool,
 }
 
+const LIVE_LIMIT: usize = 2 << 20;
+const PIPE_CHUNK: usize = 64 << 10;
+// A burst may fill the queue in a fraction of a UI frame. Wait for the
+// independent writer to return space, not for the entire backlog to empty.
+// A stalled reader must never keep the native console locked indefinitely.
+const STALL: Duration = Duration::from_millis(500);
+
+static PRESSURE_WAITS: AtomicU64 = AtomicU64::new(0);
+static STALL_DISCONNECTS: AtomicU64 = AtomicU64::new(0);
+static WRITE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
 // There is exactly one data connection per process. Lock order: console ->
 // OUTPUT. Never call the host or do pipe I/O while holding this queue lock.
 #[derive(Default)]
 struct Queue {
     bytes: Vec<u8>,
+    // Includes live bytes already taken by the writer but not yet written.
     live_bytes: usize,
     sending: bool,
     closed: bool,
@@ -34,24 +47,49 @@ struct Queue {
     last: Option<Boundary>,
 }
 
-impl Queue {
-    // VT, activity and history records share the same bounded live backlog.
-    fn charge(&mut self, cost: usize, snapshot: bool) -> bool {
-        if snapshot {
-            self.closed = cost > (16_usize << 20).saturating_sub(self.bytes.len());
-        } else if cost > (2 << 20) - self.live_bytes {
-            self.closed = true;
+// The native callbacks are serialized by the console lock. The writer never
+// takes that lock. Releasing OUTPUT here lets it make progress without ever
+// doing pipe I/O on a native callback thread.
+fn enqueue(mut q: MutexGuard<'_, Queue>, record: Record<'_>, snapshot: bool) -> bool {
+    if q.closed {
+        return false;
+    }
+    let raw = !q.framing.scrollback && !q.framing.activity;
+    let cost = match record {
+        Record::Bytes(bytes) if raw => bytes.len(),
+        _ => record.framed_len(),
+    };
+    if snapshot {
+        // An initial snapshot can precede the writer thread. Never wait for it.
+        q.closed = cost > (16_usize << 20).saturating_sub(q.bytes.len());
+    } else {
+        let full = |q: &Queue| cost > LIVE_LIMIT - q.live_bytes;
+        if full(&q) {
+            PRESSURE_WAITS.fetch_add(1, Ordering::Relaxed);
+            q = CHANGED
+                .wait_timeout_while(q, STALL, |q| !q.closed && full(q))
+                .unwrap()
+                .0;
+            if !q.closed && full(&q) {
+                STALL_DISCONNECTS.fetch_add(1, Ordering::Relaxed);
+                q.closed = true;
+            }
+        }
+        if !q.closed {
+            q.live_bytes += cost;
+        }
+    }
+    if !q.closed {
+        if let Record::Bytes(data) = record
+            && raw
+        {
+            q.bytes.extend_from_slice(data);
         } else {
-            self.live_bytes += cost;
-        }
-        !self.closed
-    }
-
-    fn frame(&mut self, record: Record<'_>, snapshot: bool) {
-        if self.charge(record.framed_len(), snapshot) {
-            self.closed = record.append_frame(&mut self.bytes).is_err();
+            q.closed = record.append_frame(&mut q.bytes).is_err();
         }
     }
+    CHANGED.notify_all();
+    !q.closed
 }
 
 static OUTPUT: Mutex<Queue> = Mutex::new(Queue {
@@ -70,24 +108,17 @@ static CHANGED: Condvar = Condvar::new();
 
 impl Output for Sink {
     fn enqueue(&self, data: &[u8], snapshot: bool) -> bool {
-        let len = data.len();
-        let mut q = OUTPUT.lock().unwrap();
-        if q.closed || len == 0 {
-            return !q.closed;
+        if data.is_empty() {
+            return !OUTPUT.lock().unwrap().closed;
         }
-        // A pathological client must not stall a shell or grow an unbounded log.
-        // On overflow disconnect it: the next attach always gets a new snapshot.
-        // The first live write may arrive before the writer has taken a large
-        // snapshot. Its 2 MiB budget must not include that snapshot.
-        if q.framing.scrollback || q.framing.activity {
-            q.frame(Record::Bytes(data), snapshot);
+        // VT payloads may split anywhere; commits stay after all their bytes.
+        // Leave room for the length field so a single large repaint always fits.
+        let part = if snapshot { data.len() } else { PIPE_CHUNK - 4 };
+        data.chunks(part).all(|bytes| {
+            let mut q = OUTPUT.lock().unwrap();
             q.pending = q.framing.scrollback;
-        } else if q.charge(len, snapshot) {
-            // Never inject markers into raw VT: applications can emit any escape sequence.
-            q.bytes.extend_from_slice(data);
-        }
-        CHANGED.notify_one();
-        !q.closed
+            enqueue(q, Record::Bytes(bytes), snapshot)
+        })
     }
 
     fn activity(&self, kind: u8, percent: u8, initial: bool) -> bool {
@@ -96,11 +127,13 @@ impl Output for Sink {
             return !q.closed;
         }
         match reconsole_tty::Activity::from_wire(kind, percent) {
-            Ok(hint) => q.frame(Record::Activity(hint, initial), false),
-            Err(_) => q.closed = true,
+            Ok(hint) => enqueue(q, Record::Activity(hint, initial), false),
+            Err(_) => {
+                q.closed = true;
+                CHANGED.notify_all();
+                false
+            }
         }
-        CHANGED.notify_one();
-        !q.closed
     }
 
     // Called with LockConsole held after native capture, before the next writer.
@@ -116,10 +149,9 @@ impl Output for Sink {
         if !q.pending && q.last == Some(mark) {
             return;
         }
-        q.frame(Record::Commit(mark), false);
         q.pending = false;
         q.last = Some(mark);
-        CHANGED.notify_one();
+        enqueue(q, Record::Commit(mark), false);
     }
 
     fn abort(&self) {
@@ -146,8 +178,8 @@ impl Output for Sink {
 
 fn write_stream(stream: &Listener) {
     let mut buf = Vec::new();
-    loop {
-        let mut q = OUTPUT.lock().unwrap();
+    let mut q = OUTPUT.lock().unwrap();
+    'writer: loop {
         q.sending = false;
         CHANGED.notify_all();
         q = CHANGED
@@ -157,11 +189,27 @@ fn write_stream(stream: &Listener) {
             break;
         }
         std::mem::swap(&mut buf, &mut q.bytes);
-        q.live_bytes = 0;
         q.sending = true;
-        drop(q);
-        if stream.write_all(&buf, 3000).is_err() {
-            break;
+        // Treat any uncharged snapshot as the prefix of this batch. This
+        // releases live credit conservatively even across a preview/resync.
+        let mut uncharged = buf.len() - q.live_bytes;
+        for part in buf.chunks(PIPE_CHUNK) {
+            drop(q);
+            let result = stream.write_all(part, 3000);
+            q = OUTPUT.lock().unwrap();
+            if let Err(e) = result {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    WRITE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                }
+                q.closed = true;
+                break 'writer;
+            }
+            if q.closed {
+                break 'writer;
+            }
+            q.live_bytes -= part.len().saturating_sub(uncharged);
+            uncharged = uncharged.saturating_sub(part.len());
+            CHANGED.notify_all();
         }
         if buf.capacity() > 256 * 1024 {
             buf = Vec::new();
@@ -169,6 +217,9 @@ fn write_stream(stream: &Listener) {
             buf.clear();
         }
     }
+    q.sending = false;
+    CHANGED.notify_all();
+    drop(q);
     stream.disconnect();
 }
 
@@ -566,6 +617,9 @@ fn telemetry(status: &Status) -> Value {
             "bytes_total": status.vt_bytes,
             "bytes_per_second": status.vt_bytes_per_second,
             "last_output_ms_ago": status.last_output_ms_ago(),
+            "pressure_waits": PRESSURE_WAITS.load(Ordering::Relaxed),
+            "stall_disconnects": STALL_DISCONNECTS.load(Ordering::Relaxed),
+            "write_timeouts": WRITE_TIMEOUTS.load(Ordering::Relaxed),
         }
     })
 }

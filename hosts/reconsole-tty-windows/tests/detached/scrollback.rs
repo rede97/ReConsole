@@ -93,22 +93,94 @@ fn until_mark(file: &Stream, needle: &str) -> (String, [u64; 4]) {
     panic!("missing {needle}");
 }
 
+fn write_console(text: &[u16]) {
+    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let mut n = 0;
+    assert_ne!(
+        unsafe { WriteConsoleW(output, text.as_ptr(), text.len() as u32, &mut n, null()) },
+        0
+    );
+    assert_eq!(n as usize, text.len());
+}
+
 fn produce(frames: &[&str]) {
     let name = std::env::var("RECONSOLE_TEST_NAME").unwrap();
     let ready = Event::new(&name, "ready");
     let advance = Event::new(&name, "advance");
-    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     for s in frames {
-        let text: Vec<_> = s.encode_utf16().collect();
-        let mut n = 0;
-        assert_ne!(
-            unsafe { WriteConsoleW(output, text.as_ptr(), text.len() as u32, &mut n, null()) },
-            0
-        );
-        assert_eq!(n as usize, text.len());
+        write_console(&s.encode_utf16().collect::<Vec<_>>());
         ready.signal();
         advance.wait();
     }
+}
+
+// Use repeated overprints rather than millions of scrolled rows: a TUI can
+// generate several MiB of VT traffic without growing its visible grid at all.
+const REPAINT: &str = "\r0123456789abcdefghijklmnopqrstuv";
+const REPETITIONS: usize = 112_000;
+
+#[test]
+#[ignore = "real ConDrv writer for redraw_burst_keeps_the_same_seat"]
+fn burst_producer() {
+    let chunk: Vec<_> = REPAINT.repeat(400).encode_utf16().collect();
+    produce(&["READY"]);
+    for _ in 0..REPETITIONS / 400 {
+        write_console(&chunk);
+    }
+    produce(&["\rBURST-END"]);
+}
+
+#[test]
+fn redraw_burst_keeps_the_same_seat() {
+    use reconsole_tty::{Capabilities, Output, OutputDecoder};
+    let (_session, peer, ready, advance) = launch("scrollback::burst_producer", "256KiB");
+    let reply = peer.request("session.attach", json!({"scrollback":1,"activity":1}));
+    let caps = Capabilities::negotiate(&reply["result"]).unwrap();
+    let stream = peer.open("vt");
+    let mut decoder = OutputDecoder::new(&caps);
+    let mut buf = vec![0; 16 * 1024];
+    let mut bytes = Vec::new();
+    let mut committed = 0;
+    let mut pull = |bytes: &mut Vec<u8>, committed: &mut usize| {
+        let n = stream.read_for(&mut buf, 3000).unwrap();
+        assert_ne!(n, 0, "interrupted after {} bytes", bytes.len());
+        decoder
+            .feed(&buf[..n], |event| match event {
+                Output::Bytes(data) => bytes.extend_from_slice(data),
+                Output::Commit(_) => *committed = bytes.len(),
+                Output::Activity(..) => {}
+            })
+            .unwrap();
+    };
+    while !bytes[..committed].windows(5).any(|s| s == b"READY") {
+        pull(&mut bytes, &mut committed);
+    }
+    bytes.clear();
+    committed = 0;
+    advance.signal();
+    // Four 16 KiB reads per frame, like a busy desktop viewer.
+    let mut chunks = 0;
+    while !bytes[..committed].ends_with(b"BURST-END") {
+        if chunks % 4 == 0 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        pull(&mut bytes, &mut committed);
+        chunks += 1;
+    }
+    ready.wait();
+    let expected = REPAINT.as_bytes();
+    let (body, end) = bytes.split_at(REPETITIONS * expected.len());
+    assert_eq!(end, b"\rBURST-END");
+    assert!(
+        body.chunks_exact(expected.len())
+            .all(|line| line == expected)
+    );
+    decoder.finish().unwrap();
+    let info = peer.request("session.info", json!({}));
+    assert_eq!(info["result"]["pid"], peer.pid);
+    assert_eq!(info["result"]["attached"], true);
+    assert_eq!(info["result"]["telemetry"]["vt"]["stall_disconnects"], 0);
+    advance.signal();
 }
 
 #[test]
@@ -132,7 +204,7 @@ fn producer() {
 fn launch(producer: &str, history: &str) -> (Session, Peer, Event, Event) {
     let s = Session {
         name: format!("paged-{:016x}", getrandom::u64().unwrap()),
-        namespace: None,
+        namespace: Some("scrollback-tests".into()),
         key: None,
     };
     let ready = Event::new(&s.name, "ready");
@@ -145,7 +217,7 @@ fn launch(producer: &str, history: &str) -> (Session, Peer, Event, Event) {
             .env("RECONSOLE_TEST_NAME", &s.name),
     );
     ready.wait();
-    let ns = Namespace::current("default").unwrap();
+    let ns = Namespace::current(s.namespace.as_deref().unwrap()).unwrap();
     let peer = Peer {
         path: format!(r"\\.\pipe\{}{}", ns.prefix(), s.name),
         pid: host["pid"].as_u64().unwrap() as u32,

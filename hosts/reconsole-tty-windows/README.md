@@ -6,6 +6,8 @@ The executable owns a single native console. `--persistent NAME` enables local r
 
 Scrollback contains only rows scrolled off the main screen. `direct history --format json` exports chronological `lines` with text, wrap flags and styles, plus retention counters and the current line boundary. It no longer returns segments of screen snapshots, deltas or resizes. Use `direct snapshot` for a one-time screen read. Building this host requires the current Core SDK with the line-only `History::commit` callback.
 
+A burst of terminal output can briefly outrun a viewer. The Windows host bounds live output to 2 MiB including in-flight bytes and returns capacity as the pipe drains. If the viewer stops making progress, the host can disconnect it without terminating the shell. `session.info` includes cumulative `telemetry.vt` counters for queue waits (`pressure_waits`), prolonged stalls (`stall_disconnects`) and pipe write timeouts (`write_timeouts`). A wait alone does not mean output was lost.
+
 ## Build
 
 Most applications need only the [reconsole SDK](../../crates/reconsole/README.md) and the persistent `OpenConsole.exe` with its Microsoft license from the matching Windows installation. Cargo never builds this host for SDK users. To build it separately, export a trusted precompiled Core SDK with `bash tools/export-core.sh` in the external openconsole-rs project. Use the exact same Rust compiler, target and MSVC toolset. No Microsoft Terminal checkout is needed in ReConsole.
