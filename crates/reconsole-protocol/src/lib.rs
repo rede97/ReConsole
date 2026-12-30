@@ -80,7 +80,7 @@ pub fn read_frame(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// After attach, output is raw VT. Only input and resize still have framing.
+/// Input framing is independent of the negotiated terminal output format.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input<'a> {
     /// Release the interactive seat without terminating the session.

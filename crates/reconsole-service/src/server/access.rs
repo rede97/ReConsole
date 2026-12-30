@@ -49,6 +49,7 @@ impl Request {
     fn local(first: &[u8]) -> io::Result<Self> {
         let req: Value = serde_json::from_slice(first).map_err(io::Error::other)?;
         if req.get("client").is_some()
+            || req.get("compression").is_some()
             || matches!(req["op"].as_str(), Some("hello" | "ssh.install_key"))
         {
             return Err(io::Error::new(
@@ -277,6 +278,34 @@ mod tests {
     }
 
     #[test]
+    fn only_ssh_attach_for_can_select_a_download_format() {
+        let hello = greeting().to_string();
+        let compressed = br#"{"op":"attach_for","compression":"zstd"}"#;
+        assert!(read(true, &[compressed]).is_none());
+        for owner in [true, false] {
+            assert!(matches!(
+                read(owner, &[SSH_HELLO, hello.as_bytes(), compressed]),
+                Some(Request::Ssh(_, req)) if req["compression"] == "zstd"
+            ));
+            for op in [
+                "start",
+                "attach",
+                "observe",
+                "ssh.install_key",
+                "history.page",
+            ] {
+                let request = json!({"op":op,"compression":"zstd"}).to_string();
+                assert!(read(owner, &[SSH_HELLO, hello.as_bytes(), request.as_bytes()]).is_none());
+            }
+            for format in [json!(null), json!(true), json!(""), json!("gzip")] {
+                let request = json!({"op":"attach_for","compression":format}).to_string();
+                assert!(read(owner, &[SSH_HELLO, hello.as_bytes(), request.as_bytes()]).is_none());
+            }
+        }
+        assert!(read(true, &[br#"{"op":"stop","compression":null}"#]).is_none());
+    }
+
+    #[test]
     fn manager_enforces_negotiated_capabilities_and_rejects_identity_changes() {
         let mut hello = greeting();
         hello["capabilities"] = json!([]);
@@ -287,6 +316,7 @@ mod tests {
                 json!({"op":"watch","client":null}),
                 json!({"op":"hello"}),
                 json!({"op":"attach_for","view":1}),
+                json!({"op":"attach_for","compression":"zstd"}),
                 json!({"op":"ssh.install_key"}),
                 json!({"op":"recent.clear"}),
                 json!({"op":"status.watch"}),

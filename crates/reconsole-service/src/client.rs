@@ -694,11 +694,14 @@ mod tests {
         incompatible["protocol"]["major"] = json!(hello::CURRENT.major + 1);
         let mut bad_name = greeting();
         bad_name["client"]["name"] = json!("x.y");
+        let mut premature = greeting();
+        premature["compression"] = json!("zstd");
         for frame in [
             json!({"op":"stop"}).to_string(),
             json!({"op":"list","client":client_identity(Some("Laptop_1"))}).to_string(),
             json!({"op":"hello","client":{"name":"x"}}).to_string(),
             bad_name.to_string(),
+            premature.to_string(),
             incompatible.to_string(),
             "x".repeat(hello::MAX_HELLO + 1),
             "ReConsole/ssh/v1".into(),
@@ -857,6 +860,7 @@ mod tests {
             json!({"op":"recent.run"}),
             json!({"op":"history.page"}),
             json!({"op":"attach_for","view":1}),
+            json!({"op":"attach_for","compression":"zstd"}),
             json!({"op":"ssh.install_key"}),
         ] {
             let mut wire =

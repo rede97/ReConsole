@@ -52,6 +52,8 @@ pub struct Features {
     pub recent: bool,
     pub install_key: bool,
     pub status: bool,
+    /// SSH `attach_for` may explicitly request a Zstd download.
+    pub zstd: bool,
 }
 
 impl Features {
@@ -61,6 +63,7 @@ impl Features {
         recent: true,
         install_key: true,
         status: true,
+        zstd: true,
     };
 
     fn parse(v: &Value) -> Result<Self, Error> {
@@ -83,6 +86,7 @@ impl Features {
                 "recent" => features.recent = true,
                 "install_key" => features.install_key = true,
                 "status" => features.status = true,
+                "zstd" => features.zstd = true,
                 _ => {}
             }
         }
@@ -96,6 +100,7 @@ impl Features {
             ("recent", self.recent),
             ("install_key", self.install_key),
             ("status", self.status),
+            ("zstd", self.zstd),
         ];
         Value::Array(
             flags
@@ -112,6 +117,7 @@ impl Features {
             && (!self.recent || other.recent)
             && (!self.install_key || other.install_key)
             && (!self.status || other.status)
+            && (!self.zstd || other.zstd)
     }
 
     /// Tests only the feature requirement. This is not authorization or
@@ -124,6 +130,7 @@ impl Features {
     pub fn missing(&self, request: &Value) -> Option<&'static str> {
         match request["op"].as_str()? {
             "attach_for" if request.get("view").is_some() && !self.scrollback => Some("scrollback"),
+            "attach_for" if request.get("compression").is_some() && !self.zstd => Some("zstd"),
             "history.get" | "history.set" | "history.page" if !self.scrollback => {
                 Some("scrollback")
             }
@@ -154,7 +161,7 @@ pub struct Offer {
 /// Validate the client's opening frame before starting the manager. A
 /// different major is reported separately so the client can show both ends.
 pub fn offer(frame: &Value) -> io::Result<Offer> {
-    if frame["op"] != "hello" {
+    if frame["op"] != "hello" || frame.get("compression").is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "protocol handshake required",
@@ -371,6 +378,35 @@ mod tests {
         for op in ["watch", "start", "attach_for"] {
             assert!(none.allows(&json!({"op":op})));
         }
+    }
+
+    #[test]
+    fn zstd_is_negotiated_independently_of_the_terminal_view() {
+        let mut req = client();
+        assert!(offer(&req).unwrap().capabilities.zstd);
+        let compressed = json!({"op":"attach_for","compression":"zstd"});
+        let view = json!({"op":"attach_for","compression":"zstd","view":1});
+        for platform in ["linux", "windows"] {
+            for (names, missing) in [
+                (json!(["zstd"]), Some("scrollback")),
+                (json!(["scrollback"]), Some("zstd")),
+                (json!(["scrollback", "zstd"]), None),
+            ] {
+                req["capabilities"] = names;
+                let reply = offer(&req).unwrap().reply("0.2.0", platform);
+                let features = negotiate(&reply).unwrap().capabilities;
+                assert_eq!(features.missing(&view), missing);
+                assert!(features.allows(&json!({"op":"attach_for"})));
+                assert_eq!(features.allows(&compressed), missing != Some("zstd"));
+                let plain = Features {
+                    zstd: false,
+                    ..features
+                };
+                assert_eq!(features.is_subset_of(plain), missing == Some("zstd"));
+            }
+        }
+        req["compression"] = "zstd".into();
+        assert!(offer(&req).is_err());
     }
 
     #[test]

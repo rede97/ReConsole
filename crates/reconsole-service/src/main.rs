@@ -70,6 +70,13 @@ fn check_ssh_request(request: &Value, features: hello::Features) -> io::Result<(
         }
         Some(_) => {}
     }
+    if let Some(compression) = request.get("compression")
+        && (request["op"] != "attach_for" || compression != "zstd")
+    {
+        return Err(invalid(
+            "expected compression 'zstd' on SSH attach_for only",
+        ));
+    }
     if let Some(feature) = features.missing(request) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

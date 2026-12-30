@@ -6,6 +6,8 @@ Use Rust 1.89 or newer (edition 2024). Run the commands from the repository root
 
 ## Linux
 
+Building the service requires a C compiler for the bundled Zstd library. No separate Zstd installation is needed at runtime.
+
 For a single executable, build the service with its optional PTY host. A separate target directory keeps it independent of the two-file build.
 
 ```sh

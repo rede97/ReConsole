@@ -1,6 +1,6 @@
 //! Paging uses a separate SSH channel, but only for a live, negotiated view.
 //! Never reattach, look up a replacement by name, or keep a seat for a cache.
-use super::{dispatch::Reply, ipc, relay, write_frame};
+use super::{dispatch::Reply, ipc, relay};
 use crate::invalid;
 use reconsole::{HistoryLine, Runtime, View};
 use serde::{Deserialize, Serialize};
@@ -40,23 +40,12 @@ struct Page<'a> {
 }
 
 impl Views {
-    pub(super) fn serve(&self, stream: &mut ipc::Stream, view: View) -> io::Result<()> {
-        let caps = view.capabilities();
-        let Some(id) = caps.session_id() else {
-            if caps.activity() {
-                write_frame(stream, br#"{"ok":{"activity":1}}"#)?;
-            } else {
-                write_frame(stream, br#"{"ok":true}"#)?;
-            }
-            return relay(stream, &view);
-        };
+    pub(super) fn serve(&self, stream: &mut ipc::Stream, view: View, zstd: bool) -> io::Result<()> {
+        if view.capabilities().session_id().is_none() {
+            return relay(stream, &view, zstd);
+        }
         let (name, pid) = view.target();
         let name = name.to_owned();
-        let mut reply = json!({"scrollback":{"version":1,"session_id":id}});
-        if caps.activity() {
-            reply["activity"] = 1.into();
-        }
-        let ack = serde_json::to_vec(&json!({"ok":reply}))?;
         let view = Arc::new(view);
         self.0.lock().unwrap().insert(
             name.clone(),
@@ -65,7 +54,7 @@ impl Views {
                 view: view.clone(),
             },
         );
-        let result = write_frame(&mut *stream, &ack).and_then(|()| relay(stream, &view));
+        let result = relay(stream, &view, zstd);
         // A rapid detach and reattach can replace this entry before the old
         // relay sees EOF. Its cleanup must not unregister the new reader.
         let mut active = self.0.lock().unwrap();

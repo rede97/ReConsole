@@ -121,6 +121,8 @@ Windows 上，GUI 还可用 [observe 接口](../crates/reconsole-protocol/README
 
 使用该接口或按宿主 PID 接入（`attach_for`）前，请在服务器上同时升级管理器和 SSH 桥接程序（同一个 `reconsole.exe`）；旧管理器会拒绝新操作。手动部署时先执行 `reconsole --service NAME service stop`，替换管理程序后执行 `reconsole --service NAME service start`。不用替换正在运行的 `OpenConsole.exe`，也不用重建会话。
 
+支持[终端下行压缩](../crates/reconsole-protocol/README.md#compressed-terminal-output)的客户端可在 SSH 接入时请求 Zstd。只更新桥接程序不会让旧管理器获得此能力。以每条通道的握手和接入应答为准；未请求压缩的客户端仍收到原始格式。无需升级终端宿主。
+
 ## 安装与卸载
 
 **每位用户独立安装、独立运行。** 不需要以管理员身份运行 ReConsole，也没有一个以 SYSTEM 身份替所有人执行命令的进程。Alice 和 Bob 可以各自选择版本、设置和会话名称。

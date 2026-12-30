@@ -37,13 +37,13 @@ After explicit confirmation, send `{"op":"kill_for","name":"work","pid":123,"att
 Authenticate the SSH host and account first. Open `reconsole bridge SERVICE` without a PTY for each operation. Even on a pooled SSH connection, each new channel starts with its own `hello` and reply. Frame both as little-endian `u32` length and UTF-8 JSON, at most 4,096 bytes per body. Never send an operation, terminal input, command arguments or a public key before accepting the reply.
 
 ```json
-{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key","status"]}
+{"op":"hello","client":{"name":"laptop","app":"terraterm","platform":"windows"},"protocol":{"major":2,"minor":0},"capabilities":["scrollback","observe","recent","install_key","status","zstd"]}
 ```
 
 A Linux manager might respond:
 
 ```json
-{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key","status"]}}
+{"ok":{"protocol":{"major":2,"minor":0},"version":"0.2.0","platform":"linux","capabilities":["scrollback","recent","install_key","status","zstd"]}}
 ```
 
 `version` is the software release, not a compatibility check. Protocol components are unsigned 16-bit integers with a nonzero major. Require equal majors and use the lower minor. A major mismatch returns `{"error":"incompatible protocol","code":"protocol_mismatch","protocol":{"major":2,"minor":0}}` with the **server's** version. Close on mismatch, missing or malformed hello, or a legacy response such as `ok:true`. Do not retry without negotiation. Upgrade the client, bridge and manager together.
@@ -57,6 +57,20 @@ After a successful handshake send **one** ordinary operation on that channel, e.
 Each client label is 1–64 ASCII letters, digits, underscores or hyphens. Labels are for display, **not authentication**. The bridge alone sends `SSH_HELLO` on local IPC. A valid hello can start a missing manager. The manager checks the OS account, restricted bridge marker and negotiation independently before dispatch.
 
 Only the local owner can request `{"op":"clients"}`. Its `ok` array groups active SSH channels by `name`, `app` and `platform` with a `connections` count. The SSH-only `ssh.install_key` operation takes a `public_key` field with a single public key line and returns `{"ok":{"added":true,"fingerprint":"SHA256:…"}}`. An existing key reports `added:false`. Confirm the account and fingerprint before submitting. This grants SSH access to the whole account; never send a private key.
+
+## Compressed terminal output
+
+The optional `zstd` capability permits, but does not select, download compression. Check `hello::Negotiated.capabilities.zstd` on **this channel**. If absent, omit `compression` or close the channel if compression is required. Only an SSH `attach_for` may select it, independently of `view:1`. For example:
+
+```json
+{"op":"attach_for","name":"work","pid":123,"compression":"zstd"}
+```
+
+Read the usual uncompressed, length-prefixed JSON reply. Require `{"ok":{"compression":"zstd"}}` for raw VT, or the same `compression` field alongside the confirmed [view fields](#paged-scrollback), e.g. `{"ok":{"compression":"zstd","activity":1}}`. Without a request the field must be absent and the original `ok:true` or view reply applies. Reject missing, unknown or unsolicited compression acknowledgments. Never infer the format from the first output bytes or retry the operation after an error.
+
+After confirmation, read **one standard Zstd frame** until EOF, without an outer length. The manager uses level 1, a window of at most 1 MiB, a content checksum and no dictionary. It flushes after each terminal read and ends the frame on normal close. Use a fresh streaming decoder per attachment with a 1 MiB window limit and bounded output buffers. Feed only decoded bytes to the VT or view decoder, in order. Check the checksum, frame completion, absence of trailing bytes and completion of any view records. On failure close the channel; do not switch to plaintext.
+
+Input, resize and detach frames, local calls, read-only observation, history paging and all other operations keep their existing formats. The native terminal host does not need compression support.
 
 ## On-demand host status
 
@@ -81,7 +95,7 @@ Read full `event:"status"` JSON snapshots (little-endian u32 byte length, maximu
 
 `{"op":"history.get"}` returns `{"ok":{"rows":10000}}`. `{"op":"history.set","rows":1000,"expected":10000}` changes the limit for future launches in this service. Omit `expected` for an unconditional update. Valid range: 0–100,000. Zero disables host history. The default safety budget is 16 MiB. These are rows leaving the main screen, not recordings of repaints or alternate pages.
 
-Only when `scrollback` was negotiated, send `view:1` with the PID and grid in `attach_for`. At this stage `ok:true` means raw VT (for example, an older terminal host). Otherwise `ok` is the [native view negotiation](../reconsole-tty/README.md#viewer-output) object, with optional `scrollback:{"version":1,"session_id":"…"}` and/or `activity:1`. Decode native output records from the first byte after the ACK, not from terminal contents. Client input framing does not change.
+Only when `scrollback` was negotiated, send `view:1` with the PID and grid in `attach_for`. Check the [native view negotiation](../reconsole-tty/README.md#viewer-output) fields in `ok`: `scrollback:{"version":1,"session_id":"…"}` and/or `activity:1` select native output records. `ok:true` or a [compression-only ACK](#compressed-terminal-output) means raw VT (for example, an older terminal host). Decode from the first output byte after any negotiated decompression, not from terminal contents. Client input framing does not change.
 
 While the negotiated view is attached, use a separate authenticated channel to request `{"op":"history.page","name":"work","pid":123,"session_id":"…","generation":0,"before":700,"rows":128}`. `ok` is the [native lines page](../reconsole-tty/README.md#paging-above-the-live-main-screen) in JSON, not a VT replay. Start from the latest commit's exclusive `next_line_id`, and request 1–128 rows. Validate all IDs and discard late results outside the live generation/range. Clear the cache on disconnect. A page never moves the live boundary or acquires a seat.
 
